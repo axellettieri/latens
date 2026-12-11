@@ -1,14 +1,10 @@
-pub fn add(left: u64, right: u64) -> u64 {
-    left + right
-}
+//! Latens — protocollo di base.
+//!
+//! Questo crate contiene le parti pure del protocollo, senza rete:
+//! messaggi della trattativa, impegno-rivelazione, estrazione del relay,
+//! cifratura delle richieste pubblicate nella tabella e derivazione delle chiavi
+//! della tabella a partire dall'hash del file.
+//!
+//! Vedi il documento di design per il quadro completo.
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn it_works() {
-        let result = add(2, 2);
-        assert_eq!(result, 4);
-    }
-}
+pub mod proto;

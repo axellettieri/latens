@@ -2637,6 +2637,30 @@ dependencies = [
 [[package]]
 name = "latens"
 version = "0.0.1"
+dependencies = [
+ "blake3",
+ "postcard",
+ "serde",
+]
+
+[[package]]
+name = "latens-node"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "clap",
+ "ed25519-dalek",
+ "getrandom 0.3.4",
+ "iroh",
+ "iroh-blobs",
+ "iroh-relay",
+ "latens",
+ "n0-future",
+ "tempfile",
+ "tokio",
+ "veilid-core",
+]
 
 [[package]]
 name = "lazy_static"
@@ -4853,6 +4877,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
