@@ -1,0 +1,13 @@
+[package]
+name = "spike-relay-transfer"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+iroh = "1.7"
+iroh-relay = { version = "1.7", features = ["server"] }
+iroh-blobs = "0.105"
+tokio = { version = "1", features = ["full"] }
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
