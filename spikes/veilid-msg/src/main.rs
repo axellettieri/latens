@@ -82,7 +82,7 @@ async fn main() -> Result<()> {
         opt_public_internet_ready: Some(true),
         opt_local_network_ready: None,
     };
-    api.wait_for_attachment_condition(Some(ready), Some(Duration::from_secs(120)))
+    let _ = api.wait_for_attachment_condition(Some(ready), Some(Duration::from_secs(120)))
         .await
         .map_err(|e| anyhow!("rete non pronta entro 120 s: {e}"))?;
     println!("rete pronta in {:.1} s", t0.elapsed().as_secs_f64());
@@ -156,7 +156,7 @@ async fn call(api: &VeilidAPI, record: &str, count: u32) -> Result<()> {
         .map_err(|e| anyhow!("routing context: {e}"))?;
 
     let t = Instant::now();
-    retry(|| rc.open_dht_record(key.clone(), None, None))
+    let _ = retry(|| rc.open_dht_record(key.clone(), None, None))
         .await
         .context("apertura record")?;
     let value = retry(|| rc.get_dht_value(key.clone(), 0, true))
