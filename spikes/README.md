@@ -4,8 +4,8 @@ Due prototipi minimi per verificare le librerie scelte prima di scrivere Latens 
 
 | Spike | Cosa verifica | Stato |
 | --- | --- | --- |
-| `relay-transfer` | iroh forzato a passare solo dal relay, con relay nostro, e velocità ottenuta | verificato in locale: 512 MiB a ~150 MiB/s, nessun percorso diretto |
-| `veilid-msg` | private route pubblicata nel DHT e messaggi anonimi A ↔ B, con tempi | compila; da provare su rete reale |
+| `relay-transfer` | iroh forzato a passare solo dal relay, con relay nostro, e velocità ottenuta | verificato: in locale ~1 Gbit/s; via VPS IONOS (casa → relay → casa) 256 MiB a 57 Mbit/s, handshake 92 ms, nessun percorso diretto |
+| `veilid-msg` | private route pubblicata nel DHT e messaggi anonimi A ↔ B, con tempi | verificato sulla rete pubblica: rete pronta in 6 s, route nel DHT in 0,8 s, lettura 1,4 s, AppCall mediana 126 ms (5/5) |
 
 ## Compilare
 
