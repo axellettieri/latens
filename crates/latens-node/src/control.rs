@@ -1,0 +1,431 @@
+//! Piano di controllo: tabella delle richieste e messaggi anonimi.
+//!
+//! Due implementazioni con la stessa interfaccia:
+//! - [`MemControl`]: tutto in memoria, per la demo locale e per i test;
+//! - [`VeilidControl`]: rete Veilid (private route + DHT), per l'uso reale.
+
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use anyhow::{anyhow, bail, Context, Result};
+use latens::proto::{table_keys, Bytes32, REQUEST_SLOTS};
+use tokio::sync::{mpsc, oneshot};
+use veilid_core::{
+    api_startup, AttachmentState, BareKeyPair, BarePublicKey, BareSecretKey, DHTSchema, KeyPair,
+    PublicKey, RecordKey, RouteId, RoutingContext, Target, VeilidAPI, VeilidAPIError,
+    VeilidAPIResult, VeilidConfig, VeilidStateAttachmentCondition, VeilidUpdate,
+    CRYPTO_KIND_VLD0,
+};
+
+/// Tempo massimo per una singola chiamata sulla rete dei messaggi.
+const CALL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Una chiamata in arrivo: il messaggio e il canale su cui rispondere.
+pub struct IncomingCall {
+    pub msg: Vec<u8>,
+    pub reply: oneshot::Sender<Vec<u8>>,
+}
+
+/// Indirizzo anonimo su cui si ricevono chiamate.
+pub struct Listener {
+    /// Blob opaco da pubblicare: chi lo conosce può chiamarci, senza sapere chi siamo.
+    pub route: Vec<u8>,
+    pub calls: mpsc::Receiver<IncomingCall>,
+}
+
+#[derive(Clone)]
+pub enum Control {
+    Mem(MemControl),
+    Veilid(VeilidControl),
+}
+
+impl Control {
+    pub async fn listen(&self) -> Result<Listener> {
+        match self {
+            Control::Mem(c) => Ok(c.listen()),
+            Control::Veilid(c) => c.listen().await,
+        }
+    }
+
+    pub async fn call(&self, route: &[u8], msg: Vec<u8>) -> Result<Vec<u8>> {
+        match self {
+            Control::Mem(c) => c.call(route, msg).await,
+            Control::Veilid(c) => c.call(route, msg).await,
+        }
+    }
+
+    pub async fn publish_request(&self, file_hash: &Bytes32, sealed: Vec<u8>) -> Result<()> {
+        match self {
+            Control::Mem(c) => {
+                c.publish(file_hash, sealed);
+                Ok(())
+            }
+            Control::Veilid(c) => c.publish_request(file_hash, sealed).await,
+        }
+    }
+
+    /// Flusso delle richieste (cifrate) pubblicate per un file, senza duplicati.
+    pub async fn watch_requests(&self, file_hash: &Bytes32) -> Result<mpsc::Receiver<Vec<u8>>> {
+        match self {
+            Control::Mem(c) => Ok(c.watch(file_hash)),
+            Control::Veilid(c) => c.watch_requests(file_hash).await,
+        }
+    }
+
+    pub async fn shutdown(self) {
+        if let Control::Veilid(c) = self {
+            c.api.shutdown().await;
+        }
+    }
+}
+
+fn random<const N: usize>() -> [u8; N] {
+    let mut b = [0u8; N];
+    getrandom::fill(&mut b).expect("generatore casuale del sistema");
+    b
+}
+
+// ---------------------------------------------------------------------------
+// In memoria
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Default)]
+pub struct MemControl {
+    inner: Arc<Mutex<MemState>>,
+}
+
+#[derive(Default)]
+struct MemState {
+    routes: HashMap<Vec<u8>, mpsc::Sender<IncomingCall>>,
+    tables: HashMap<Bytes32, Vec<Vec<u8>>>,
+    watchers: HashMap<Bytes32, Vec<mpsc::Sender<Vec<u8>>>>,
+}
+
+impl MemControl {
+    fn listen(&self) -> Listener {
+        let route = random::<16>().to_vec();
+        let (tx, rx) = mpsc::channel(16);
+        self.inner.lock().unwrap().routes.insert(route.clone(), tx);
+        Listener { route, calls: rx }
+    }
+
+    async fn call(&self, route: &[u8], msg: Vec<u8>) -> Result<Vec<u8>> {
+        let tx = self
+            .inner
+            .lock()
+            .unwrap()
+            .routes
+            .get(route)
+            .cloned()
+            .ok_or_else(|| anyhow!("route sconosciuta"))?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        tx.send(IncomingCall { msg, reply: reply_tx })
+            .await
+            .map_err(|_| anyhow!("destinatario non in ascolto"))?;
+        Ok(tokio::time::timeout(CALL_TIMEOUT, reply_rx).await??)
+    }
+
+    fn publish(&self, file_hash: &Bytes32, sealed: Vec<u8>) {
+        let mut st = self.inner.lock().unwrap();
+        st.tables.entry(*file_hash).or_default().push(sealed.clone());
+        if let Some(ws) = st.watchers.get_mut(file_hash) {
+            ws.retain(|w| w.try_send(sealed.clone()).is_ok());
+        }
+    }
+
+    fn watch(&self, file_hash: &Bytes32) -> mpsc::Receiver<Vec<u8>> {
+        let (tx, rx) = mpsc::channel(64);
+        let mut st = self.inner.lock().unwrap();
+        for item in st.tables.get(file_hash).cloned().unwrap_or_default() {
+            let _ = tx.try_send(item);
+        }
+        st.watchers.entry(*file_hash).or_default().push(tx);
+        rx
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Veilid
+// ---------------------------------------------------------------------------
+
+/// Impostazioni della rete Veilid.
+pub struct VeilidSettings {
+    /// Chiave della rete privata di Latens. `None` = rete Veilid pubblica (solo per prove).
+    pub network_key: Option<String>,
+    /// Nodi di bootstrap. Vuoto = quelli di default di Veilid.
+    pub bootstrap: Vec<String>,
+}
+
+#[derive(Clone)]
+pub struct VeilidControl {
+    api: VeilidAPI,
+    rc: RoutingContext,
+    state: Arc<Mutex<VeilidState>>,
+}
+
+#[derive(Default)]
+struct VeilidState {
+    /// Route locali -> canale delle chiamate in arrivo.
+    routes: HashMap<String, mpsc::Sender<IncomingCall>>,
+    /// Record osservati -> canale delle notifiche di cambiamento.
+    watches: HashMap<String, mpsc::Sender<Vec<u32>>>,
+}
+
+impl VeilidControl {
+    pub async fn start(data_dir: &Path, settings: VeilidSettings) -> Result<Self> {
+        std::fs::create_dir_all(data_dir)?;
+        let (tx, mut rx) = mpsc::unbounded_channel::<VeilidUpdate>();
+        let callback = Arc::new(move |u: VeilidUpdate| {
+            let _ = tx.send(u);
+        });
+
+        let mut config = VeilidConfig::new(
+            "latens",
+            "latens",
+            "net",
+            Some(data_dir.to_str().context("percorso dati non UTF-8")?),
+            None,
+        );
+        // Chiavi del nodo su file nella cartella dati (funziona anche su VPS senza portachiavi).
+        config.protected_store.always_use_insecure_storage = true;
+        config.protected_store.allow_insecure_fallback = true;
+        if let Some(k) = settings.network_key {
+            config.network.network_key_password = Some(k);
+        }
+        if !settings.bootstrap.is_empty() {
+            config.network.routing_table.bootstrap = settings.bootstrap;
+        }
+
+        let api = api_startup(callback, config).await.map_err(|e| anyhow!("avvio Veilid: {e}"))?;
+        api.attach().await.map_err(|e| anyhow!("attach Veilid: {e}"))?;
+        let ready = VeilidStateAttachmentCondition {
+            opt_min_state: Some(AttachmentState::AttachedWeak),
+            opt_max_state: None,
+            opt_public_internet_ready: Some(true),
+            opt_local_network_ready: None,
+        };
+        let _ = api
+            .wait_for_attachment_condition(Some(ready), Some(Duration::from_secs(120)))
+            .await
+            .map_err(|e| anyhow!("rete Veilid non pronta entro 120 s: {e}"))?;
+
+        let rc = api
+            .routing_context()
+            .and_then(|rc| rc.with_default_safety())
+            .map_err(|e| anyhow!("routing context: {e}"))?;
+        let state = Arc::new(Mutex::new(VeilidState::default()));
+
+        // Smista gli aggiornamenti di Veilid: chiamate in arrivo e cambi nei record osservati.
+        let (api2, state2) = (api.clone(), state.clone());
+        tokio::spawn(async move {
+            while let Some(update) = rx.recv().await {
+                match update {
+                    VeilidUpdate::AppCall(call) => {
+                        let target = call
+                            .route_id()
+                            .and_then(|r| state2.lock().unwrap().routes.get(&r.to_string()).cloned());
+                        let id = call.id();
+                        let msg = call.message().to_vec();
+                        let api3 = api2.clone();
+                        tokio::spawn(async move {
+                            let reply = match target {
+                                Some(tx) => {
+                                    let (rtx, rrx) = oneshot::channel();
+                                    if tx.send(IncomingCall { msg, reply: rtx }).await.is_ok() {
+                                        rrx.await.unwrap_or_default()
+                                    } else {
+                                        Vec::new()
+                                    }
+                                }
+                                None => Vec::new(),
+                            };
+                            let _ = api3.app_call_reply(id, reply).await;
+                        });
+                    }
+                    VeilidUpdate::ValueChange(change) => {
+                        let key = format!("{:?}", change.key.opaque());
+                        let tx = state2.lock().unwrap().watches.get(&key).cloned();
+                        if let Some(tx) = tx {
+                            let subkeys: Vec<u32> = (0..change.subkeys.len() as usize)
+                                .filter_map(|i| change.subkeys.nth_subkey(i))
+                                .collect();
+                            let _ = tx.try_send(subkeys);
+                        }
+                    }
+                    VeilidUpdate::Shutdown => break,
+                    _ => {}
+                }
+            }
+        });
+
+        Ok(Self { api, rc, state })
+    }
+
+    async fn listen(&self) -> Result<Listener> {
+        let blob = retry(|| self.api.new_private_route()).await.context("creazione private route")?;
+        let (tx, rx) = mpsc::channel(16);
+        self.state.lock().unwrap().routes.insert(blob.route_id.to_string(), tx);
+        Ok(Listener { route: blob.blob, calls: rx })
+    }
+
+    async fn call(&self, route: &[u8], msg: Vec<u8>) -> Result<Vec<u8>> {
+        let route_id: RouteId = self
+            .api
+            .import_remote_private_route(route.to_vec())
+            .map_err(|e| anyhow!("route non valida: {e}"))?;
+        let res = tokio::time::timeout(CALL_TIMEOUT, self.rc.app_call(Target::RouteId(route_id.clone()), msg)).await;
+        let _ = self.api.release_private_route(route_id);
+        let reply = res
+            .map_err(|_| anyhow!("nessuna risposta entro {} s", CALL_TIMEOUT.as_secs()))?
+            .map_err(|e| anyhow!("chiamata fallita: {e}"))?;
+        if reply.is_empty() {
+            bail!("il destinatario non conosce più questa route");
+        }
+        Ok(reply)
+    }
+
+    /// Apre (o crea, se non esiste) il record DHT condiviso che fa da Tabella 2 per un file.
+    /// Proprietario e posizione derivano dall'hash del file: chiunque lo conosca trova la stessa tabella.
+    async fn open_table(&self, file_hash: &Bytes32) -> Result<RecordKey> {
+        let keys = table_keys(file_hash);
+        let signing = ed25519_dalek::SigningKey::from_bytes(&keys.owner_seed);
+        let public = signing.verifying_key().to_bytes();
+        let owner = KeyPair::new(
+            CRYPTO_KIND_VLD0,
+            BareKeyPair::new(BarePublicKey::new(&public), BareSecretKey::new(&keys.owner_seed)),
+        );
+        let schema = DHTSchema::dflt(REQUEST_SLOTS).map_err(|e| anyhow!("{e}"))?;
+        // Chiave senza cifratura Veilid: il contenuto lo cifriamo noi con la chiave derivata dall'hash.
+        let key = self
+            .api
+            .get_dht_record_key(schema.clone(), PublicKey::new(CRYPTO_KIND_VLD0, BarePublicKey::new(&public)), None)
+            .await
+            .map_err(|e| anyhow!("chiave record: {e}"))?;
+
+        for _ in 0..30 {
+            match self.rc.open_dht_record(key.clone(), Some(owner.clone()), None).await {
+                Ok(_) => return Ok(key),
+                Err(VeilidAPIError::KeyNotFound { .. }) => {
+                    // Prima richiesta in assoluto per questo file: creiamo noi il record.
+                    match self.rc.create_dht_record(CRYPTO_KIND_VLD0, schema.clone(), Some(owner.clone())).await {
+                        Ok(desc) => {
+                            let _ = self.rc.close_dht_record(desc.key()).await;
+                        }
+                        Err(e) => tracing_note(&format!("creazione tabella: {e}")),
+                    }
+                }
+                Err(VeilidAPIError::TryAgain { .. }) => tokio::time::sleep(Duration::from_secs(2)).await,
+                Err(e) => bail!("apertura tabella: {e}"),
+            }
+        }
+        bail!("tabella non disponibile dopo 60 s")
+    }
+
+    async fn publish_request(&self, file_hash: &Bytes32, sealed: Vec<u8>) -> Result<()> {
+        let key = self.open_table(file_hash).await?;
+        let slot = u16::from_le_bytes(random::<2>()) % REQUEST_SLOTS;
+        self.rc
+            .set_dht_value(key, slot as u32, sealed, None)
+            .await
+            .map_err(|e| anyhow!("pubblicazione richiesta: {e}"))?;
+        Ok(())
+    }
+
+    async fn watch_requests(&self, file_hash: &Bytes32) -> Result<mpsc::Receiver<Vec<u8>>> {
+        let key = self.open_table(file_hash).await?;
+        let (change_tx, mut change_rx) = mpsc::channel::<Vec<u32>>(64);
+        self.state
+            .lock()
+            .unwrap()
+            .watches
+            .insert(format!("{:?}", key.opaque()), change_tx);
+        if let Err(e) = self.rc.watch_dht_values(key.clone(), None, None, None).await {
+            tracing_note(&format!("watch non attivo ({e}), uso solo la scansione periodica"));
+        }
+
+        let (out_tx, out_rx) = mpsc::channel(64);
+        let rc = self.rc.clone();
+        tokio::spawn(async move {
+            let mut seen: HashSet<Bytes32> = HashSet::new();
+            let all: Vec<u32> = (0..REQUEST_SLOTS as u32).collect();
+            let mut next: Vec<u32> = all.clone();
+            loop {
+                for subkey in next.drain(..) {
+                    if let Ok(Some(v)) = rc.get_dht_value(key.clone(), subkey, true).await {
+                        let data = v.data().to_vec();
+                        if seen.insert(*blake3::hash(&data).as_bytes()) && out_tx.send(data).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+                // Attende una notifica di cambiamento oppure fa una scansione completa ogni 15 s.
+                tokio::select! {
+                    changed = change_rx.recv() => match changed {
+                        Some(subkeys) if !subkeys.is_empty() => next = subkeys,
+                        Some(_) => next = all.clone(),
+                        None => return,
+                    },
+                    _ = tokio::time::sleep(Duration::from_secs(15)) => next = all.clone(),
+                }
+            }
+        });
+        Ok(out_rx)
+    }
+}
+
+fn tracing_note(msg: &str) {
+    eprintln!("[veilid] {msg}");
+}
+
+/// Ritenta le operazioni Veilid che rispondono TryAgain, per circa 60 s.
+async fn retry<T, F, Fut>(mut f: F) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = VeilidAPIResult<T>>,
+{
+    let mut last = String::new();
+    for _ in 0..30 {
+        match f().await {
+            Ok(v) => return Ok(v),
+            Err(VeilidAPIError::TryAgain { message }) => {
+                last = message;
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+            Err(e) => return Err(anyhow!("{e}")),
+        }
+    }
+    Err(anyhow!("ancora TryAgain dopo 60 s: {last}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn mem_chiamata_andata_e_ritorno() {
+        let c = MemControl::default();
+        let mut l = c.listen();
+        tokio::spawn(async move {
+            let call = l.calls.recv().await.unwrap();
+            let _ = call.reply.send([b"ok:".as_slice(), &call.msg].concat());
+        });
+        let reply = c.call(&l.route, b"ciao".to_vec()).await.unwrap();
+        assert_eq!(reply, b"ok:ciao");
+    }
+
+    #[tokio::test]
+    async fn mem_watch_vede_richieste_vecchie_e_nuove() {
+        let c = MemControl::default();
+        c.publish(&[1; 32], vec![1]);
+        let mut w = c.watch(&[1; 32]);
+        c.publish(&[1; 32], vec![2]);
+        c.publish(&[2; 32], vec![3]);
+        assert_eq!(w.recv().await.unwrap(), vec![1]);
+        assert_eq!(w.recv().await.unwrap(), vec![2]);
+        assert!(w.try_recv().is_err());
+    }
+}

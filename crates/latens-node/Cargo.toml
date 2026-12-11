@@ -1,0 +1,29 @@
+[package]
+name = "latens-node"
+version = "0.0.1"
+edition = "2021"
+description = "Latens node: control plane (Veilid) and data plane (iroh relay)"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/axellettieri/latens"
+publish = false
+
+[[bin]]
+name = "latens"
+path = "src/main.rs"
+
+[dependencies]
+latens = { path = "../.." }
+iroh = "1.7"
+iroh-relay = { version = "1.7", features = ["server"] }
+iroh-blobs = "0.105"
+veilid-core = "0.5.8"
+tokio = { version = "1", features = ["full"] }
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+blake3 = "1.8"
+ed25519-dalek = "3"
+getrandom = "0.3"
+n0-future = "0.3"
+
+[dev-dependencies]
+tempfile = "3"
