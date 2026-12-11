@@ -1,0 +1,12 @@
+﻿[package]
+name = "latens"
+version = "0.0.1"
+edition = "2021"
+description = "Privacy-oriented P2P file sharing network (work in progress)"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/axellettieri/latens"
+readme = "README.md"
+keywords = ["p2p", "file-sharing", "privacy", "relay"]
+categories = ["network-programming"]
+
+[dependencies]
