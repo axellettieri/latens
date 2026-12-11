@@ -84,6 +84,9 @@ impl Provider {
 
     async fn handle(&self, req: Request) -> Result<Option<String>> {
         let session = req.session;
+        let tag = hex(&session[..4]);
+        println!("[{tag}] richiesta vista {} s dopo la pubblicazione", now().saturating_sub(req.created));
+        let t = Instant::now();
         let reveal_b = random32();
         let secret = new_secret();
         let endpoint_b = *secret.public().as_bytes();
@@ -106,6 +109,7 @@ impl Provider {
         if commit(&reveal_a, Role::Requester, &session) != req.commit_a {
             bail!("il richiedente ha rivelato un valore che non corrisponde al suo impegno");
         }
+        println!("[{tag}] offerta accettata in {:.1} s", t.elapsed().as_secs_f64());
 
         // 2. Relay estratto: lo calcoliamo prima di rivelare, così l'endpoint è pronto quando A si collega.
         let relay = parse_relay(&self.relays, select_relay(&self.relays, &reveal_a, &reveal_b, &session))?;
@@ -122,7 +126,7 @@ impl Provider {
             router.shutdown().await.ok();
             bail!("rivelazione non accettata: {reply:?}");
         }
-        println!("[{}] relay estratto: {relay}", hex(&session[..4]));
+        println!("[{tag}] relay estratto: {relay} (trattativa {:.1} s)", t.elapsed().as_secs_f64());
 
         // 4. Serve il file finché il richiedente non ha finito.
         let t = Instant::now();
@@ -156,6 +160,7 @@ pub async fn fetch(control: &Control, store: &Store, relays: &[String], hash: Ha
 
     // 1. Indirizzo anonimo su cui ricevere le offerte, e richiesta nella tabella.
     let mut listener = control.listen().await?;
+    println!("  route anonima pronta: {:.1} s", t0.elapsed().as_secs_f64());
     let req = Request {
         version: VERSION,
         session,
@@ -166,7 +171,7 @@ pub async fn fetch(control: &Control, store: &Store, relays: &[String], hash: Ha
     control
         .publish_request(&file_hash, seal(&keys.seal_key, &encode(&req), random24()))
         .await?;
-    println!("richiesta pubblicata, attendo un fornitore...");
+    println!("  richiesta pubblicata: {:.1} s, attendo un fornitore...", t0.elapsed().as_secs_f64());
 
     // 2. Trattativa con il primo fornitore che si presenta.
     let negotiated = tokio::time::timeout(OFFER_TIMEOUT, async {
@@ -178,6 +183,7 @@ pub async fn fetch(control: &Control, store: &Store, relays: &[String], hash: Ha
                         Reply::Error("lista dei relay diversa".into())
                     } else {
                         commit_b = Some(c);
+                        println!("  offerta ricevuta: {:.1} s", t0.elapsed().as_secs_f64());
                         Reply::Accept { reveal_a, endpoint_a }
                     }
                 }

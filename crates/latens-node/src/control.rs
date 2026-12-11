@@ -15,7 +15,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use latens::proto::{table_keys, Bytes32, REQUEST_SLOTS};
 use tokio::sync::{mpsc, oneshot};
 use veilid_core::{
-    api_startup, AttachmentState, BareKeyPair, BarePublicKey, BareSecretKey, DHTSchema, KeyPair,
+    api_startup, AttachmentState, BareKeyPair, BarePublicKey, BareSecretKey, DHTReportScope, DHTSchema, KeyPair,
     PublicKey, RecordKey, RouteId, RoutingContext, Target, VeilidAPI, VeilidAPIError,
     VeilidAPIResult, VeilidConfig, VeilidStateAttachmentCondition, VeilidUpdate,
     CRYPTO_KIND_VLD0,
@@ -354,22 +354,37 @@ impl VeilidControl {
             let all: Vec<u32> = (0..REQUEST_SLOTS as u32).collect();
             let mut next: Vec<u32> = all.clone();
             loop {
+                // Legge tutte le caselle richieste in parallelo: un giro di rete invece di 32.
+                let mut reads = tokio::task::JoinSet::new();
                 for subkey in next.drain(..) {
-                    if let Ok(Some(v)) = rc.get_dht_value(key.clone(), subkey, true).await {
+                    let (rc, key) = (rc.clone(), key.clone());
+                    reads.spawn(async move { rc.get_dht_value(key, subkey, true).await });
+                }
+                while let Some(res) = reads.join_next().await {
+                    if let Ok(Ok(Some(v))) = res {
                         let data = v.data().to_vec();
                         if seen.insert(*blake3::hash(&data).as_bytes()) && out_tx.send(data).await.is_err() {
                             return;
                         }
                     }
                 }
-                // Attende una notifica di cambiamento oppure fa una scansione completa ogni 15 s.
+                // Attende una notifica di cambiamento, oppure ogni 3 s confronta la copia locale
+                // della tabella con la rete (solo numeri di versione, un giro) e scarica le caselle nuove.
                 tokio::select! {
                     changed = change_rx.recv() => match changed {
                         Some(subkeys) if !subkeys.is_empty() => next = subkeys,
                         Some(_) => next = all.clone(),
                         None => return,
                     },
-                    _ = tokio::time::sleep(Duration::from_secs(15)) => next = all.clone(),
+                    _ = tokio::time::sleep(Duration::from_secs(3)) => {
+                        next = match rc.inspect_dht_record(key.clone(), None, DHTReportScope::UpdateGet).await {
+                            Ok(report) => {
+                                let newer = report.newer_online_subkeys();
+                                (0..newer.len() as usize).filter_map(|i| newer.nth_subkey(i)).collect()
+                            }
+                            Err(_) => all.clone(),
+                        };
+                    }
                 }
             }
         });
