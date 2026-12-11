@@ -1,4 +1,4 @@
-﻿# Latens
+# Latens
 
 From Latin *latere*, "to lie hidden".
 
