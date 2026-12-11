@@ -17,10 +17,10 @@ use crate::{
     data::{new_secret, random32, relay_only_endpoint, GatedBlobs},
 };
 
-/// Le richieste più vecchie di così vengono ignorate.
-const REQUEST_MAX_AGE: Duration = Duration::from_secs(10 * 60);
 /// Quanto il richiedente aspetta un'offerta.
 const OFFER_TIMEOUT: Duration = Duration::from_secs(180);
+/// Una richiesta vale finché il richiedente aspetta: dopo viene ignorata.
+const REQUEST_MAX_AGE: Duration = OFFER_TIMEOUT;
 /// Durata massima di un trasferimento lato fornitore.
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(3 * 60 * 60);
 
