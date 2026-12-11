@@ -3,20 +3,22 @@
 //! Flusso (tutti i messaggi viaggiano sulla rete anonima, mai con IP):
 //!
 //! 1. A pubblica nella Tabella 2 una [`Request`] cifrata con una chiave derivata dall'hash
-//!    del file: contiene la sua private route e l'impegno `H(rA)`.
-//! 2. B, che possiede il file, chiama A con [`Call::Offer`] e il proprio impegno `H(rB)`.
-//!    A risponde [`Reply::Accept`] rivelando `rA` e il proprio endpoint dati effimero.
-//! 3. B chiama A con [`Call::Reveal`] rivelando `rB` e il proprio endpoint dati effimero.
-//!    A verifica l'impegno e risponde [`Reply::Ack`].
+//!    del file: contiene la sua private route.
+//! 2. Ogni fornitore B che possiede il file chiama A con [`Call::Offer`], un proprio
+//!    identificativo d'offerta e l'impegno `H(rB)`. A risponde [`Reply::Accept`] con il
+//!    proprio impegno `H(rA)` (un segreto nuovo per ogni offerta) e l'endpoint dati effimero.
+//! 3. B rivela `rB` e il proprio endpoint con [`Call::Reveal`]. A verifica e rivela `rA`
+//!    con [`Reply::Revealed`].
 //! 4. Entrambi calcolano lo stesso relay con [`select_relay`] e si collegano lì.
 //!
-//! Nessuno dei due può scegliere il relay: B si impegna prima di vedere `rA`,
-//! A rivela `rA` solo dopo aver ricevuto l'impegno di B.
+//! Entrambi si impegnano prima che chiunque riveli: nessuno dei due può scegliere il relay.
+//! Con più fornitori ogni coppia ha segreti propri, quindi fornitori in combutta non
+//! possono usare il segreto rivelato a uno per pilotare il relay di un altro.
 
 use serde::{Deserialize, Serialize};
 
 /// Versione del protocollo di trattativa.
-pub const VERSION: u8 = 1;
+pub const VERSION: u8 = 2;
 
 /// Numero di sottochiavi del record DHT che fa da Tabella 2 per un file:
 /// ogni richiesta finisce in una sottochiave a caso.
@@ -24,14 +26,13 @@ pub const REQUEST_SLOTS: u16 = 32;
 
 pub type Bytes32 = [u8; 32];
 pub type SessionId = [u8; 16];
+pub type OfferId = [u8; 16];
 
 /// Richiesta pubblicata da A nella Tabella 2 (in chiaro solo per chi conosce l'hash del file).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Request {
     pub version: u8,
     pub session: SessionId,
-    /// Impegno di A: `commit(rA, Role::Requester, session)`.
-    pub commit_a: Bytes32,
     /// Private route di A sulla rete dei messaggi (blob opaco).
     pub route: Vec<u8>,
     /// Momento di pubblicazione (secondi Unix), per scartare richieste vecchie.
@@ -43,6 +44,7 @@ pub struct Request {
 pub enum Call {
     Offer {
         session: SessionId,
+        offer: OfferId,
         commit_b: Bytes32,
         size: u64,
         /// Impronta della lista dei relay usata da B: deve coincidere con quella di A.
@@ -50,6 +52,7 @@ pub enum Call {
     },
     Reveal {
         session: SessionId,
+        offer: OfferId,
         reveal_b: Bytes32,
         /// Chiave pubblica effimera dell'endpoint dati di B.
         endpoint_b: Bytes32,
@@ -60,11 +63,13 @@ pub enum Call {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Reply {
     Accept {
-        reveal_a: Bytes32,
-        /// Chiave pubblica effimera dell'endpoint dati di A.
+        commit_a: Bytes32,
+        /// Chiave pubblica effimera dell'endpoint dati di A (una per fornitore).
         endpoint_a: Bytes32,
     },
-    Ack,
+    Revealed {
+        reveal_a: Bytes32,
+    },
     /// A ha già un fornitore o la sessione non è più valida.
     Busy,
     Error(String),
@@ -77,11 +82,20 @@ pub enum Role {
     Provider = 2,
 }
 
-/// Impegno su un valore segreto, legato al ruolo e alla sessione.
-pub fn commit(secret: &Bytes32, role: Role, session: &SessionId) -> Bytes32 {
-    let mut h = blake3::Hasher::new_derive_key("latens v1 commit");
+/// Contesto di una coppia richiedente-fornitore: sessione più identificativo d'offerta.
+pub fn pair_context(session: &SessionId, offer: &OfferId) -> [u8; 32] {
+    let mut c = [0u8; 32];
+    c[..16].copy_from_slice(session);
+    c[16..].copy_from_slice(offer);
+    c
+}
+
+/// Impegno su un valore segreto, legato al ruolo e al contesto della coppia.
+pub fn commit(secret: &Bytes32, role: Role, ctx: &[u8]) -> Bytes32 {
+    let mut h = blake3::Hasher::new_derive_key("latens v2 commit");
     h.update(&[role as u8]);
-    h.update(session);
+    h.update(&(ctx.len() as u32).to_le_bytes());
+    h.update(ctx);
     h.update(secret);
     *h.finalize().as_bytes()
 }
@@ -99,12 +113,13 @@ pub fn relays_digest(relays: &[String]) -> Bytes32 {
     *h.finalize().as_bytes()
 }
 
-/// Sceglie il relay con rendezvous hashing sul seme comune `H(rA ‖ rB ‖ session)`.
+/// Sceglie il relay con rendezvous hashing sul seme comune `H(ctx ‖ rA ‖ rB)`.
 /// Restituisce l'indice nella lista passata. Panica se la lista è vuota.
-pub fn select_relay(relays: &[String], reveal_a: &Bytes32, reveal_b: &Bytes32, session: &SessionId) -> usize {
+pub fn select_relay(relays: &[String], reveal_a: &Bytes32, reveal_b: &Bytes32, ctx: &[u8]) -> usize {
     assert!(!relays.is_empty(), "lista relay vuota");
-    let mut seed = blake3::Hasher::new_derive_key("latens v1 relay seed");
-    seed.update(session);
+    let mut seed = blake3::Hasher::new_derive_key("latens v2 relay seed");
+    seed.update(&(ctx.len() as u32).to_le_bytes());
+    seed.update(ctx);
     seed.update(reveal_a);
     seed.update(reveal_b);
     let seed = seed.finalize();
@@ -219,10 +234,10 @@ mod tests {
     #[test]
     fn commit_dipende_da_ruolo_e_sessione() {
         let s = [7u8; 32];
-        let c1 = commit(&s, Role::Requester, &[1; 16]);
-        assert_ne!(c1, commit(&s, Role::Provider, &[1; 16]));
-        assert_ne!(c1, commit(&s, Role::Requester, &[2; 16]));
-        assert_eq!(c1, commit(&s, Role::Requester, &[1; 16]));
+        let c1 = commit(&s, Role::Requester, &pair_context(&[1; 16], &[1; 16]));
+        assert_ne!(c1, commit(&s, Role::Provider, &pair_context(&[1; 16], &[1; 16])));
+        assert_ne!(c1, commit(&s, Role::Requester, &pair_context(&[1; 16], &[2; 16])));
+        assert_eq!(c1, commit(&s, Role::Requester, &pair_context(&[1; 16], &[1; 16])));
     }
 
     #[test]
@@ -265,9 +280,9 @@ mod tests {
 
     #[test]
     fn messaggi_si_codificano_e_decodificano() {
-        let req = Request { version: VERSION, session: [1; 16], commit_a: [2; 32], route: vec![3; 100], created: 42 };
+        let req = Request { version: VERSION, session: [1; 16], route: vec![3; 100], created: 42 };
         assert_eq!(decode::<Request>(&encode(&req)), Some(req));
-        let call = Call::Reveal { session: [1; 16], reveal_b: [5; 32], endpoint_b: [6; 32] };
+        let call = Call::Reveal { session: [1; 16], offer: [2; 16], reveal_b: [5; 32], endpoint_b: [6; 32] };
         assert_eq!(decode::<Call>(&encode(&call)), Some(call));
     }
 }
