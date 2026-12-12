@@ -10,6 +10,7 @@
 pub mod proto;
 
 pub mod catalog;
+pub mod credits;
 pub mod directory;
 pub mod pow;
 pub mod private;

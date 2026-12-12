@@ -20,7 +20,7 @@
 use serde::{Deserialize, Serialize};
 
 /// Versione del protocollo di trattativa.
-pub const VERSION: u8 = 4;
+pub const VERSION: u8 = 5;
 
 /// Relay provati al massimo per una coppia, nell'ordine estratto: il primo più due riserve.
 pub const MAX_RELAY_ATTEMPTS: usize = 3;
@@ -57,6 +57,9 @@ pub enum Call {
         size: u64,
         /// Relay che B conosce (directory più configurazione), in forma canonica.
         relays: Vec<String>,
+        /// B ha i posti in upload pieni: l'offerta andrà in coda, e un gettone di
+        /// contributo la fa passare davanti.
+        queued: bool,
     },
     Reveal {
         session: SessionId,
@@ -83,6 +86,8 @@ pub enum Reply {
         endpoint_a: Bytes32,
         /// Relay noti a entrambi: tra questi viene estratto quello del trasferimento.
         relays: Vec<String>,
+        /// Gettone di contributo (codificato) se l'offerta era in coda.
+        token: Option<Vec<u8>>,
     },
     Revealed {
         reveal_a: Bytes32,
@@ -121,13 +126,23 @@ pub fn commit(secret: &Bytes32, role: Role, ctx: &[u8]) -> Bytes32 {
 
 /// Sceglie il relay con rendezvous hashing sul seme comune `H(ctx ‖ rA ‖ rB)`.
 /// Restituisce l'indice nella lista passata. Panica se la lista è vuota.
-pub fn select_relay(relays: &[String], reveal_a: &Bytes32, reveal_b: &Bytes32, ctx: &[u8]) -> usize {
+pub fn select_relay(
+    relays: &[String],
+    reveal_a: &Bytes32,
+    reveal_b: &Bytes32,
+    ctx: &[u8],
+) -> usize {
     rank_relays(relays, reveal_a, reveal_b, ctx)[0]
 }
 
 /// Ordine completo dei relay dal seme comune: il primo è quello estratto, i successivi le
 /// riserve in caso di guasto. Nessuna delle due parti lo sceglie: è fissato da rA e rB.
-pub fn rank_relays(relays: &[String], reveal_a: &Bytes32, reveal_b: &Bytes32, ctx: &[u8]) -> Vec<usize> {
+pub fn rank_relays(
+    relays: &[String],
+    reveal_a: &Bytes32,
+    reveal_b: &Bytes32,
+    ctx: &[u8],
+) -> Vec<usize> {
     assert!(!relays.is_empty(), "lista relay vuota");
     let mut seed = blake3::Hasher::new_derive_key("latens v2 relay seed");
     seed.update(&(ctx.len() as u32).to_le_bytes());
@@ -241,16 +256,27 @@ mod tests {
     use super::*;
 
     fn relays() -> Vec<String> {
-        (0..10).map(|i| format!("https://relay{i}.example:3340")).collect()
+        (0..10)
+            .map(|i| format!("https://relay{i}.example:3340"))
+            .collect()
     }
 
     #[test]
     fn commit_dipende_da_ruolo_e_sessione() {
         let s = [7u8; 32];
         let c1 = commit(&s, Role::Requester, &pair_context(&[1; 16], &[1; 16]));
-        assert_ne!(c1, commit(&s, Role::Provider, &pair_context(&[1; 16], &[1; 16])));
-        assert_ne!(c1, commit(&s, Role::Requester, &pair_context(&[1; 16], &[2; 16])));
-        assert_eq!(c1, commit(&s, Role::Requester, &pair_context(&[1; 16], &[1; 16])));
+        assert_ne!(
+            c1,
+            commit(&s, Role::Provider, &pair_context(&[1; 16], &[1; 16]))
+        );
+        assert_ne!(
+            c1,
+            commit(&s, Role::Requester, &pair_context(&[1; 16], &[2; 16]))
+        );
+        assert_eq!(
+            c1,
+            commit(&s, Role::Requester, &pair_context(&[1; 16], &[1; 16]))
+        );
     }
 
     #[test]
@@ -286,11 +312,25 @@ mod tests {
 
     #[test]
     fn messaggi_si_codificano_e_decodificano() {
-        let req = Request { version: VERSION, session: [1; 16], route: vec![3; 100], created: 42 };
+        let req = Request {
+            version: VERSION,
+            session: [1; 16],
+            route: vec![3; 100],
+            created: 42,
+        };
         assert_eq!(decode::<Request>(&encode(&req)), Some(req));
-        let call = Call::Reveal { session: [1; 16], offer: [2; 16], reveal_b: [5; 32], endpoint_b: [6; 32] };
+        let call = Call::Reveal {
+            session: [1; 16],
+            offer: [2; 16],
+            reveal_b: [5; 32],
+            endpoint_b: [6; 32],
+        };
         assert_eq!(decode::<Call>(&encode(&call)), Some(call));
-        let call = Call::Switch { session: [1; 16], offer: [2; 16], attempt: 1 };
+        let call = Call::Switch {
+            session: [1; 16],
+            offer: [2; 16],
+            attempt: 1,
+        };
         assert_eq!(decode::<Call>(&encode(&call)), Some(call));
     }
 

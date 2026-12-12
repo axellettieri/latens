@@ -37,6 +37,9 @@ pub struct Config {
     pub gui_port: u16,
     /// Fornitori in parallelo per ogni download.
     pub max_sources: usize,
+    /// Upload contemporanei al massimo (tutti i contenuti insieme); oltre, si fa la coda
+    /// e chi porta un gettone di contributo passa davanti.
+    pub max_uploads: usize,
 }
 
 impl Default for Config {
@@ -55,20 +58,25 @@ impl Default for Config {
             relay_public_url: None,
             gui_port: 0,
             max_sources: 4,
+            max_uploads: 4,
         }
     }
 }
 
 fn default_download_folder() -> PathBuf {
-    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from);
-    home.map(|h| h.join("Downloads").join("Latens")).unwrap_or_else(|| PathBuf::from("Latens-download"))
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from);
+    home.map(|h| h.join("Downloads").join("Latens"))
+        .unwrap_or_else(|| PathBuf::from("Latens-download"))
 }
 
 impl Config {
     pub fn load_or_default(data_dir: &Path) -> Result<Self> {
         let path = data_dir.join("config.json");
         let mut cfg: Config = match std::fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).with_context(|| format!("{} non valido", path.display()))?,
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .with_context(|| format!("{} non valido", path.display()))?,
             Err(_) => Config::default(),
         };
         cfg.sanitize();
@@ -78,16 +86,25 @@ impl Config {
     pub fn save(&self, data_dir: &Path) -> Result<()> {
         std::fs::create_dir_all(data_dir)?;
         let path = data_dir.join("config.json");
-        std::fs::write(&path, serde_json::to_vec_pretty(self)?).with_context(|| format!("scrittura {}", path.display()))
+        std::fs::write(&path, serde_json::to_vec_pretty(self)?)
+            .with_context(|| format!("scrittura {}", path.display()))
     }
 
     /// Riporta i valori nei limiti ammessi.
     pub fn sanitize(&mut self) {
         self.relay_limit_mbit = self.relay_limit_mbit.max(MIN_RELAY_MBIT);
-        self.relay_total_mbit = self.relay_total_mbit.filter(|t| *t > 0).map(|t| t.max(MIN_RELAY_MBIT));
+        self.relay_total_mbit = self
+            .relay_total_mbit
+            .filter(|t| *t > 0)
+            .map(|t| t.max(MIN_RELAY_MBIT));
         self.max_sources = self.max_sources.clamp(1, 16);
+        self.max_uploads = self.max_uploads.clamp(1, 32);
         self.relays.retain(|r| !r.trim().is_empty());
-        if self.network_key.as_deref().is_some_and(|k| k.trim().is_empty()) {
+        if self
+            .network_key
+            .as_deref()
+            .is_some_and(|k| k.trim().is_empty())
+        {
             self.network_key = None;
         }
     }
@@ -99,7 +116,11 @@ mod tests {
 
     #[test]
     fn il_limite_del_relay_non_si_azzera() {
-        let mut c = Config { relay_limit_mbit: 0, max_sources: 0, ..Config::default() };
+        let mut c = Config {
+            relay_limit_mbit: 0,
+            max_sources: 0,
+            ..Config::default()
+        };
         c.sanitize();
         assert_eq!(c.relay_limit_mbit, MIN_RELAY_MBIT);
         assert_eq!(c.max_sources, 1);
@@ -108,7 +129,10 @@ mod tests {
     #[test]
     fn salva_e_ricarica() {
         let dir = tempfile::tempdir().unwrap();
-        let c = Config { relays: vec!["http://r:1".into()], ..Config::default() };
+        let c = Config {
+            relays: vec!["http://r:1".into()],
+            ..Config::default()
+        };
         c.save(dir.path()).unwrap();
         let d = Config::load_or_default(dir.path()).unwrap();
         assert_eq!(d.relays, c.relays);

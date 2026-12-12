@@ -9,8 +9,8 @@ use std::{
 use anyhow::Result;
 use latens::{
     catalog::{
-        keyword_keys, normalize_keywords, size_mib, CatalogEntry, ContentKind, CATALOG_SLOTS, CATALOG_VERSION,
-        ENTRY_MAX_AGE_SECS, MAX_KEYWORDS, MAX_PER_PUBLISHER,
+        keyword_keys, normalize_keywords, size_mib, CatalogEntry, ContentKind, CATALOG_SLOTS,
+        CATALOG_VERSION, ENTRY_MAX_AGE_SECS, MAX_KEYWORDS, MAX_PER_PUBLISHER,
     },
     pow::{id_pow_ok, ID_POW_BITS},
     proto::{decode, encode, open, seal, Bytes32},
@@ -22,7 +22,10 @@ use crate::{
 };
 
 fn now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 /// Pseudonimo con cui il nodo firma le voci che pubblica. Resta uguale tra un avvio e l'altro
@@ -52,7 +55,9 @@ fn read_entry(seal_key: &Bytes32, data: &[u8], now: u64) -> Option<CatalogEntry>
     if entry.version != CATALOG_VERSION || now.saturating_sub(entry.created) > ENTRY_MAX_AGE_SECS {
         return None;
     }
-    if !id_pow_ok(&entry.publisher, entry.id_pow, ID_POW_BITS) || !verify(&entry.publisher, &entry.signing_bytes(), &entry.signature) {
+    if !id_pow_ok(&entry.publisher, entry.id_pow, ID_POW_BITS)
+        || !verify(&entry.publisher, &entry.signing_bytes(), &entry.signature)
+    {
         return None;
     }
     Some(entry)
@@ -68,7 +73,16 @@ pub async fn publish(
     name: &str,
     extra_keywords: &[String],
 ) -> Result<usize> {
-    publish_kind(control, identity, hash, ContentKind::File, size, name, extra_keywords).await
+    publish_kind(
+        control,
+        identity,
+        hash,
+        ContentKind::File,
+        size,
+        name,
+        extra_keywords,
+    )
+    .await
 }
 
 /// Come [`publish`], per un file o una cartella pubblicata.
@@ -141,7 +155,12 @@ pub async fn publish_kind(
             }
             let idx = mine.or(free).or(oldest.map(|(_, i)| i)).unwrap_or(0);
             control
-                .write_slot(&keys.owner_seed, CATALOG_SLOTS, idx as u16, seal(&keys.seal_key, &plain, random24()))
+                .write_slot(
+                    &keys.owner_seed,
+                    CATALOG_SLOTS,
+                    idx as u16,
+                    seal(&keys.seal_key, &plain, random24()),
+                )
                 .await?;
             anyhow::Ok(())
         });
@@ -184,15 +203,23 @@ pub async fn search(control: &Control, query: &str) -> Result<Vec<SearchHit>> {
             let keys = keyword_keys(&kw);
             let slots = control.read_slots(&keys.owner_seed, CATALOG_SLOTS).await?;
             let t = now();
-            let entries: Vec<CatalogEntry> =
-                slots.into_iter().flatten().filter_map(|d| read_entry(&keys.seal_key, &d, t)).collect();
+            let entries: Vec<CatalogEntry> = slots
+                .into_iter()
+                .flatten()
+                .filter_map(|d| read_entry(&keys.seal_key, &d, t))
+                .collect();
             // Uno pseudonimo che occupa troppe caselle della stessa parola sta facendo spam:
             // le sue voci in questo record non contano.
             let mut per_pub: HashMap<Bytes32, usize> = HashMap::new();
             for e in &entries {
                 *per_pub.entry(e.publisher).or_default() += 1;
             }
-            anyhow::Ok(entries.into_iter().filter(|e| per_pub[&e.publisher] <= MAX_PER_PUBLISHER).collect::<Vec<_>>())
+            anyhow::Ok(
+                entries
+                    .into_iter()
+                    .filter(|e| per_pub[&e.publisher] <= MAX_PER_PUBLISHER)
+                    .collect::<Vec<_>>(),
+            )
         });
     }
 
@@ -226,11 +253,27 @@ pub async fn search(control: &Control, query: &str) -> Result<Vec<SearchHit>> {
     let mut hits: Vec<SearchHit> = by_hash
         .into_iter()
         .map(|((hash, kind), a)| {
-            let name = a.names.into_iter().max_by_key(|(_, n)| *n).map(|(n, _)| n).unwrap_or_default();
-            SearchHit { hash, kind, name, size_mib: a.size_mib, publishers: a.publishers.len(), newest: a.newest }
+            let name = a
+                .names
+                .into_iter()
+                .max_by_key(|(_, n)| *n)
+                .map(|(n, _)| n)
+                .unwrap_or_default();
+            SearchHit {
+                hash,
+                kind,
+                name,
+                size_mib: a.size_mib,
+                publishers: a.publishers.len(),
+                newest: a.newest,
+            }
         })
         .collect();
-    hits.sort_by(|a, b| b.publishers.cmp(&a.publishers).then(b.newest.cmp(&a.newest)));
+    hits.sort_by(|a, b| {
+        b.publishers
+            .cmp(&a.publishers)
+            .then(b.newest.cmp(&a.newest))
+    });
     Ok(hits)
 }
 
@@ -248,9 +291,15 @@ mod tests {
     async fn pubblica_e_trova_con_tutte_le_parole() {
         let c = Control::Mem(MemControl::default());
         let (a, b) = (ident(), ident());
-        publish(&c, &a, [1; 32], 5 << 20, "La Città Incantata 2001.mkv", &[]).await.unwrap();
-        publish(&c, &b, [1; 32], 5 << 20, "citta incantata.mkv", &[]).await.unwrap();
-        publish(&c, &a, [2; 32], 1 << 20, "Città di vetro.pdf", &[]).await.unwrap();
+        publish(&c, &a, [1; 32], 5 << 20, "La Città Incantata 2001.mkv", &[])
+            .await
+            .unwrap();
+        publish(&c, &b, [1; 32], 5 << 20, "citta incantata.mkv", &[])
+            .await
+            .unwrap();
+        publish(&c, &a, [2; 32], 1 << 20, "Città di vetro.pdf", &[])
+            .await
+            .unwrap();
 
         let hits = search(&c, "città incantata").await.unwrap();
         assert_eq!(hits.len(), 1);
@@ -266,14 +315,26 @@ mod tests {
     async fn ripubblicare_non_duplica_e_voce_alterata_scartata() {
         let c = Control::Mem(MemControl::default());
         let a = ident();
-        publish(&c, &a, [3; 32], 1, "prova unica.bin", &[]).await.unwrap();
-        publish(&c, &a, [3; 32], 1, "prova unica.bin", &[]).await.unwrap();
+        publish(&c, &a, [3; 32], 1, "prova unica.bin", &[])
+            .await
+            .unwrap();
+        publish(&c, &a, [3; 32], 1, "prova unica.bin", &[])
+            .await
+            .unwrap();
         let keys = keyword_keys("prova");
-        let used = c.read_slots(&keys.owner_seed, CATALOG_SLOTS).await.unwrap().iter().flatten().count();
+        let used = c
+            .read_slots(&keys.owner_seed, CATALOG_SLOTS)
+            .await
+            .unwrap()
+            .iter()
+            .flatten()
+            .count();
         assert_eq!(used, 1);
 
         // Spazzatura scritta da qualcuno nella stessa tabella: ignorata dalla ricerca.
-        c.write_slot(&keys.owner_seed, CATALOG_SLOTS, 5, vec![0xAB; 200]).await.unwrap();
+        c.write_slot(&keys.owner_seed, CATALOG_SLOTS, 5, vec![0xAB; 200])
+            .await
+            .unwrap();
         assert_eq!(search(&c, "prova").await.unwrap().len(), 1);
     }
 
@@ -281,9 +342,20 @@ mod tests {
     async fn pseudonimo_che_riempie_un_record_viene_ignorato() {
         let c = Control::Mem(MemControl::default());
         let (onesto, spammer) = (ident(), ident());
-        publish(&c, &onesto, [9; 32], 1, "spamtest buono.bin", &[]).await.unwrap();
+        publish(&c, &onesto, [9; 32], 1, "spamtest buono.bin", &[])
+            .await
+            .unwrap();
         for i in 0..(MAX_PER_PUBLISHER as u8 + 1) {
-            publish(&c, &spammer, [100 + i; 32], 1, &format!("spamtest falso {i}.bin"), &[]).await.unwrap();
+            publish(
+                &c,
+                &spammer,
+                [100 + i; 32],
+                1,
+                &format!("spamtest falso {i}.bin"),
+                &[],
+            )
+            .await
+            .unwrap();
         }
         let hits = search(&c, "spamtest").await.unwrap();
         assert_eq!(hits.len(), 1);

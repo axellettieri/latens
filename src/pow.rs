@@ -37,7 +37,9 @@ pub fn id_pow_ok(key: &Bytes32, nonce: u64, bits: u32) -> bool {
 
 /// Cerca il nonce più piccolo che soddisfa la difficoltà.
 pub fn find_id_pow(key: &Bytes32, bits: u32) -> u64 {
-    (0u64..).find(|n| id_pow_ok(key, *n, bits)).expect("lo spazio dei nonce non si esaurisce")
+    (0u64..)
+        .find(|n| id_pow_ok(key, *n, bits))
+        .expect("lo spazio dei nonce non si esaurisce")
 }
 
 #[cfg(test)]

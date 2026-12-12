@@ -99,13 +99,19 @@ pub fn keyword_keys(keyword: &str) -> KeywordKeys {
 /// senza estensioni tecniche e parole vuote, senza duplicati, in ordine.
 pub fn normalize_keywords(text: &str) -> Vec<String> {
     const STOP: &[&str] = &[
-        "il", "lo", "la", "le", "gli", "un", "una", "di", "da", "in", "con", "su", "per", "tra", "fra", "e", "ed",
-        "the", "of", "and", "an", "to", "a",
+        "il", "lo", "la", "le", "gli", "un", "una", "di", "da", "in", "con", "su", "per", "tra",
+        "fra", "e", "ed", "the", "of", "and", "an", "to", "a",
     ];
-    const TECH: &[&str] = &["mkv", "mp4", "avi", "mp3", "flac", "zip", "rar", "7z", "pdf", "epub", "iso", "bin"];
+    const TECH: &[&str] = &[
+        "mkv", "mp4", "avi", "mp3", "flac", "zip", "rar", "7z", "pdf", "epub", "iso", "bin",
+    ];
     let mut out: Vec<String> = Vec::new();
     for word in text.split(|c: char| !c.is_alphanumeric()) {
-        let w: String = word.chars().flat_map(fold_char).collect::<String>().to_lowercase();
+        let w: String = word
+            .chars()
+            .flat_map(fold_char)
+            .collect::<String>()
+            .to_lowercase();
         if w.chars().count() < 2 || STOP.contains(&w.as_str()) || TECH.contains(&w.as_str()) {
             continue;
         }
@@ -144,13 +150,22 @@ mod tests {
 
     #[test]
     fn ricerca_e_nome_danno_le_stesse_parole() {
-        assert_eq!(normalize_keywords("CITTÀ incantata"), normalize_keywords("citta_incantata"));
+        assert_eq!(
+            normalize_keywords("CITTÀ incantata"),
+            normalize_keywords("citta_incantata")
+        );
     }
 
     #[test]
     fn chiavi_diverse_per_parole_diverse() {
-        assert_ne!(keyword_keys("citta").owner_seed, keyword_keys("incantata").owner_seed);
-        assert_ne!(keyword_keys("citta").owner_seed, keyword_keys("citta").seal_key);
+        assert_ne!(
+            keyword_keys("citta").owner_seed,
+            keyword_keys("incantata").owner_seed
+        );
+        assert_ne!(
+            keyword_keys("citta").owner_seed,
+            keyword_keys("citta").seal_key
+        );
     }
 
     #[test]
@@ -164,7 +179,7 @@ mod tests {
             keywords: vec!["prova".into()],
             created: 1,
             publisher: [2; 32],
-                id_pow: 0,
+            id_pow: 0,
             signature: vec![],
         };
         let mut f = e.clone();

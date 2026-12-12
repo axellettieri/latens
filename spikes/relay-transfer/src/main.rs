@@ -182,7 +182,11 @@ async fn fetch(ep: &Endpoint, peer: EndpointId, relay: RelayUrl) -> Result<()> {
         total as f64 / CHUNK as f64 / secs,
         total as f64 * 8.0 / 1e6 / secs
     );
-    println!("percorsi: {} aperti, diretto: {}", paths.len(), if direct { "SÌ" } else { "no" });
+    println!(
+        "percorsi: {} aperti, diretto: {}",
+        paths.len(),
+        if direct { "SÌ" } else { "no" }
+    );
     if direct {
         bail!("trovato un percorso diretto: il relay-only non è rispettato");
     }

@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::proto::Bytes32;
 
-pub const DIRECTORY_VERSION: u8 = 1;
+pub const DIRECTORY_VERSION: u8 = 2;
 
 /// Caselle del record della directory.
 pub const DIRECTORY_SLOTS: u16 = 64;
@@ -36,6 +36,8 @@ pub struct RelayAnnounce {
     pub limit_mbit: u32,
     /// Private route Veilid a cui chiedere verifiche di raggiungibilità (vuota = non le offre).
     pub probe_route: Vec<u8>,
+    /// Chiavi pubbliche con cui firma i gettoni di contributo: periodo corrente e precedente.
+    pub issuer_keys: Vec<crate::credits::IssuerKey>,
     /// Secondi Unix della pubblicazione.
     pub created: u64,
     /// Chiave pubblica Ed25519 dell'identità del nodo.
@@ -48,9 +50,17 @@ pub struct RelayAnnounce {
 
 impl RelayAnnounce {
     pub fn signing_bytes(&self) -> Vec<u8> {
-        let unsigned =
-            (self.version, &self.url, self.limit_mbit, &self.probe_route, self.created, &self.node, self.id_pow);
-        let mut out = b"latens v1 relay announce".to_vec();
+        let unsigned = (
+            self.version,
+            &self.url,
+            self.limit_mbit,
+            &self.probe_route,
+            &self.issuer_keys,
+            self.created,
+            &self.node,
+            self.id_pow,
+        );
+        let mut out = b"latens v2 relay announce".to_vec();
         out.extend(postcard::to_allocvec(&unsigned).expect("serializzazione in memoria"));
         out
     }
@@ -69,15 +79,19 @@ pub fn directory_keys() -> DirectoryKeys {
     }
 }
 
-/// Richiesta di verifica: "prova a collegarti a questo URL".
+/// Richiesta di verifica: "prova a collegarti a questo URL", con i gettoni da firmare alla
+/// cieca se la verifica riesce (chiave di emissione del periodo indicato).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProbeCall {
     pub url: String,
+    pub period: u32,
+    pub blinded: Vec<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ProbeReply {
-    Reachable,
+    /// Raggiungibile; firme cieche dei gettoni (vuote se l'emissione non è dovuta ora).
+    Reachable(Vec<Vec<u8>>),
     Unreachable(String),
 }
 
@@ -88,7 +102,11 @@ pub fn canonical(url: &str) -> String {
 
 /// Lista canonica: URL canonici, ordinati, senza duplicati, al massimo [`MAX_RELAYS`].
 pub fn normalize_relays(list: &[String]) -> Vec<String> {
-    let mut v: Vec<String> = list.iter().map(|s| canonical(s)).filter(|s| !s.is_empty()).collect();
+    let mut v: Vec<String> = list
+        .iter()
+        .map(|s| canonical(s))
+        .filter(|s| !s.is_empty())
+        .collect();
     v.sort_unstable();
     v.dedup();
     v.truncate(MAX_RELAYS);
@@ -99,7 +117,9 @@ pub fn normalize_relays(list: &[String]) -> Vec<String> {
 pub fn intersect(mine: &[String], theirs: &[String]) -> Vec<String> {
     let mine = normalize_relays(mine);
     let theirs = normalize_relays(theirs);
-    mine.into_iter().filter(|r| theirs.binary_search(r).is_ok()).collect()
+    mine.into_iter()
+        .filter(|r| theirs.binary_search(r).is_ok())
+        .collect()
 }
 
 /// Regola di accettazione di una lista comune proposta dall'altra parte: dev'essere
@@ -145,6 +165,7 @@ mod tests {
             url: "http://1.2.3.4:3340".into(),
             limit_mbit: 50,
             probe_route: vec![1, 2, 3],
+            issuer_keys: vec![],
             created: 10,
             node: [7; 32],
             id_pow: 99,
@@ -153,6 +174,9 @@ mod tests {
         let mut b = a.clone();
         b.url = "http://1.2.3.5:3340".into();
         assert_ne!(a.signing_bytes(), b.signing_bytes());
-        assert_eq!(crate::proto::decode::<RelayAnnounce>(&crate::proto::encode(&a)), Some(a));
+        assert_eq!(
+            crate::proto::decode::<RelayAnnounce>(&crate::proto::encode(&a)),
+            Some(a)
+        );
     }
 }
