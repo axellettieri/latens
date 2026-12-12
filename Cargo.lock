@@ -3177,6 +3177,7 @@ dependencies = [
  "open",
  "serde",
  "serde_json",
+ "sysinfo",
  "tao",
  "tempfile",
  "tokio",
@@ -5712,6 +5713,16 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "sysinfo"
+version = "0.40.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0ebe31c61260d7bc4bfc204a2d096c428a4c9ef59ca48bfa693d17fec4f129ad"
+dependencies = [
+ "libc",
+ "windows",
 ]
 
 [[package]]

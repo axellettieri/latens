@@ -20,7 +20,13 @@
 use serde::{Deserialize, Serialize};
 
 /// Versione del protocollo di trattativa.
-pub const VERSION: u8 = 3;
+pub const VERSION: u8 = 4;
+
+/// Relay provati al massimo per una coppia, nell'ordine estratto: il primo più due riserve.
+pub const MAX_RELAY_ATTEMPTS: usize = 3;
+
+/// Codice di chiusura QUIC con cui A chiede a B di passare al relay successivo.
+pub const SWITCH_CODE: u32 = 0x5357;
 
 /// Numero di sottochiavi del record DHT che fa da Tabella 2 per un file:
 /// ogni richiesta finisce in una sottochiave a caso.
@@ -59,6 +65,13 @@ pub enum Call {
         /// Chiave pubblica effimera dell'endpoint dati di B.
         endpoint_b: Bytes32,
     },
+    /// B passa al relay successivo dell'ordine estratto (`attempt` parte da 0): quello
+    /// corrente è pieno, non risponde, o A non è arrivato o ha chiesto il cambio.
+    Switch {
+        session: SessionId,
+        offer: OfferId,
+        attempt: u8,
+    },
 }
 
 /// Risposte di A alle chiamate di B.
@@ -74,6 +87,8 @@ pub enum Reply {
     Revealed {
         reveal_a: Bytes32,
     },
+    /// A ha preso nota del cambio di relay.
+    Switched,
     /// A ha già un fornitore o la sessione non è più valida.
     Busy,
     Error(String),
@@ -107,6 +122,12 @@ pub fn commit(secret: &Bytes32, role: Role, ctx: &[u8]) -> Bytes32 {
 /// Sceglie il relay con rendezvous hashing sul seme comune `H(ctx ‖ rA ‖ rB)`.
 /// Restituisce l'indice nella lista passata. Panica se la lista è vuota.
 pub fn select_relay(relays: &[String], reveal_a: &Bytes32, reveal_b: &Bytes32, ctx: &[u8]) -> usize {
+    rank_relays(relays, reveal_a, reveal_b, ctx)[0]
+}
+
+/// Ordine completo dei relay dal seme comune: il primo è quello estratto, i successivi le
+/// riserve in caso di guasto. Nessuna delle due parti lo sceglie: è fissato da rA e rB.
+pub fn rank_relays(relays: &[String], reveal_a: &Bytes32, reveal_b: &Bytes32, ctx: &[u8]) -> Vec<usize> {
     assert!(!relays.is_empty(), "lista relay vuota");
     let mut seed = blake3::Hasher::new_derive_key("latens v2 relay seed");
     seed.update(&(ctx.len() as u32).to_le_bytes());
@@ -122,9 +143,10 @@ pub fn select_relay(relays: &[String], reveal_a: &Bytes32, reveal_b: &Bytes32, c
             h.update(r.trim_end_matches('/').as_bytes());
             (*h.finalize().as_bytes(), i)
         })
-        .min()
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
         .map(|(_, i)| i)
-        .expect("lista non vuota")
+        .collect()
 }
 
 /// Chiavi della Tabella 2 per un file, derivate dal suo hash.
@@ -268,5 +290,18 @@ mod tests {
         assert_eq!(decode::<Request>(&encode(&req)), Some(req));
         let call = Call::Reveal { session: [1; 16], offer: [2; 16], reveal_b: [5; 32], endpoint_b: [6; 32] };
         assert_eq!(decode::<Call>(&encode(&call)), Some(call));
+        let call = Call::Switch { session: [1; 16], offer: [2; 16], attempt: 1 };
+        assert_eq!(decode::<Call>(&encode(&call)), Some(call));
+    }
+
+    #[test]
+    fn ordine_dei_relay_completo_e_coerente_con_l_estrazione() {
+        let relays: Vec<String> = (0..7).map(|i| format!("http://10.0.0.{i}:3340")).collect();
+        let order = rank_relays(&relays, &[1; 32], &[2; 32], b"ctx");
+        let mut sorted = order.clone();
+        sorted.sort();
+        assert_eq!(sorted, (0..7).collect::<Vec<_>>());
+        assert_eq!(order[0], select_relay(&relays, &[1; 32], &[2; 32], b"ctx"));
+        assert_ne!(order, rank_relays(&relays, &[1; 32], &[3; 32], b"ctx"));
     }
 }

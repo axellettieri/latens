@@ -18,12 +18,16 @@ use iroh_relay::server::{RelayConfig, RelayUrls, Server, ServerConfig};
 use tokio::sync::oneshot;
 
 /// Limiti di banda di un relay.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Clone, Default)]
 pub struct RelayLimits {
     /// Byte al secondo accettati da ciascun client (None = illimitato).
     pub per_client: Option<u32>,
     /// Byte al secondo in totale, per direzione, tra tutti i client (None = illimitato).
+    /// Oltre il 90% del tetto (misurato sulla linea, traffico estraneo compreso) il relay
+    /// rifiuta le connessioni nuove: i due nodi passano al relay successivo.
     pub total: Option<u64>,
+    /// Misura del traffico da usare (None = contatori di sistema). Serve ai test.
+    pub load: Option<Arc<crate::load::NetLoad>>,
 }
 
 /// Relay in esecuzione: il server iroh ed eventualmente il proxy che applica il tetto totale.
@@ -60,7 +64,8 @@ pub async fn spawn_relay(bind: SocketAddr, public_url: Option<String>, limits: R
             let inner_addr = inner.local_addr()?;
             outer.set_nonblocking(true)?;
             let outer = tokio::net::TcpListener::from_std(outer)?;
-            (inner, Some(tokio::spawn(throttled_proxy(outer, inner_addr, bps))))
+            let load = limits.load.clone().unwrap_or_else(crate::load::NetLoad::spawn_monitor);
+            (inner, Some(tokio::spawn(throttled_proxy(outer, inner_addr, bps, load))))
         }
     };
     let local_port = listener.local_addr()?.port();
@@ -117,13 +122,29 @@ impl Bucket {
     }
 }
 
-async fn throttled_proxy(outer: tokio::net::TcpListener, inner: SocketAddr, bps: u64) {
+async fn throttled_proxy(outer: tokio::net::TcpListener, inner: SocketAddr, bps: u64, load: Arc<crate::load::NetLoad>) {
     let up = Arc::new(Bucket::new(bps));
     let down = Arc::new(Bucket::new(bps));
     loop {
-        let Ok((client, _)) = outer.accept().await else { continue };
-        let (up, down) = (up.clone(), down.clone());
+        let Ok((mut client, _)) = outer.accept().await else { continue };
+        let (up, down, load) = (up.clone(), down.clone(), load.clone());
         tokio::spawn(async move {
+            // Linea satura: niente connessioni nuove (le verifiche /ping passano sempre,
+            // altrimenti un relay pieno verrebbe scambiato per irraggiungibile).
+            if crate::load::saturated(load.bytes_per_sec(), bps) {
+                let mut head = [0u8; 16];
+                let n = match tokio::time::timeout(Duration::from_secs(5), client.peek(&mut head)).await {
+                    Ok(Ok(n)) => n,
+                    _ => return,
+                };
+                if !head[..n].starts_with(b"GET /ping") {
+                    use tokio::io::AsyncWriteExt;
+                    let _ = client
+                        .write_all(b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 60\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                    return;
+                }
+            }
             let Ok(server) = tokio::net::TcpStream::connect(inner).await else { return };
             client.set_nodelay(true).ok();
             server.set_nodelay(true).ok();
@@ -167,6 +188,24 @@ pub fn dial_url(relay: &RelayUrl) -> RelayUrl {
     }
 }
 
+/// Il relay accetta connessioni nuove? Un relay saturo risponde subito 503 (vedi
+/// [`RelayLimits::total`]); qualunque altra risposta, o nessuna, lascia decidere al
+/// collegamento vero.
+pub async fn relay_full(relay: &RelayUrl) -> bool {
+    let dial = dial_url(relay);
+    let (Some(host), Some(port)) = (dial.host_str(), dial.port_or_known_default()) else { return false };
+    let host = host.trim_start_matches('[').trim_end_matches(']').to_string();
+    let fut = async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut s = tokio::net::TcpStream::connect((host.as_str(), port)).await?;
+        s.write_all(b"GET /latens-ammissione HTTP/1.1\r\nHost: relay\r\nConnection: close\r\n\r\n").await?;
+        let mut buf = [0u8; 16];
+        let n = s.read(&mut buf).await?;
+        anyhow::Ok(buf[..n].starts_with(b"HTTP/1.1 503"))
+    };
+    matches!(tokio::time::timeout(Duration::from_secs(5), fut).await, Ok(Ok(true)))
+}
+
 /// Endpoint che comunica SOLO tramite il relay indicato: nessun socket diretto,
 /// nessun relay di terzi, nessun indirizzo IP pubblicato. Chiave effimera passata dal chiamante.
 pub async fn relay_only_endpoint(secret: SecretKey, relay: RelayUrl, alpns: Vec<Vec<u8>>) -> Result<Endpoint> {
@@ -197,17 +236,33 @@ pub fn random32() -> [u8; 32] {
 
 /// Serve i blob solo al richiedente atteso, una sola connessione, poi segnala la fine.
 /// Non inoltra `shutdown` allo store: lo store è condiviso tra più trasferimenti.
+/// Come si è chiusa la connessione servita.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServeOutcome {
+    /// A ha finito (o ha chiuso normalmente).
+    Done,
+    /// A chiede di passare al relay successivo.
+    Switch,
+}
+
 #[derive(Debug, Clone)]
 pub struct GatedBlobs {
     blobs: BlobsProtocol,
     expected: EndpointId,
-    done: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+    connected: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+    done: Arc<Mutex<Option<oneshot::Sender<ServeOutcome>>>>,
 }
 
 impl GatedBlobs {
-    pub fn new(blobs: BlobsProtocol, expected: EndpointId) -> (Self, oneshot::Receiver<()>) {
-        let (tx, rx) = oneshot::channel();
-        (Self { blobs, expected, done: Arc::new(Mutex::new(Some(tx))) }, rx)
+    /// Restituisce il gestore, il segnale "A è arrivato" e l'esito finale.
+    pub fn new(blobs: BlobsProtocol, expected: EndpointId) -> (Self, oneshot::Receiver<()>, oneshot::Receiver<ServeOutcome>) {
+        let (ctx, crx) = oneshot::channel();
+        let (dtx, drx) = oneshot::channel();
+        (
+            Self { blobs, expected, connected: Arc::new(Mutex::new(Some(ctx))), done: Arc::new(Mutex::new(Some(dtx))) },
+            crx,
+            drx,
+        )
     }
 }
 
@@ -217,9 +272,20 @@ impl ProtocolHandler for GatedBlobs {
             conn.close(1u32.into(), b"non atteso");
             return Ok(());
         }
-        let res = self.blobs.accept(conn).await;
-        if let Some(tx) = self.done.lock().unwrap().take() {
+        if let Some(tx) = self.connected.lock().unwrap().take() {
             let _ = tx.send(());
+        }
+        let res = self.blobs.accept(conn.clone()).await;
+        let outcome = match conn.close_reason() {
+            Some(iroh::endpoint::ConnectionError::ApplicationClosed(c))
+                if c.error_code.into_inner() == latens::proto::SWITCH_CODE as u64 =>
+            {
+                ServeOutcome::Switch
+            }
+            _ => ServeOutcome::Done,
+        };
+        if let Some(tx) = self.done.lock().unwrap().take() {
+            let _ = tx.send(outcome);
         }
         res
     }

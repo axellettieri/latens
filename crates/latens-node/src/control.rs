@@ -105,6 +105,14 @@ impl Control {
         }
     }
 
+    /// Traffico della rete dei messaggi (solo Veilid).
+    pub fn traffic(&self) -> Option<VeilidTraffic> {
+        match self {
+            Control::Mem(_) => None,
+            Control::Veilid(c) => Some(c.state.lock().unwrap().traffic),
+        }
+    }
+
     pub async fn shutdown(self) {
         if let Control::Veilid(c) = self {
             c.api.shutdown().await;
@@ -197,13 +205,16 @@ impl MemControl {
 
 /// Impostazioni della rete Veilid.
 pub struct VeilidSettings {
-    /// Chiave della rete privata di Latens. `None` = rete Veilid pubblica (solo per prove).
+    /// Chiave della rete privata di Latens. `None` = rete Veilid pubblica (scelta attuale finché la rete Latens è piccola).
     pub network_key: Option<String>,
     /// Nodi di bootstrap, es. `udp://217.160.210.204:5150`. Vuoto = quelli di default di Veilid.
     pub bootstrap: Vec<String>,
-    /// Porta fissa UDP/TCP del nodo Veilid. Serve a chi fa da bootstrap della rete privata
-    /// (gli altri la usano nel proprio `bootstrap`); `None` = scelta automatica.
+    /// Porta fissa UDP/TCP del nodo Veilid, da aprire sul router o sul firewall perché il
+    /// nodo sia raggiungibile anche in entrata (nodo completo); `None` = scelta automatica.
     pub listen_port: Option<u16>,
+    /// Il nodo fa da bootstrap della rete privata: risponde ai nodi nuovi e parte anche se
+    /// è il primo della rete.
+    pub bootstrap_server: bool,
 }
 
 #[derive(Clone)]
@@ -219,6 +230,24 @@ struct VeilidState {
     routes: HashMap<String, mpsc::Sender<IncomingCall>>,
     /// Record osservati -> canale delle notifiche di cambiamento.
     watches: HashMap<String, mpsc::Sender<Vec<u32>>>,
+    traffic: VeilidTraffic,
+}
+
+/// Traffico della rete dei messaggi misurato da Veilid stesso.
+#[derive(Debug, Clone, Copy, Default, serde::Serialize)]
+pub struct VeilidTraffic {
+    /// Byte al secondo adesso.
+    pub bps_down: u64,
+    pub bps_up: u64,
+    /// Byte totali dall'avvio (somma delle misure).
+    pub total_down: u64,
+    pub total_up: u64,
+    /// Secondi coperti dai totali.
+    pub seconds: u64,
+    /// Nodi con cui si è parlato di recente.
+    pub peers: usize,
+    #[serde(skip)]
+    last: Option<std::time::Instant>,
 }
 
 /// Cartella dello stato Veilid per una rete: ogni chiave di rete ha la sua, così i nodi
@@ -262,26 +291,31 @@ impl VeilidControl {
         if let Some(port) = settings.listen_port {
             config.network.protocol.udp.listen_address = format!(":{port}");
             config.network.protocol.tcp.listen_address = format!(":{port}");
+        }
+        if settings.bootstrap_server {
             config.network.routing_table.serve_direct_bootstrap = true;
         }
 
         let api = api_startup(callback, config).await.map_err(|e| anyhow!("avvio Veilid: {e}"))?;
-        api.attach().await.map_err(|e| anyhow!("attach Veilid: {e}"))?;
+        if let Err(e) = api.attach().await {
+            api.shutdown().await;
+            bail!("attach Veilid: {e}");
+        }
         let ready = VeilidStateAttachmentCondition {
             opt_min_state: Some(AttachmentState::AttachedWeak),
             opt_max_state: None,
             opt_public_internet_ready: Some(true),
             opt_local_network_ready: None,
         };
-        if settings.listen_port.is_some() {
+        if settings.bootstrap_server {
             // Nodo di bootstrap: può essere il primo della rete, nessuno da aspettare.
             // Attende al massimo 20 s che arrivi qualcuno, poi parte comunque.
             let _ = api.wait_for_attachment_condition(Some(ready), Some(Duration::from_secs(20))).await;
         } else {
-            let _ = api
-                .wait_for_attachment_condition(Some(ready), Some(Duration::from_secs(120)))
-                .await
-                .map_err(|e| anyhow!("rete Veilid non pronta entro 120 s: {e}"))?;
+            if let Err(e) = api.wait_for_attachment_condition(Some(ready), Some(Duration::from_secs(120))).await {
+                api.shutdown().await;
+                bail!("rete Veilid non pronta entro 120 s: {e}");
+            }
         }
 
         let rc = api
@@ -326,6 +360,21 @@ impl VeilidControl {
                                 .collect();
                             let _ = tx.try_send(subkeys);
                         }
+                    }
+                    VeilidUpdate::Network(n) => {
+                        let mut st = state2.lock().unwrap();
+                        let t = &mut st.traffic;
+                        let (down, up) = (n.bps_down.as_u64(), n.bps_up.as_u64());
+                        if let Some(last) = t.last {
+                            let dt = last.elapsed().as_secs_f64();
+                            t.total_down += (down as f64 * dt) as u64;
+                            t.total_up += (up as f64 * dt) as u64;
+                            t.seconds += dt as u64;
+                        }
+                        t.last = Some(std::time::Instant::now());
+                        t.bps_down = down;
+                        t.bps_up = up;
+                        t.peers = n.peers.len();
                     }
                     VeilidUpdate::Shutdown => break,
                     _ => {}

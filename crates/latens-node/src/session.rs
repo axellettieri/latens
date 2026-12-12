@@ -24,15 +24,15 @@ use iroh_blobs::{
 use latens::{
     directory::{acceptable, intersect},
     proto::{
-        commit, decode, encode, open, pair_context, seal, select_relay, table_keys, Bytes32, Call, OfferId, Reply,
-        Request, Role, SessionId, VERSION,
+        commit, decode, encode, open, pair_context, rank_relays, seal, table_keys, Bytes32, Call, OfferId, Reply,
+        Request, Role, SessionId, MAX_RELAY_ATTEMPTS, SWITCH_CODE, VERSION,
     },
 };
 use tokio::task::JoinSet;
 
 use crate::{
     control::{Control, IncomingCall},
-    data::{new_secret, random32, relay_only_endpoint, GatedBlobs},
+    data::{new_secret, random32, relay_only_endpoint, GatedBlobs, ServeOutcome},
     relays::RelayBook,
 };
 
@@ -46,6 +46,12 @@ fn offer_timeout(round: usize) -> Duration {
 const REQUEST_MAX_AGE: Duration = Duration::from_secs(180);
 /// Durata massima di un trasferimento lato fornitore.
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(3 * 60 * 60);
+/// Quanto il fornitore aspetta il richiedente su un relay prima di passare al successivo.
+const CONNECT_WAIT: Duration = Duration::from_secs(45);
+/// Un pezzo fermo per più di così = relay bloccato o troppo lento: si cambia relay.
+const PIECE_STALL: Duration = Duration::from_secs(45);
+/// Quanto il richiedente aspetta che il fornitore annunci il relay successivo.
+const SWITCH_WAIT: Duration = Duration::from_secs(70);
 /// Dimensione di un pezzo: 4 MiB = 4096 chunk BLAKE3 da 1 KiB.
 const PIECE_CHUNKS: u64 = 4096;
 const CHUNK: u64 = 1024;
@@ -167,19 +173,56 @@ impl Provider {
             bail!("il richiedente ha rivelato un valore che non corrisponde al suo impegno");
         }
 
-        // 3. Relay estratto: ci colleghiamo e serviamo solo l'endpoint di A.
-        let relay = parse_relay(&common, select_relay(&common, &reveal_a, &reveal_b, &ctx))?;
-        println!("[{tag}] relay estratto: {relay} (trattativa {:.1} s)", t.elapsed().as_secs_f64());
+        // 3. Ordine dei relay estratto: il primo, e due riserve se quello non funziona.
+        //    Serviamo solo l'endpoint di A.
+        let order = rank_relays(&common, &reveal_a, &reveal_b, &ctx);
         let expected = EndpointId::from_bytes(&endpoint_a).context("endpoint del richiedente non valido")?;
-        let ep = relay_only_endpoint(secret, relay, vec![iroh_blobs::ALPN.to_vec()]).await?;
-        let (gate, done) = GatedBlobs::new(BlobsProtocol::new(&self.store, None), expected);
-        let router = Router::builder(ep).accept(iroh_blobs::ALPN, gate).spawn();
-
-        let t = Instant::now();
-        let res = tokio::time::timeout(TRANSFER_TIMEOUT, done).await;
-        router.shutdown().await.ok();
-        res.context("trasferimento oltre il tempo massimo")?.ok();
-        Ok(Some(format!("{:.1} s", t.elapsed().as_secs_f64())))
+        let negotiated = t.elapsed();
+        for (attempt, &idx) in order.iter().take(MAX_RELAY_ATTEMPTS).enumerate() {
+            let relay = parse_relay(&common, idx)?;
+            if attempt == 0 {
+                println!("[{tag}] relay estratto: {relay} (trattativa {:.1} s)", negotiated.as_secs_f64());
+            } else {
+                let msg = encode(&Call::Switch { session, offer, attempt: attempt as u8 });
+                match self.control.call(&req.route, msg).await.ok().and_then(|r| decode::<Reply>(&r)) {
+                    Some(Reply::Switched) => println!("[{tag}] passo al relay di riserva {attempt}: {relay}"),
+                    _ => bail!("il richiedente non ha confermato il cambio di relay"),
+                }
+            }
+            if crate::data::relay_full(&relay).await {
+                println!("[{tag}] relay {relay} saturo");
+                continue;
+            }
+            let ep = match relay_only_endpoint(secret.clone(), relay.clone(), vec![iroh_blobs::ALPN.to_vec()]).await {
+                Ok(ep) => ep,
+                Err(e) => {
+                    println!("[{tag}] relay {relay} non disponibile ({e:#})");
+                    continue;
+                }
+            };
+            let (gate, connected, done) = GatedBlobs::new(BlobsProtocol::new(&self.store, None), expected);
+            let router = Router::builder(ep).accept(iroh_blobs::ALPN, gate).spawn();
+            let t = Instant::now();
+            let outcome = match tokio::time::timeout(CONNECT_WAIT, connected).await {
+                Ok(Ok(())) => match tokio::time::timeout(TRANSFER_TIMEOUT, done).await {
+                    Ok(Ok(o)) => o,
+                    Ok(Err(_)) => ServeOutcome::Done,
+                    Err(_) => {
+                        router.shutdown().await.ok();
+                        bail!("trasferimento oltre il tempo massimo");
+                    }
+                },
+                _ => {
+                    println!("[{tag}] il richiedente non è arrivato su {relay}");
+                    ServeOutcome::Switch
+                }
+            };
+            router.shutdown().await.ok();
+            if outcome == ServeOutcome::Done {
+                return Ok(Some(format!("{:.1} s via {relay}", t.elapsed().as_secs_f64())));
+            }
+        }
+        bail!("nessuno dei relay estratti ha funzionato")
     }
 }
 
@@ -315,6 +358,8 @@ pub async fn fetch(
         );
 
         let mut pending: HashMap<OfferId, Pending> = HashMap::new();
+        // Per ogni fornitore attivo: dove segnalare il cambio di relay annunciato da B.
+        let mut switchers: HashMap<OfferId, tokio::sync::watch::Sender<usize>> = HashMap::new();
         let mut workers: JoinSet<SourceReport> = JoinSet::new();
         let mut idle_since = Instant::now();
 
@@ -367,16 +412,31 @@ pub async fn fetch(
                                     if commit(&reveal_b, Role::Provider, &ctx) != p.commit_b {
                                         Reply::Error("impegno non rispettato".into())
                                     } else {
-                                        let relay = parse_relay(&p.relays, select_relay(&p.relays, &p.reveal_a, &reveal_b, &ctx))?;
+                                        let order: Vec<RelayUrl> = rank_relays(&p.relays, &p.reveal_a, &reveal_b, &ctx)
+                                            .into_iter()
+                                            .take(MAX_RELAY_ATTEMPTS)
+                                            .map(|i| parse_relay(&p.relays, i))
+                                            .collect::<Result<_>>()?;
                                         first_negotiation.get_or_insert(t0.elapsed());
                                         transfer_start.get_or_insert_with(Instant::now);
-                                        println!("fornitore {} su {relay} ({:.1} s)", hex(&offer[..3]), t0.elapsed().as_secs_f64());
+                                        println!("fornitore {} su {} ({:.1} s)", hex(&offer[..3]), order[0], t0.elapsed().as_secs_f64());
                                         let pieces = pieces.clone().expect("inizializzati all'offerta");
                                         progress.active_sources.fetch_add(1, Ordering::Relaxed);
-                                        workers.spawn(source_worker(store.clone(), hash, relay, endpoint_b, p.secret, pieces, progress.clone()));
+                                        let (tx, rx) = tokio::sync::watch::channel(0usize);
+                                        switchers.insert(offer, tx);
+                                        workers.spawn(source_worker(store.clone(), hash, order, endpoint_b, p.secret, pieces, progress.clone(), rx));
                                         Reply::Revealed { reveal_a: p.reveal_a }
                                     }
                                 }
+                            }
+                        }
+                        Some(Call::Switch { session: s, offer, attempt }) if s == session => {
+                            match switchers.get(&offer) {
+                                Some(tx) if (attempt as usize) < MAX_RELAY_ATTEMPTS && attempt as usize > *tx.borrow() => {
+                                    let _ = tx.send(attempt as usize);
+                                    Reply::Switched
+                                }
+                                _ => Reply::Error("cambio di relay non valido".into()),
                             }
                         }
                         _ => Reply::Busy,
@@ -402,7 +462,11 @@ pub async fn fetch(
             control.clear_request(&file_hash, slot).await.ok();
         }
 
-        // Fine giro: chi lavora ancora finisce i suoi pezzi.
+        // File completo: le connessioni rimaste (es. a metà di un cambio di relay) non
+        // servono più. Altrimenti, fine giro: chi lavora ancora finisce i suoi pezzi.
+        if pieces.as_ref().is_some_and(|p| p.lock().unwrap().complete()) {
+            workers.abort_all();
+        }
         while let Some(res) = workers.join_next().await {
             progress.active_sources.fetch_sub(1, Ordering::Relaxed);
             if let Ok(r) = res {
@@ -436,62 +500,132 @@ pub async fn fetch(
     })
 }
 
+/// Pezzo in lavorazione: se il tentativo viene interrotto (cambio di relay, errore) torna
+/// in coda da solo.
+struct PieceGuard {
+    pieces: Arc<Mutex<Pieces>>,
+    piece: Option<usize>,
+}
+
+impl Drop for PieceGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.piece.take() {
+            self.pieces.lock().unwrap().give_back(p);
+        }
+    }
+}
+
 /// Connessione verso un fornitore: prende pezzi dalla coda comune finché ce ne sono.
+/// `relays` è l'ordine estratto (il primo più le riserve); il fornitore annuncia via
+/// `switch` quando passa al successivo. Se un pezzo resta fermo, chiediamo noi il cambio.
+#[allow(clippy::too_many_arguments)]
 async fn source_worker(
     store: Store,
     hash: Hash,
-    relay: RelayUrl,
+    relays: Vec<RelayUrl>,
     endpoint_b: Bytes32,
     secret: SecretKey,
     pieces: Arc<Mutex<Pieces>>,
     progress: Arc<Progress>,
+    mut switch: tokio::sync::watch::Receiver<usize>,
 ) -> SourceReport {
-    let mut bytes = 0u64;
-    let res: Result<()> = async {
-        let ep = relay_only_endpoint(secret, relay.clone(), vec![]).await?;
-        let peer = EndpointId::from_bytes(&endpoint_b).context("endpoint del fornitore non valido")?;
-        let addr = EndpointAddr::from_parts(peer, [TransportAddr::Relay(crate::data::dial_url(&relay))]);
-        let mut conn = None;
-        for _ in 0..20 {
-            match ep.connect(addr.clone(), iroh_blobs::ALPN).await {
-                Ok(c) => {
-                    conn = Some(c);
+    let bytes = Arc::new(AtomicU64::new(0));
+    let mut attempt = 0usize;
+    let mut error = None;
+    loop {
+        let relay = relays[attempt].clone();
+        let run = attempt_source(&store, hash, &relay, &endpoint_b, secret.clone(), &pieces, &progress, &bytes);
+        let announced = tokio::select! {
+            r = run => match r {
+                Ok(()) => {
+                    error = None;
                     break;
                 }
-                Err(_) => tokio::time::sleep(Duration::from_secs(1)).await,
-            }
-        }
-        let conn = conn.ok_or_else(|| anyhow!("fornitore non raggiungibile"))?;
-        if conn.paths().iter().any(|p| p.is_ip()) {
-            bail!("percorso diretto rilevato: violazione del relay-only");
-        }
-        loop {
-            let next = {
-                let mut p = pieces.lock().unwrap();
-                p.take().map(|i| (i, p.range(i)))
-            };
-            let Some((piece, range)) = next else { break };
-            match store.remote().execute_get(conn.clone(), GetRequest::blob_ranges(hash, range)).complete().await {
-                Ok(stats) => {
-                    bytes += stats.payload_bytes_read;
-                    progress.bytes.fetch_add(stats.payload_bytes_read, Ordering::Relaxed);
-                    let done = {
-                        let mut p = pieces.lock().unwrap();
-                        p.finish(piece);
-                        p.done
-                    };
-                    progress.pieces_done.store(done, Ordering::Relaxed);
-                }
                 Err(e) => {
-                    pieces.lock().unwrap().give_back(piece);
-                    bail!("pezzo {piece}: {e}");
+                    error = Some(format!("{e:#}"));
+                    None
                 }
+            },
+            Ok(()) = switch.changed() => Some(*switch.borrow_and_update()),
+        };
+        let next = match announced {
+            Some(n) => n,
+            None if attempt + 1 >= relays.len() => break,
+            // Il fornitore decide il relay successivo e ce lo annuncia; se tace, è sparito.
+            None => match tokio::time::timeout(SWITCH_WAIT, switch.changed()).await {
+                Ok(Ok(())) => *switch.borrow_and_update(),
+                _ => break,
+            },
+        };
+        if next <= attempt || next >= relays.len() {
+            break;
+        }
+        println!("fornitore passa al relay di riserva {next}: {}", relays[next]);
+        attempt = next;
+    }
+    SourceReport { relay: relays[attempt].clone(), bytes: bytes.load(Ordering::Relaxed), error }
+}
+
+/// Un tentativo su un relay: collegamento al fornitore e pezzi finché ce ne sono.
+#[allow(clippy::too_many_arguments)]
+async fn attempt_source(
+    store: &Store,
+    hash: Hash,
+    relay: &RelayUrl,
+    endpoint_b: &Bytes32,
+    secret: SecretKey,
+    pieces: &Arc<Mutex<Pieces>>,
+    progress: &Arc<Progress>,
+    bytes: &AtomicU64,
+) -> Result<()> {
+    let ep = relay_only_endpoint(secret, relay.clone(), vec![]).await?;
+    let peer = EndpointId::from_bytes(endpoint_b).context("endpoint del fornitore non valido")?;
+    let addr = EndpointAddr::from_parts(peer, [TransportAddr::Relay(crate::data::dial_url(relay))]);
+    let mut conn = None;
+    for _ in 0..20 {
+        match ep.connect(addr.clone(), iroh_blobs::ALPN).await {
+            Ok(c) => {
+                conn = Some(c);
+                break;
+            }
+            Err(_) => tokio::time::sleep(Duration::from_secs(1)).await,
+        }
+    }
+    let conn = conn.ok_or_else(|| anyhow!("fornitore non raggiungibile su {relay}"))?;
+    if conn.paths().iter().any(|p| p.is_ip()) {
+        bail!("percorso diretto rilevato: violazione del relay-only");
+    }
+    loop {
+        let next = {
+            let mut p = pieces.lock().unwrap();
+            p.take().map(|i| (i, p.range(i)))
+        };
+        let Some((piece, range)) = next else { break };
+        let mut guard = PieceGuard { pieces: pieces.clone(), piece: Some(piece) };
+        let get = store.remote().execute_get(conn.clone(), GetRequest::blob_ranges(hash, range)).complete();
+        match tokio::time::timeout(PIECE_STALL, get).await {
+            Ok(Ok(stats)) => {
+                guard.piece = None;
+                bytes.fetch_add(stats.payload_bytes_read, Ordering::Relaxed);
+                progress.bytes.fetch_add(stats.payload_bytes_read, Ordering::Relaxed);
+                let done = {
+                    let mut p = pieces.lock().unwrap();
+                    p.finish(piece);
+                    p.done
+                };
+                progress.pieces_done.store(done, Ordering::Relaxed);
+            }
+            Ok(Err(e)) => {
+                conn.close(SWITCH_CODE.into(), b"cambio relay");
+                bail!("pezzo {piece}: {e}");
+            }
+            Err(_) => {
+                conn.close(SWITCH_CODE.into(), b"cambio relay");
+                bail!("pezzo {piece} fermo da {} s su {relay}", PIECE_STALL.as_secs());
             }
         }
-        conn.close(0u32.into(), b"fatto");
-        ep.close().await;
-        Ok(())
     }
-    .await;
-    SourceReport { relay, bytes, error: res.err().map(|e| format!("{e:#}")) }
+    conn.close(0u32.into(), b"fatto");
+    ep.close().await;
+    Ok(())
 }

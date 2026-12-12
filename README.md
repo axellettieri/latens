@@ -75,6 +75,23 @@ Catalog pseudonyms carry the same identity proof-of-work, and a pseudonym occupy
 slots of one keyword record is ignored there. Requests are removed from the request table when a
 round ends.
 
+## Saturated relays and relay switching (Phase 5c)
+
+A relay with a total bandwidth cap watches the machine's real network traffic (OS counters, so
+other services on the same server count too) and refuses new connections with `503` once the
+line is above 90% of the cap; reachability checks (`GET /ping`) are always answered. Load data is
+never published: a relay can only exclude itself, never attract traffic.
+
+The draw yields a full order of the common relays, not just one. The provider walks it: a
+saturated relay, or one where the requester does not show up within 45 s, is skipped and the
+requester is told over Veilid (`Call::Switch`). The requester asks for a switch by closing the
+connection with a dedicated code when a 4 MiB piece is stuck for 45 s. At most three relays are
+tried per pair, always in the drawn order, so neither side can steer the transfer to a relay of
+its choice. Slowness alone is handled by multi-source downloading, not by switching.
+
+Every app node runs a full Veilid node on a fixed port (default 5150, UDP and TCP): open it on
+the router and the node accepts inbound connections, contributing to the message network.
+
 ## License
 
 Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT)

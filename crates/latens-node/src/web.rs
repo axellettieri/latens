@@ -92,6 +92,8 @@ struct StatusView {
     relay: crate::app::RelayState,
     relays_known: usize,
     relays_directory: usize,
+    veilid_port: u16,
+    veilid_traffic: Option<crate::control::VeilidTraffic>,
     shares: usize,
     downloads_active: usize,
     warnings: Vec<String>,
@@ -105,8 +107,8 @@ async fn status(State(ctx): State<Ctx>) -> Json<StatusView> {
     if relays_known == 0 {
         warnings.push("Nessun relay noto: attendi la directory della rete o aggiungi un relay di partenza nelle impostazioni.".into());
     }
-    if cfg.network_key.is_none() {
-        warnings.push("Rete Veilid pubblica: va bene per le prove, per l'uso reale imposta la chiave della rete Latens.".into());
+    if cfg.veilid_port == 0 {
+        warnings.push("Porta della rete dei messaggi casuale: con una porta fissa aperta sul router il nodo contribuisce alla rete.".into());
     }
     if cfg.shared_folders.is_empty() {
         warnings.push("Nessuna cartella condivisa.".into());
@@ -124,6 +126,8 @@ async fn status(State(ctx): State<Ctx>) -> Json<StatusView> {
         relay: app.relay.lock().unwrap().clone(),
         relays_known,
         relays_directory: app.relays.directory_len(),
+        veilid_port: app.config.lock().unwrap().veilid_port,
+        veilid_traffic: app.control.get().and_then(|c| c.traffic()),
         shares: app.shares.lock().unwrap().len(),
         downloads_active,
         warnings,
