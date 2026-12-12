@@ -283,7 +283,7 @@ async function refresh() {
       ["Relay noti", st.relays_known + " (" + st.relays_directory + " dalla directory)"],
       ["Traffico rete dei messaggi", st.veilid_traffic ? traffico(st.veilid_traffic) : "—"],
       ["Porta della rete dei messaggi", st.veilid_port ? st.veilid_port + " UDP/TCP: aprila sul router per essere un nodo completo" : "casuale"],
-      ["Gettoni di contributo", st.tokens + " (ti fanno passare davanti nelle code; li ricevi restando raggiungibile come relay)"],
+      ["Gettoni di contributo", st.tokens[0] + " (" + st.tokens[1] + " già spendibili). Li ricevi restando raggiungibile come relay; si usano per passare davanti nelle code quando la rete conta almeno 20 relay"],
       ["Upload", st.uploads[0] + " su " + st.uploads[1] + " posti" + (st.uploads[2] + st.uploads[3] ? ", in coda " + (st.uploads[2] + st.uploads[3]) + " (" + st.uploads[2] + " con gettone)" : "")],
       ["File condivisi", st.shares], ["Download attivi", st.downloads_active],
     ].map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join("");

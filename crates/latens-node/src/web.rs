@@ -116,7 +116,7 @@ struct StatusView {
     relays_known: usize,
     relays_directory: usize,
     veilid_port: u16,
-    tokens: usize,
+    tokens: (usize, usize),
     issuers_known: usize,
     uploads: (usize, usize, usize, usize),
     veilid_traffic: Option<crate::control::VeilidTraffic>,

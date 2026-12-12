@@ -26,6 +26,21 @@ pub const ISSUE_EVERY_SECS: u64 = 50 * 60;
 /// che si fabbrica gettoni da solo guadagna poco.
 pub const MAX_PER_ISSUER_PER_HOUR: usize = 30;
 
+/// Un gettone dice "sono un relay verificato da questo emittente questa settimana": con pochi
+/// relay nella rete basta a riconoscere chi lo spende. Sotto questa soglia di relay verificati
+/// nella directory i gettoni non si spendono e si aspetta in coda come tutti.
+pub const MIN_RELAYS_TO_SPEND: usize = 20;
+
+/// Un gettone diventa spendibile solo dopo un ritardo casuale in questo intervallo
+/// dall'emissione: emissione e spesa non si possono accostare nel tempo.
+pub const SPEND_DELAY_SECS: (u64, u64) = (3600, 6 * 3600);
+
+/// Impronta di una chiave di emissione, per accorgersi se un emittente ne usa più d'una
+/// nello stesso periodo (potrebbe servire a riconoscere i destinatari).
+pub fn key_fingerprint(der: &[u8]) -> Bytes32 {
+    blake3::derive_key("latens v1 issuer key fingerprint", der)
+}
+
 pub fn period_of(unix_secs: u64) -> u32 {
     (unix_secs / PERIOD_SECS) as u32
 }

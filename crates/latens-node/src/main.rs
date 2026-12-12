@@ -414,6 +414,7 @@ async fn main() -> Result<()> {
                 max_sources: 4,
                 max_rounds: 5,
                 wallet: Some(Wallet::load(&net.data)),
+                min_relays_to_spend: latens::credits::MIN_RELAYS_TO_SPEND,
             };
             let res = fetch(
                 &control,
@@ -474,6 +475,7 @@ async fn main() -> Result<()> {
                 max_sources,
                 max_rounds: 5,
                 wallet: Some(Wallet::load(&net.data)),
+                min_relays_to_spend: latens::credits::MIN_RELAYS_TO_SPEND,
             };
             let kind = if folder {
                 ContentKind::Folder
@@ -733,6 +735,7 @@ async fn demo(
         max_sources: 4,
         max_rounds: 3,
         wallet: None,
+        min_relays_to_spend: latens::credits::MIN_RELAYS_TO_SPEND,
     };
     if let (Some(ms), Some(victim)) = (kill_provider_ms, first_store) {
         tokio::spawn(async move {
@@ -886,6 +889,7 @@ async fn demo_content(
         max_sources: 4,
         max_rounds: 3,
         wallet: None,
+        min_relays_to_spend: latens::credits::MIN_RELAYS_TO_SPEND,
     };
     if let Some(ms) = interrupt_ms {
         let first = tokio::time::timeout(
@@ -988,7 +992,8 @@ async fn demo_credits() -> Result<()> {
     use latens_node::credits::{Issuer, PendingTokens};
     let tmp = std::env::temp_dir().join(format!("latens-demo-credits-{}", std::process::id()));
     std::fs::create_dir_all(&tmp)?;
-    let (_server, url) = data::spawn_relay(([127, 0, 0, 1], 0).into(), None, Default::default()).await?;
+    let (_server, url) =
+        data::spawn_relay(([127, 0, 0, 1], 0).into(), None, Default::default()).await?;
     let relays = vec![url.to_string()];
 
     // Un relay della rete con la sua chiave di emissione, come la vedrebbe la directory.
@@ -1006,15 +1011,25 @@ async fn demo_credits() -> Result<()> {
     };
     // Il terzo richiedente ha superato una verifica e ha ricevuto i suoi gettoni.
     let wallet = Wallet::load(&tmp.join("c"));
-    let pending = PendingTokens::prepare(&announce).context("chiave di emissione")?;
-    let sigs = issuer.issue("198.51.100.7".parse()?, pending.period(), &pending.blinded()).await;
+    let pending = PendingTokens::prepare(&announce, &wallet).context("chiave di emissione")?;
+    let sigs = issuer
+        .issue(
+            "198.51.100.7".parse()?,
+            pending.period(),
+            &pending.blinded(),
+        )
+        .await;
     wallet.add(pending.finalize(&sigs));
-    println!("il richiedente C ha {} gettoni", wallet.count());
+    // Nel demo non aspettiamo il ritardo casuale (1-6 ore) prima della spesa.
+    wallet.make_all_usable();
+    println!("il richiedente C ha {} gettoni", wallet.count().0);
 
     // File da 48 MiB su un fornitore con un solo posto in upload.
     let src = tmp.join("grande.bin");
     let mut buf = vec![0u8; 48 << 20];
-    blake3::Hasher::new_keyed(&data::random32()).finalize_xof().fill(&mut buf);
+    blake3::Hasher::new_keyed(&data::random32())
+        .finalize_xof()
+        .fill(&mut buf);
     std::fs::write(&src, &buf)?;
     let control = Control::Mem(MemControl::default());
     let store = FsStore::load(tmp.join("b")).await?;
@@ -1022,22 +1037,52 @@ async fn demo_credits() -> Result<()> {
     let book = RelayBook::new(relays.clone());
     book.verifier.update(&[announce]);
     let slots = UploadSlots::new(1);
-    let provider = Arc::new(Provider { control: control.clone(), store: (*store).clone(), relays: book, hash: tag.hash, size: buf.len() as u64, slots: slots.clone() });
+    let provider = Arc::new(Provider {
+        control: control.clone(),
+        store: (*store).clone(),
+        relays: book,
+        hash: tag.hash,
+        size: buf.len() as u64,
+        slots: slots.clone(),
+    });
     tokio::spawn(provider.serve());
 
     let t0 = Instant::now();
     let order = Arc::new(std::sync::Mutex::new(Vec::new()));
     let mut tasks = Vec::new();
-    for (name, delay_ms, w) in [("A", 0u64, None), ("B", 300, None), ("C", 800, Some(wallet.clone()))] {
-        let (control, relays, order, tmp) = (control.clone(), relays.clone(), order.clone(), tmp.clone());
+    for (name, delay_ms, w) in [
+        ("A", 0u64, None),
+        ("B", 300, None),
+        ("C", 800, Some(wallet.clone())),
+    ] {
+        let (control, relays, order, tmp) =
+            (control.clone(), relays.clone(), order.clone(), tmp.clone());
         let hash = tag.hash;
         tasks.push(tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
-            println!("--- {name} chiede il file a {:.1} s", t0.elapsed().as_secs_f64());
+            println!(
+                "--- {name} chiede il file a {:.1} s",
+                t0.elapsed().as_secs_f64()
+            );
             let store = FsStore::load(tmp.join(format!("r-{name}"))).await?;
             let book = RelayBook::new(relays);
-            let opts = FetchOptions { max_sources: 1, max_rounds: 3, wallet: w };
-            fetch(&control, &store, &book, hash, ContentKind::File, &opts, None).await?;
+            // Rete di prova minuscola: soglia abbassata solo per far vedere la precedenza.
+            let opts = FetchOptions {
+                max_sources: 1,
+                max_rounds: 3,
+                wallet: w,
+                min_relays_to_spend: 0,
+            };
+            fetch(
+                &control,
+                &store,
+                &book,
+                hash,
+                ContentKind::File,
+                &opts,
+                None,
+            )
+            .await?;
             println!("--- {name} ha finito a {:.1} s", t0.elapsed().as_secs_f64());
             order.lock().unwrap().push(name);
             anyhow::Ok(())
@@ -1048,7 +1093,14 @@ async fn demo_credits() -> Result<()> {
     }
     let order = order.lock().unwrap().clone();
     println!("ordine di arrivo: {}", order.join(", "));
-    println!("C (con gettone) è passato davanti a B: {}", if order == ["A", "C", "B"] { "sì" } else { "NO" });
-    println!("gettoni rimasti a C: {}", wallet.count());
+    println!(
+        "C (con gettone) è passato davanti a B: {}",
+        if order == ["A", "C", "B"] {
+            "sì"
+        } else {
+            "NO"
+        }
+    );
+    println!("gettoni rimasti a C: {}", wallet.count().0);
     Ok(())
 }
