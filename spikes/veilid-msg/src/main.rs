@@ -82,7 +82,8 @@ async fn main() -> Result<()> {
         opt_public_internet_ready: Some(true),
         opt_local_network_ready: None,
     };
-    let _ = api.wait_for_attachment_condition(Some(ready), Some(Duration::from_secs(120)))
+    let _ = api
+        .wait_for_attachment_condition(Some(ready), Some(Duration::from_secs(120)))
         .await
         .map_err(|e| anyhow!("rete non pronta entro 120 s: {e}"))?;
     println!("rete pronta in {:.1} s", t0.elapsed().as_secs_f64());
@@ -119,7 +120,10 @@ async fn listen(api: &VeilidAPI, rx: &mut mpsc::UnboundedReceiver<VeilidUpdate>)
     rc.set_dht_value(key.clone(), 0, route.blob.clone(), None)
         .await
         .map_err(|e| anyhow!("scrittura record: {e}"))?;
-    println!("route pubblicata nel DHT in {:.1} s", t.elapsed().as_secs_f64());
+    println!(
+        "route pubblicata nel DHT in {:.1} s",
+        t.elapsed().as_secs_f64()
+    );
     println!();
     println!("sull'altra macchina lancia:");
     println!("  spike-veilid-msg --data ./veilid-b call --record {key}");
@@ -149,7 +153,9 @@ async fn listen(api: &VeilidAPI, rx: &mut mpsc::UnboundedReceiver<VeilidUpdate>)
 
 /// Lato B: legge la route di A dal DHT e gli scrive passando per la propria safety route.
 async fn call(api: &VeilidAPI, record: &str, count: u32) -> Result<()> {
-    let key: RecordKey = record.parse().map_err(|e| anyhow!("chiave record non valida: {e}"))?;
+    let key: RecordKey = record
+        .parse()
+        .map_err(|e| anyhow!("chiave record non valida: {e}"))?;
     let rc = api
         .routing_context()
         .and_then(|rc| rc.with_default_safety())
@@ -173,7 +179,10 @@ async fn call(api: &VeilidAPI, record: &str, count: u32) -> Result<()> {
     for i in 1..=count {
         let msg = format!("messaggio {i}");
         let t = Instant::now();
-        match rc.app_call(Target::RouteId(route_id.clone()), msg.into_bytes()).await {
+        match rc
+            .app_call(Target::RouteId(route_id.clone()), msg.into_bytes())
+            .await
+        {
             Ok(reply) => {
                 let ms = t.elapsed().as_secs_f64() * 1000.0;
                 rtts.push(ms);
@@ -214,5 +223,8 @@ where
             Err(e) => return Err(anyhow!("{e}")),
         }
     }
-    Err(anyhow!("ancora TryAgain dopo 60 s: {}", last.unwrap_or_default()))
+    Err(anyhow!(
+        "ancora TryAgain dopo 60 s: {}",
+        last.unwrap_or_default()
+    ))
 }

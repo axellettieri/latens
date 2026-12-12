@@ -111,6 +111,21 @@ announced. The code `latens:<hash>#<key>` carries where to find it and how to op
 halves can travel on different channels. The encrypted header holds the original file name and
 lets a wrong key be detected. Integrity comes from the content hash itself.
 
+## Contribution tokens and upload queue (Phase 7)
+
+Nodes that contribute get ahead in upload queues without revealing who they are. Every verified
+relay holds a weekly RSA-2048 issuing key (its current and previous public keys are in its
+directory announcement). When a relay verifies that another node is reachable, it blind-signs
+up to ten tokens for it (RFC 9474, SHA-384/PSS randomized), at most once per 50 minutes per /24
+(IPv6: /48): uptime earns tokens, many nodes on one network do not.
+
+A provider has a limited number of upload slots for everything it serves. When they are full,
+its offer says so; the requester answers with a token, which the provider verifies against the
+directory key, checks against a per-issuer hourly cap, and marks as spent in a DHT record derived
+from the token (each token works once network-wide). Requests with a valid token are served
+before the others; requests without one still wait their turn, they are never refused. The
+issuer cannot link a spent token to the node it was issued to.
+
 ## License
 
 Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT)

@@ -1,6 +1,5 @@
 //! `latens` — nodo della rete Latens da riga di comando.
 
-
 use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Instant};
 
 use anyhow::{bail, Context, Result};
@@ -11,13 +10,18 @@ use latens::catalog::ContentKind;
 use latens_node::{
     catalog,
     control::{Control, MemControl, VeilidControl, VeilidSettings},
+    credits::{UploadSlots, Wallet},
     data,
     relays::{self, PowIdentity, RelayBook},
     session::{self, fetch, FetchOptions, Provider},
 };
 
 #[derive(Parser)]
-#[command(name = "latens", version, about = "Latens: file sharing P2P difficile da monitorare")]
+#[command(
+    name = "latens",
+    version,
+    about = "Latens: file sharing P2P difficile da monitorare"
+)]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -131,6 +135,9 @@ enum Cmd {
         #[arg(long)]
         interrupt_ms: Option<u64>,
     },
+    /// Prova in locale la coda con precedenza: un fornitore con un solo posto, due richiedenti
+    /// in attesa, uno con un gettone di contributo
+    DemoCredits,
     /// Avvia il nodo completo con interfaccia web (sui VPS: --headless)
     App {
         #[arg(long, default_value = "./latens-data")]
@@ -166,10 +173,23 @@ enum Cmd {
 #[tokio::main]
 async fn main() -> Result<()> {
     match Cli::parse().cmd {
-        Cmd::Relay { bind, public_url, limit_mbit, total_mbit, announce, veilid_port, bootstrap_server, net } => {
+        Cmd::Relay {
+            bind,
+            public_url,
+            limit_mbit,
+            total_mbit,
+            announce,
+            veilid_port,
+            bootstrap_server,
+            net,
+        } => {
             let limits = data::RelayLimits {
-                per_client: limit_mbit.map(|m| m.max(latens_node::config::MIN_RELAY_MBIT).saturating_mul(1_000_000 / 8)),
-                total: total_mbit.map(|m| m.max(latens_node::config::MIN_RELAY_MBIT) as u64 * 1_000_000 / 8),
+                per_client: limit_mbit.map(|m| {
+                    m.max(latens_node::config::MIN_RELAY_MBIT)
+                        .saturating_mul(1_000_000 / 8)
+                }),
+                total: total_mbit
+                    .map(|m| m.max(latens_node::config::MIN_RELAY_MBIT) as u64 * 1_000_000 / 8),
                 load: None,
             };
             let (_server, url) = data::spawn_relay(bind, public_url.clone(), limits).await?;
@@ -179,20 +199,24 @@ async fn main() -> Result<()> {
                 return Ok(());
             }
             let public = public_url.context("--announce richiede --public-url")?;
-            relays::public_socket(&public).context("--public-url dev'essere http://IP-pubblico:porta")?;
+            relays::public_socket(&public)
+                .context("--public-url dev'essere http://IP-pubblico:porta")?;
             let dir = net.data.clone();
-            let id = tokio::task::spawn_blocking(move || PowIdentity::load_or_create(&dir, "relay")).await??;
+            let id =
+                tokio::task::spawn_blocking(move || PowIdentity::load_or_create(&dir, "relay"))
+                    .await??;
             if bootstrap_server && (veilid_port.is_none() || net.network_key.is_none()) {
                 bail!("--bootstrap-server richiede --veilid-port e --network-key");
             }
             let control = start_control_on(&net, veilid_port, bootstrap_server).await?;
+            let issuer = latens_node::credits::Issuer::new(&net.data);
             let every = std::time::Duration::from_secs(latens::directory::ANNOUNCE_EVERY_SECS);
             let mut route: Option<Vec<u8>> = None;
             loop {
                 // Il primo nodo di una rete nuova non può creare route finché non arriva qualcun
                 // altro: si annuncia senza verifiche e riprova al giro dopo.
                 if route.is_none() {
-                    match relays::serve_probes(&control).await {
+                    match relays::serve_probes(&control, issuer.clone()).await {
                         Ok(r) => {
                             println!("verifiche di raggiungibilità attive per gli altri relay");
                             route = Some(r);
@@ -213,13 +237,26 @@ async fn main() -> Result<()> {
                         t.peers
                     );
                 }
-                let wait = match relays::announce(&control, &id, &public, limit_mbit.unwrap_or(0), route.clone().unwrap_or_default()).await {
+                let wait = match relays::announce(
+                    &control,
+                    &id,
+                    &public,
+                    limit_mbit.unwrap_or(0),
+                    route.clone().unwrap_or_default(),
+                    issuer.public_keys().await.unwrap_or_default(),
+                )
+                .await
+                {
                     Ok(()) => {
                         match relays::read_directory(&control).await {
                             Ok(d) => println!("annunciato; relay nella directory: {}", d.len()),
                             Err(_) => println!("annunciato"),
                         }
-                        if route.is_some() { every } else { std::time::Duration::from_secs(30) }
+                        if route.is_some() {
+                            every
+                        } else {
+                            std::time::Duration::from_secs(30)
+                        }
                     }
                     Err(e) => {
                         println!("annuncio fallito: {e:#} (riprovo tra 30 s)");
@@ -233,7 +270,11 @@ async fn main() -> Result<()> {
             }
             control.shutdown().await;
         }
-        Cmd::Share { file, keywords, net } => {
+        Cmd::Share {
+            file,
+            keywords,
+            net,
+        } => {
             let store = FsStore::load(net.data.join("blobs")).await?;
             println!("calcolo l'hash di {}...", file.display());
             let path = std::path::absolute(&file)?;
@@ -243,13 +284,18 @@ async fn main() -> Result<()> {
             println!("dimensione: {:.1} MiB", size as f64 / 1048576.0);
             let control = start_control(&net).await?;
             let identity = catalog::Identity::load_or_create(&net.data)?;
-            let name = file.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            let name = file
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
             // Annuncio nel catalogo ora e poi ogni 6 ore, finché il file resta condiviso.
             {
                 let (control, hash, name) = (control.clone(), *tag.hash.as_bytes(), name.clone());
                 tokio::spawn(async move {
                     loop {
-                        match catalog::publish(&control, &identity, hash, size, &name, &keywords).await {
+                        match catalog::publish(&control, &identity, hash, size, &name, &keywords)
+                            .await
+                        {
                             Ok(n) => println!("annunciato nel catalogo sotto {n} parole chiave"),
                             Err(e) => println!("annuncio nel catalogo fallito: {e:#}"),
                         }
@@ -265,6 +311,7 @@ async fn main() -> Result<()> {
                 relays: book,
                 hash: tag.hash,
                 size,
+                slots: UploadSlots::new(8),
             });
             tokio::select! {
                 r = provider.serve() => r?,
@@ -278,15 +325,32 @@ async fn main() -> Result<()> {
             println!("preparo la cartella {}...", dir.display());
             let built = latens_node::content::build_folder(&store, &dir).await?;
             println!("hash: {}", built.root.to_hex());
-            println!("{} file, {:.1} MiB", built.files, built.size as f64 / 1048576.0);
+            println!(
+                "{} file, {:.1} MiB",
+                built.files,
+                built.size as f64 / 1048576.0
+            );
             let control = start_control(&net).await?;
             let identity = catalog::Identity::load_or_create(&net.data)?;
-            let name = dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "cartella".into());
+            let name = dir
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "cartella".into());
             {
                 let (control, hash, size) = (control.clone(), *built.root.as_bytes(), built.size);
                 tokio::spawn(async move {
                     loop {
-                        match catalog::publish_kind(&control, &identity, hash, ContentKind::Folder, size, &name, &[]).await {
+                        match catalog::publish_kind(
+                            &control,
+                            &identity,
+                            hash,
+                            ContentKind::Folder,
+                            size,
+                            &name,
+                            &[],
+                        )
+                        .await
+                        {
                             Ok(n) => println!("annunciata nel catalogo sotto {n} parole chiave"),
                             Err(e) => println!("annuncio nel catalogo fallito: {e:#}"),
                         }
@@ -296,7 +360,14 @@ async fn main() -> Result<()> {
             }
             let book = relay_book(&net, &control).await?;
             println!("in ascolto delle richieste (Ctrl+C per uscire)");
-            let provider = Arc::new(Provider { control: control.clone(), store: (*store).clone(), relays: book, hash: built.root, size: built.size });
+            let provider = Arc::new(Provider {
+                control: control.clone(),
+                store: (*store).clone(),
+                relays: book,
+                hash: built.root,
+                size: built.size,
+                slots: UploadSlots::new(8),
+            });
             tokio::select! {
                 r = provider.serve() => r?,
                 _ = tokio::signal::ctrl_c() => {}
@@ -306,7 +377,12 @@ async fn main() -> Result<()> {
         }
         Cmd::SharePrivate { file, net } => {
             let store = FsStore::load(net.data.join("blobs")).await?;
-            let share = latens_node::content::create_private(&store, &net.data, &std::path::absolute(&file)?).await?;
+            let share = latens_node::content::create_private(
+                &store,
+                &net.data,
+                &std::path::absolute(&file)?,
+            )
+            .await?;
             let code = share.share_code().context("codice non valido")?;
             println!("codice da passare al destinatario:\n\n  {}\n", share.code);
             println!("(la parte dopo # è la chiave: puoi mandarla su un canale diverso)");
@@ -319,6 +395,7 @@ async fn main() -> Result<()> {
                 relays: book,
                 hash: Hash::from_bytes(code.hash),
                 size: share.size,
+                slots: UploadSlots::new(8),
             });
             tokio::select! {
                 r = provider.serve() => r?,
@@ -327,16 +404,32 @@ async fn main() -> Result<()> {
             control.shutdown().await;
         }
         Cmd::GetCode { code, out, net } => {
-            let code = latens::private::ShareCode::parse(&code).context("codice non valido: latens:<hash>#<chiave>")?;
+            let code = latens::private::ShareCode::parse(&code)
+                .context("codice non valido: latens:<hash>#<chiave>")?;
             let hash = Hash::from_bytes(code.hash);
             let store = FsStore::load(net.data.join("blobs")).await?;
             let control = start_control(&net).await?;
             let book = relay_book(&net, &control).await?;
-            let opts = FetchOptions { max_sources: 4, max_rounds: 5 };
-            let res = fetch(&control, &store, &book, hash, ContentKind::File, &opts, None).await;
+            let opts = FetchOptions {
+                max_sources: 4,
+                max_rounds: 5,
+                wallet: Some(Wallet::load(&net.data)),
+            };
+            let res = fetch(
+                &control,
+                &store,
+                &book,
+                hash,
+                ContentKind::File,
+                &opts,
+                None,
+            )
+            .await;
             control.shutdown().await;
             let report = res?;
-            let saved = latens_node::content::open_private(&store, &code, &std::path::absolute(&out)?).await?;
+            let saved =
+                latens_node::content::open_private(&store, &code, &std::path::absolute(&out)?)
+                    .await?;
             print_report(&report);
             println!("decifrato e salvato in {}", saved.display());
         }
@@ -346,32 +439,60 @@ async fn main() -> Result<()> {
             let res = catalog::search(&control, &query.join(" ")).await;
             control.shutdown().await;
             let hits = res?;
-            println!("{} risultati in {:.1} s", hits.len(), t.elapsed().as_secs_f64());
+            println!(
+                "{} risultati in {:.1} s",
+                hits.len(),
+                t.elapsed().as_secs_f64()
+            );
             for h in hits.iter().take(50) {
                 println!(
                     "{}  {:>7} MiB  {:>2} fonti  {}{}",
                     session::hex(&h.hash),
                     h.size_mib,
                     h.publishers,
-                    if h.kind == ContentKind::Folder { "[cartella] " } else { "" },
+                    if h.kind == ContentKind::Folder {
+                        "[cartella] "
+                    } else {
+                        ""
+                    },
                     h.name
                 );
             }
         }
-        Cmd::Get { hash, out, folder, max_sources, net } => {
+        Cmd::Get {
+            hash,
+            out,
+            folder,
+            max_sources,
+            net,
+        } => {
             let hash: Hash = hash.parse().context("hash non valido")?;
             let store = FsStore::load(net.data.join("blobs")).await?;
             let control = start_control(&net).await?;
             let book = relay_book(&net, &control).await?;
-            let opts = FetchOptions { max_sources, max_rounds: 5 };
-            let kind = if folder { ContentKind::Folder } else { ContentKind::File };
+            let opts = FetchOptions {
+                max_sources,
+                max_rounds: 5,
+                wallet: Some(Wallet::load(&net.data)),
+            };
+            let kind = if folder {
+                ContentKind::Folder
+            } else {
+                ContentKind::File
+            };
             let res = fetch(&control, &store, &book, hash, kind, &opts, None).await;
             control.shutdown().await;
             let report = res?;
             let saved = if folder {
                 let out = std::path::absolute(&out)?;
-                let name = out.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "cartella".into());
-                let parent = out.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| out.clone());
+                let name = out
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "cartella".into());
+                let parent = out
+                    .parent()
+                    .map(|p| p.to_path_buf())
+                    .unwrap_or_else(|| out.clone());
                 latens_node::content::export_folder(&store, hash, &parent, &name).await?
             } else {
                 let out = std::path::absolute(&out)?;
@@ -382,9 +503,31 @@ async fn main() -> Result<()> {
             println!("salvato in {}", saved.display());
         }
         Cmd::App { data, headless } => latens_node::app::run_blocking_web(data, headless).await?,
-        Cmd::DemoContent { providers, saturated_relays, interrupt_ms } => demo_content(providers, saturated_relays, interrupt_ms).await?,
-        Cmd::Demo { size_mb, relays, providers, interrupt_ms, kill_provider_ms, relay_total_mbit, saturated_relays } => {
-            demo(size_mb, relays, providers, interrupt_ms, kill_provider_ms, relay_total_mbit, saturated_relays).await?
+        Cmd::DemoCredits => demo_credits().await?,
+        Cmd::DemoContent {
+            providers,
+            saturated_relays,
+            interrupt_ms,
+        } => demo_content(providers, saturated_relays, interrupt_ms).await?,
+        Cmd::Demo {
+            size_mb,
+            relays,
+            providers,
+            interrupt_ms,
+            kill_provider_ms,
+            relay_total_mbit,
+            saturated_relays,
+        } => {
+            demo(
+                size_mb,
+                relays,
+                providers,
+                interrupt_ms,
+                kill_provider_ms,
+                relay_total_mbit,
+                saturated_relays,
+            )
+            .await?
         }
     }
     Ok(())
@@ -398,9 +541,15 @@ async fn relay_book(net: &NetOpts, control: &Control) -> Result<Arc<RelayBook>> 
     }
     let list = book.current();
     if list.is_empty() {
-        bail!("nessun relay noto: passa --relays o attendi che qualcuno si annunci nella directory");
+        bail!(
+            "nessun relay noto: passa --relays o attendi che qualcuno si annunci nella directory"
+        );
     }
-    println!("relay noti: {} ({} dalla directory)", list.len(), book.directory_len());
+    println!(
+        "relay noti: {} ({} dalla directory)",
+        list.len(),
+        book.directory_len()
+    );
     book.spawn_refresh(control.clone(), std::time::Duration::from_secs(300));
     Ok(book)
 }
@@ -409,7 +558,11 @@ async fn start_control(net: &NetOpts) -> Result<Control> {
     start_control_on(net, None, false).await
 }
 
-async fn start_control_on(net: &NetOpts, listen_port: Option<u16>, bootstrap_server: bool) -> Result<Control> {
+async fn start_control_on(
+    net: &NetOpts,
+    listen_port: Option<u16>,
+    bootstrap_server: bool,
+) -> Result<Control> {
     match &net.network_key {
         None => println!("collegamento alla rete dei messaggi (Veilid pubblica)..."),
         Some(_) => println!("collegamento alla rete dei messaggi (rete privata Latens)..."),
@@ -417,10 +570,18 @@ async fn start_control_on(net: &NetOpts, listen_port: Option<u16>, bootstrap_ser
     let t = Instant::now();
     let c = VeilidControl::start(
         &latens_node::control::veilid_dir(&net.data, net.network_key.as_deref()),
-        VeilidSettings { network_key: net.network_key.clone(), bootstrap: net.bootstrap.clone(), listen_port, bootstrap_server },
+        VeilidSettings {
+            network_key: net.network_key.clone(),
+            bootstrap: net.bootstrap.clone(),
+            listen_port,
+            bootstrap_server,
+        },
     )
     .await?;
-    println!("rete dei messaggi pronta in {:.1} s", t.elapsed().as_secs_f64());
+    println!(
+        "rete dei messaggi pronta in {:.1} s",
+        t.elapsed().as_secs_f64()
+    );
     Ok(Control::Veilid(c))
 }
 
@@ -431,7 +592,10 @@ fn print_report(r: &session::FetchReport) {
         println!("prima trattativa conclusa a {:.2} s", n.as_secs_f64());
     }
     if r.resumed_pieces > 0 {
-        println!("ripresi da locale {}/{} pezzi", r.resumed_pieces, r.total_pieces);
+        println!(
+            "ripresi da locale {}/{} pezzi",
+            r.resumed_pieces, r.total_pieces
+        );
     }
     println!(
         "trasferiti {:.1} MiB in {:.2} s = {:.1} MiB/s ({:.0} Mbit/s), verificati BLAKE3",
@@ -441,8 +605,16 @@ fn print_report(r: &session::FetchReport) {
         r.bytes as f64 * 8.0 / 1e6 / secs
     );
     for s in &r.sources {
-        let state = s.error.as_deref().map(|e| format!(" — interrotto: {e}")).unwrap_or_default();
-        println!("  {:>7.1} MiB da un fornitore via {}{state}", s.bytes as f64 / 1048576.0, s.relay);
+        let state = s
+            .error
+            .as_deref()
+            .map(|e| format!(" — interrotto: {e}"))
+            .unwrap_or_default();
+        println!(
+            "  {:>7.1} MiB da un fornitore via {}{state}",
+            s.bytes as f64 / 1048576.0,
+            s.relay
+        );
     }
 }
 
@@ -469,9 +641,17 @@ async fn demo(
             // Relay saturo: tetto di 10 Mbit/s e una linea che risulta sempre piena.
             let load = Arc::new(latens_node::load::NetLoad::default());
             load.set(u64::MAX / 4);
-            data::RelayLimits { per_client: None, total: Some(10_000_000 / 8), load: Some(load) }
+            data::RelayLimits {
+                per_client: None,
+                total: Some(10_000_000 / 8),
+                load: Some(load),
+            }
         } else {
-            data::RelayLimits { per_client: None, total: relay_total_mbit.map(|m| m as u64 * 1_000_000 / 8), load: None }
+            data::RelayLimits {
+                per_client: None,
+                total: relay_total_mbit.map(|m| m as u64 * 1_000_000 / 8),
+                load: None,
+            }
         };
         let (s, url) = data::spawn_relay(([127, 0, 0, 1], 0).into(), None, limits).await?;
         if i < saturated_relays {
@@ -507,21 +687,35 @@ async fn demo(
         let tag = store.blobs().add_path(&src).await?;
         hash = Some(tag.hash);
         let ident = catalog::Identity::load_or_create(&tmp.join(format!("id{i}")))?;
-        catalog::publish(&control, &ident, *tag.hash.as_bytes(), size_mb << 20, "Latens Demo - Prova Città.bin", &[]).await?;
+        catalog::publish(
+            &control,
+            &ident,
+            *tag.hash.as_bytes(),
+            size_mb << 20,
+            "Latens Demo - Prova Città.bin",
+            &[],
+        )
+        .await?;
         let provider = Arc::new(Provider {
             control: control.clone(),
             store: (*store).clone(),
             relays: RelayBook::new(relays.clone()),
             hash: tag.hash,
             size: size_mb << 20,
+            slots: UploadSlots::new(8),
         });
         tokio::spawn(provider.serve());
     }
     let hash = hash.expect("almeno un fornitore");
-    println!("file di prova: {size_mb} MiB su {n_providers} fornitori, hash {}", hash.to_hex());
+    println!(
+        "file di prova: {size_mb} MiB su {n_providers} fornitori, hash {}",
+        hash.to_hex()
+    );
 
     let hits = catalog::search(&control, "prova citta").await?;
-    let found = hits.first().ok_or_else(|| anyhow::anyhow!("la ricerca non trova il file"))?;
+    let found = hits
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("la ricerca non trova il file"))?;
     println!(
         "ricerca \"prova citta\": {} risultato, \"{}\" da {} fonti, hash {}",
         hits.len(),
@@ -535,7 +729,11 @@ async fn demo(
 
     let store_a = FsStore::load(tmp.join("a")).await?;
     let book_a = RelayBook::new(relays.clone());
-    let opts = FetchOptions { max_sources: 4, max_rounds: 3 };
+    let opts = FetchOptions {
+        max_sources: 4,
+        max_rounds: 3,
+        wallet: None,
+    };
     if let (Some(ms), Some(victim)) = (kill_provider_ms, first_store) {
         tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
@@ -546,18 +744,45 @@ async fn demo(
     if let Some(ms) = interrupt_ms {
         let first = tokio::time::timeout(
             std::time::Duration::from_millis(ms),
-            fetch(&control, &store_a, &book_a, hash, ContentKind::File, &opts, None),
+            fetch(
+                &control,
+                &store_a,
+                &book_a,
+                hash,
+                ContentKind::File,
+                &opts,
+                None,
+            ),
         )
         .await;
-        println!("primo download interrotto dopo {ms} ms ({})", if first.is_err() { "a metà" } else { "già finito" });
+        println!(
+            "primo download interrotto dopo {ms} ms ({})",
+            if first.is_err() {
+                "a metà"
+            } else {
+                "già finito"
+            }
+        );
     }
-    let report = fetch(&control, &store_a, &book_a, hash, ContentKind::File, &opts, None).await?;
+    let report = fetch(
+        &control,
+        &store_a,
+        &book_a,
+        hash,
+        ContentKind::File,
+        &opts,
+        None,
+    )
+    .await?;
     let out = tmp.join("ricevuto.bin");
     store_a.blobs().export(hash, &out).await?;
     print_report(&report);
 
     let same = blake3::hash(&std::fs::read(&src)?) == blake3::hash(&std::fs::read(&out)?);
-    println!("file ricevuto identico all'originale: {}", if same { "sì" } else { "NO" });
+    println!(
+        "file ricevuto identico all'originale: {}",
+        if same { "sì" } else { "NO" }
+    );
     std::fs::remove_dir_all(&tmp).ok();
     if !same {
         bail!("il file ricevuto è diverso");
@@ -567,7 +792,11 @@ async fn demo(
 
 /// Cartella con sottocartelle e file di misure diverse, pubblicata da più fornitori e
 /// scaricata come collezione; poi un file condiviso in privato e scaricato dal codice.
-async fn demo_content(n_providers: usize, saturated: usize, interrupt_ms: Option<u64>) -> Result<()> {
+async fn demo_content(
+    n_providers: usize,
+    saturated: usize,
+    interrupt_ms: Option<u64>,
+) -> Result<()> {
     use latens_node::content;
     let tmp = std::env::temp_dir().join(format!("latens-demo-content-{}", std::process::id()));
     std::fs::create_dir_all(&tmp)?;
@@ -577,7 +806,11 @@ async fn demo_content(n_providers: usize, saturated: usize, interrupt_ms: Option
         let limits = if i < saturated {
             let load = Arc::new(latens_node::load::NetLoad::default());
             load.set(u64::MAX / 4);
-            data::RelayLimits { per_client: None, total: Some(10_000_000 / 8), load: Some(load) }
+            data::RelayLimits {
+                per_client: None,
+                total: Some(10_000_000 / 8),
+                load: Some(load),
+            }
         } else {
             data::RelayLimits::default()
         };
@@ -591,7 +824,9 @@ async fn demo_content(n_providers: usize, saturated: usize, interrupt_ms: Option
     std::fs::create_dir_all(src.join("foto").join("mare"))?;
     let write_random = |path: std::path::PathBuf, len: usize| -> Result<()> {
         let mut buf = vec![0u8; len];
-        blake3::Hasher::new_keyed(&data::random32()).finalize_xof().fill(&mut buf);
+        blake3::Hasher::new_keyed(&data::random32())
+            .finalize_xof()
+            .fill(&mut buf);
         std::fs::write(path, buf)?;
         Ok(())
     };
@@ -607,35 +842,84 @@ async fn demo_content(n_providers: usize, saturated: usize, interrupt_ms: Option
         let built = content::build_folder(&store, &src).await?;
         root = Some((built.root, built.size));
         let ident = catalog::Identity::load_or_create(&tmp.join(format!("id{i}")))?;
-        catalog::publish_kind(&control, &ident, *built.root.as_bytes(), ContentKind::Folder, built.size, "Vacanze Città 2026", &[]).await?;
+        catalog::publish_kind(
+            &control,
+            &ident,
+            *built.root.as_bytes(),
+            ContentKind::Folder,
+            built.size,
+            "Vacanze Città 2026",
+            &[],
+        )
+        .await?;
         let provider = Arc::new(Provider {
             control: control.clone(),
             store: (*store).clone(),
             relays: RelayBook::new(relays.clone()),
             hash: built.root,
             size: built.size,
+            slots: UploadSlots::new(8),
         });
         tokio::spawn(provider.serve());
         tags.push((built.tag, store));
     }
     let (root, size) = root.expect("almeno un fornitore");
     let hits = catalog::search(&control, "vacanze citta").await?;
-    let hit = hits.first().ok_or_else(|| anyhow::anyhow!("la ricerca non trova la cartella"))?;
-    println!("ricerca: \"{}\" tipo {:?}, {} fonti, {:.1} MiB", hit.name, hit.kind, hit.publishers, size as f64 / 1048576.0);
-    anyhow::ensure!(hit.kind == ContentKind::Folder && hit.hash == *root.as_bytes(), "risultato sbagliato");
+    let hit = hits
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("la ricerca non trova la cartella"))?;
+    println!(
+        "ricerca: \"{}\" tipo {:?}, {} fonti, {:.1} MiB",
+        hit.name,
+        hit.kind,
+        hit.publishers,
+        size as f64 / 1048576.0
+    );
+    anyhow::ensure!(
+        hit.kind == ContentKind::Folder && hit.hash == *root.as_bytes(),
+        "risultato sbagliato"
+    );
 
     let store_a = FsStore::load(tmp.join("a")).await?;
     let book = RelayBook::new(relays.clone());
-    let opts = FetchOptions { max_sources: 4, max_rounds: 3 };
+    let opts = FetchOptions {
+        max_sources: 4,
+        max_rounds: 3,
+        wallet: None,
+    };
     if let Some(ms) = interrupt_ms {
         let first = tokio::time::timeout(
             std::time::Duration::from_millis(ms),
-            fetch(&control, &store_a, &book, root, ContentKind::Folder, &opts, None),
+            fetch(
+                &control,
+                &store_a,
+                &book,
+                root,
+                ContentKind::Folder,
+                &opts,
+                None,
+            ),
         )
         .await;
-        println!("primo download interrotto dopo {ms} ms ({})", if first.is_err() { "a metà" } else { "già finito" });
+        println!(
+            "primo download interrotto dopo {ms} ms ({})",
+            if first.is_err() {
+                "a metà"
+            } else {
+                "già finito"
+            }
+        );
     }
-    let report = fetch(&control, &store_a, &book, root, ContentKind::Folder, &opts, None).await?;
+    let report = fetch(
+        &control,
+        &store_a,
+        &book,
+        root,
+        ContentKind::Folder,
+        &opts,
+        None,
+    )
+    .await?;
     print_report(&report);
     let out = content::export_folder(&store_a, root, &tmp.join("scaricati"), &hit.name).await?;
     let mut same = true;
@@ -644,11 +928,20 @@ async fn demo_content(n_providers: usize, saturated: usize, interrupt_ms: Option
         let b = std::fs::read(out.join(rel))?;
         same &= a == b;
     }
-    println!("cartella ricevuta in {}: identica all'originale: {}", out.display(), if same { "sì" } else { "NO" });
+    println!(
+        "cartella ricevuta in {}: identica all'originale: {}",
+        out.display(),
+        if same { "sì" } else { "NO" }
+    );
 
     // Condivisione privata dal primo fornitore.
     let (_, store_b) = &tags[0];
-    let share = content::create_private(store_b, &tmp.join("id0"), &src.join("foto").join("mare").join("spiaggia.jpg")).await?;
+    let share = content::create_private(
+        store_b,
+        &tmp.join("id0"),
+        &src.join("foto").join("mare").join("spiaggia.jpg"),
+    )
+    .await?;
     let code = share.share_code().context("codice")?;
     println!("codice privato: {}", share.code);
     let provider = Arc::new(Provider {
@@ -657,14 +950,105 @@ async fn demo_content(n_providers: usize, saturated: usize, interrupt_ms: Option
         relays: RelayBook::new(relays.clone()),
         hash: Hash::from_bytes(code.hash),
         size: share.size,
+        slots: UploadSlots::new(8),
     });
     tokio::spawn(provider.serve());
     let private_hits = catalog::search(&control, "spiaggia").await?;
-    println!("il file privato è nel catalogo? {}", if private_hits.is_empty() { "no" } else { "SÌ (errore)" });
-    fetch(&control, &store_a, &book, Hash::from_bytes(code.hash), ContentKind::File, &opts, None).await?;
+    println!(
+        "il file privato è nel catalogo? {}",
+        if private_hits.is_empty() {
+            "no"
+        } else {
+            "SÌ (errore)"
+        }
+    );
+    fetch(
+        &control,
+        &store_a,
+        &book,
+        Hash::from_bytes(code.hash),
+        ContentKind::File,
+        &opts,
+        None,
+    )
+    .await?;
     let opened = content::open_private(&store_a, &code, &tmp.join("privati")).await?;
-    let same = std::fs::read(&opened)? == std::fs::read(src.join("foto").join("mare").join("spiaggia.jpg"))?;
-    println!("file privato aperto come {}: identico: {}", opened.display(), if same { "sì" } else { "NO" });
+    let same = std::fs::read(&opened)?
+        == std::fs::read(src.join("foto").join("mare").join("spiaggia.jpg"))?;
+    println!(
+        "file privato aperto come {}: identico: {}",
+        opened.display(),
+        if same { "sì" } else { "NO" }
+    );
     drop(servers);
+    Ok(())
+}
+
+async fn demo_credits() -> Result<()> {
+    use latens_node::credits::{Issuer, PendingTokens};
+    let tmp = std::env::temp_dir().join(format!("latens-demo-credits-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp)?;
+    let (_server, url) = data::spawn_relay(([127, 0, 0, 1], 0).into(), None, Default::default()).await?;
+    let relays = vec![url.to_string()];
+
+    // Un relay della rete con la sua chiave di emissione, come la vedrebbe la directory.
+    let issuer = Issuer::new(&tmp.join("relay"));
+    let announce = latens::directory::RelayAnnounce {
+        version: latens::directory::DIRECTORY_VERSION,
+        url: "http://203.0.113.1:3340".into(),
+        limit_mbit: 0,
+        probe_route: vec![],
+        issuer_keys: issuer.public_keys().await?,
+        created: 0,
+        node: [7; 32],
+        id_pow: 0,
+        signature: vec![],
+    };
+    // Il terzo richiedente ha superato una verifica e ha ricevuto i suoi gettoni.
+    let wallet = Wallet::load(&tmp.join("c"));
+    let pending = PendingTokens::prepare(&announce).context("chiave di emissione")?;
+    let sigs = issuer.issue("198.51.100.7".parse()?, pending.period(), &pending.blinded()).await;
+    wallet.add(pending.finalize(&sigs));
+    println!("il richiedente C ha {} gettoni", wallet.count());
+
+    // File da 48 MiB su un fornitore con un solo posto in upload.
+    let src = tmp.join("grande.bin");
+    let mut buf = vec![0u8; 48 << 20];
+    blake3::Hasher::new_keyed(&data::random32()).finalize_xof().fill(&mut buf);
+    std::fs::write(&src, &buf)?;
+    let control = Control::Mem(MemControl::default());
+    let store = FsStore::load(tmp.join("b")).await?;
+    let tag = store.blobs().add_path(&src).await?;
+    let book = RelayBook::new(relays.clone());
+    book.verifier.update(&[announce]);
+    let slots = UploadSlots::new(1);
+    let provider = Arc::new(Provider { control: control.clone(), store: (*store).clone(), relays: book, hash: tag.hash, size: buf.len() as u64, slots: slots.clone() });
+    tokio::spawn(provider.serve());
+
+    let t0 = Instant::now();
+    let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut tasks = Vec::new();
+    for (name, delay_ms, w) in [("A", 0u64, None), ("B", 300, None), ("C", 800, Some(wallet.clone()))] {
+        let (control, relays, order, tmp) = (control.clone(), relays.clone(), order.clone(), tmp.clone());
+        let hash = tag.hash;
+        tasks.push(tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+            println!("--- {name} chiede il file a {:.1} s", t0.elapsed().as_secs_f64());
+            let store = FsStore::load(tmp.join(format!("r-{name}"))).await?;
+            let book = RelayBook::new(relays);
+            let opts = FetchOptions { max_sources: 1, max_rounds: 3, wallet: w };
+            fetch(&control, &store, &book, hash, ContentKind::File, &opts, None).await?;
+            println!("--- {name} ha finito a {:.1} s", t0.elapsed().as_secs_f64());
+            order.lock().unwrap().push(name);
+            anyhow::Ok(())
+        }));
+    }
+    for t in tasks {
+        t.await??;
+    }
+    let order = order.lock().unwrap().clone();
+    println!("ordine di arrivo: {}", order.join(", "));
+    println!("C (con gettone) è passato davanti a B: {}", if order == ["A", "C", "B"] { "sì" } else { "NO" });
+    println!("gettoni rimasti a C: {}", wallet.count());
     Ok(())
 }

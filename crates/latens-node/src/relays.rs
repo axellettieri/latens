@@ -13,18 +13,24 @@ use anyhow::{anyhow, bail, Context, Result};
 use ed25519_dalek::{Signer, SigningKey, Verifier, VerifyingKey};
 use latens::{
     directory::{
-        canonical, directory_keys, normalize_relays, ProbeCall, ProbeReply, RelayAnnounce, ANNOUNCE_MAX_AGE_SECS,
-        DIRECTORY_SLOTS, DIRECTORY_VERSION, MAX_RELAYS,
+        canonical, directory_keys, normalize_relays, ProbeCall, ProbeReply, RelayAnnounce,
+        ANNOUNCE_MAX_AGE_SECS, DIRECTORY_SLOTS, DIRECTORY_VERSION, MAX_RELAYS,
     },
     pow::{find_id_pow, id_pow_ok, ID_POW_BITS},
     proto::{decode, encode, open, seal, Bytes32},
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use crate::control::{Control, IncomingCall};
+use crate::{
+    control::{Control, IncomingCall},
+    credits::{Issuer, PendingTokens, Verifier as TokenVerifier, Wallet},
+};
 
 fn now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 fn random24() -> [u8; 24] {
@@ -52,10 +58,13 @@ impl PowIdentity {
         std::fs::create_dir_all(data_dir)?;
         let path = data_dir.join(format!("{name}.key"));
         let seed: [u8; 32] = match std::fs::read(&path) {
-            Ok(b) => b.try_into().map_err(|_| anyhow!("{} danneggiato", path.display()))?,
+            Ok(b) => b
+                .try_into()
+                .map_err(|_| anyhow!("{} danneggiato", path.display()))?,
             Err(_) => {
                 let seed = crate::data::random32();
-                std::fs::write(&path, seed).with_context(|| format!("scrittura {}", path.display()))?;
+                std::fs::write(&path, seed)
+                    .with_context(|| format!("scrittura {}", path.display()))?;
                 seed
             }
         };
@@ -88,8 +97,12 @@ impl PowIdentity {
 }
 
 pub fn verify(public: &Bytes32, msg: &[u8], signature: &[u8]) -> bool {
-    let Ok(vk) = VerifyingKey::from_bytes(public) else { return false };
-    let Ok(sig) = ed25519_dalek::Signature::from_slice(signature) else { return false };
+    let Ok(vk) = VerifyingKey::from_bytes(public) else {
+        return false;
+    };
+    let Ok(sig) = ed25519_dalek::Signature::from_slice(signature) else {
+        return false;
+    };
     vk.verify(msg, &sig).is_ok()
 }
 
@@ -102,7 +115,9 @@ fn read_announce(seal_key: &Bytes32, data: &[u8], t: u64) -> Option<RelayAnnounc
     if a.version != DIRECTORY_VERSION || t.saturating_sub(a.created) > ANNOUNCE_MAX_AGE_SECS {
         return None;
     }
-    if !id_pow_ok(&a.node, a.id_pow, ID_POW_BITS) || !verify(&a.node, &a.signing_bytes(), &a.signature) {
+    if !id_pow_ok(&a.node, a.id_pow, ID_POW_BITS)
+        || !verify(&a.node, &a.signing_bytes(), &a.signature)
+    {
         return None;
     }
     public_socket(&a.url).ok()?;
@@ -112,10 +127,16 @@ fn read_announce(seal_key: &Bytes32, data: &[u8], t: u64) -> Option<RelayAnnounc
 /// Annunci validi presenti nella directory: uno per URL (il più recente).
 pub async fn read_directory(control: &Control) -> Result<Vec<RelayAnnounce>> {
     let keys = directory_keys();
-    let slots = control.read_slots(&keys.owner_seed, DIRECTORY_SLOTS).await?;
+    let slots = control
+        .read_slots(&keys.owner_seed, DIRECTORY_SLOTS)
+        .await?;
     let t = now();
     let mut by_url: HashMap<String, RelayAnnounce> = HashMap::new();
-    for a in slots.iter().flatten().filter_map(|d| read_announce(&keys.seal_key, d, t)) {
+    for a in slots
+        .iter()
+        .flatten()
+        .filter_map(|d| read_announce(&keys.seal_key, d, t))
+    {
         let url = canonical(&a.url);
         if by_url.get(&url).is_none_or(|old| old.created < a.created) {
             by_url.insert(url, a);
@@ -132,12 +153,14 @@ pub async fn announce(
     url: &str,
     limit_mbit: u32,
     probe_route: Vec<u8>,
+    issuer_keys: Vec<latens::credits::IssuerKey>,
 ) -> Result<()> {
     let mut a = RelayAnnounce {
         version: DIRECTORY_VERSION,
         url: canonical(url),
         limit_mbit,
         probe_route,
+        issuer_keys,
         created: now(),
         node: identity.public(),
         id_pow: identity.pow,
@@ -145,11 +168,16 @@ pub async fn announce(
     };
     a.signature = identity.sign(&a.signing_bytes());
     let keys = directory_keys();
-    let slots = control.read_slots(&keys.owner_seed, DIRECTORY_SLOTS).await?;
+    let slots = control
+        .read_slots(&keys.owner_seed, DIRECTORY_SLOTS)
+        .await?;
     let t = now();
     let (mut mine, mut free, mut oldest) = (None, None, None::<(u64, usize)>);
     for (i, slot) in slots.iter().enumerate() {
-        match slot.as_deref().and_then(|d| read_announce(&keys.seal_key, d, t)) {
+        match slot
+            .as_deref()
+            .and_then(|d| read_announce(&keys.seal_key, d, t))
+        {
             None => {
                 free.get_or_insert(i);
             }
@@ -165,7 +193,12 @@ pub async fn announce(
     }
     let idx = mine.or(free).or(oldest.map(|(_, i)| i)).unwrap_or(0);
     control
-        .write_slot(&keys.owner_seed, DIRECTORY_SLOTS, idx as u16, seal(&keys.seal_key, &encode(&a), random24()))
+        .write_slot(
+            &keys.owner_seed,
+            DIRECTORY_SLOTS,
+            idx as u16,
+            seal(&keys.seal_key, &encode(&a), random24()),
+        )
         .await
 }
 
@@ -178,8 +211,12 @@ pub async fn announce(
 /// rete di casa loro).
 pub fn public_socket(url: &str) -> Result<SocketAddr> {
     let rest = canonical(url);
-    let rest = rest.strip_prefix("http://").ok_or_else(|| anyhow!("solo URL http://"))?;
-    let addr: SocketAddr = rest.parse().map_err(|_| anyhow!("serve IP:porta, non un nome"))?;
+    let rest = rest
+        .strip_prefix("http://")
+        .ok_or_else(|| anyhow!("solo URL http://"))?;
+    let addr: SocketAddr = rest
+        .parse()
+        .map_err(|_| anyhow!("serve IP:porta, non un nome"))?;
     let ok = match addr.ip() {
         IpAddr::V4(v4) => {
             let o = v4.octets();
@@ -193,7 +230,11 @@ pub fn public_socket(url: &str) -> Result<SocketAddr> {
         }
         IpAddr::V6(v6) => {
             let s = v6.segments()[0];
-            !(v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() || (s & 0xfe00) == 0xfc00 || (s & 0xffc0) == 0xfe80)
+            !(v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (s & 0xfe00) == 0xfc00
+                || (s & 0xffc0) == 0xfe80)
         }
     };
     if !ok || addr.port() == 0 {
@@ -221,8 +262,9 @@ pub async fn check_relay(addr: SocketAddr) -> Result<()> {
 }
 
 /// Servizio di verifica offerto dai relay: altri nodi chiedono "prova a raggiungermi".
+/// Chi supera la verifica riceve gettoni di contributo firmati alla cieca da `issuer`.
 /// Restituisce la route da mettere nell'annuncio. Al massimo una verifica ogni 2 s.
-pub async fn serve_probes(control: &Control) -> Result<Vec<u8>> {
+pub async fn serve_probes(control: &Control, issuer: Arc<Issuer>) -> Result<Vec<u8>> {
     let mut listener = control.listen().await?;
     let route = listener.route.clone();
     tokio::spawn(async move {
@@ -230,13 +272,17 @@ pub async fn serve_probes(control: &Control) -> Result<Vec<u8>> {
         while let Some(IncomingCall { msg, reply }) = listener.calls.recv().await {
             let answer = match decode::<ProbeCall>(&msg) {
                 None => ProbeReply::Unreachable("richiesta illeggibile".into()),
-                Some(_) if last.elapsed() < Duration::from_secs(2) => ProbeReply::Unreachable("riprova".into()),
+                Some(_) if last.elapsed() < Duration::from_secs(2) => {
+                    ProbeReply::Unreachable("riprova".into())
+                }
                 Some(p) => {
                     last = Instant::now();
                     match public_socket(&p.url) {
                         Err(e) => ProbeReply::Unreachable(e.to_string()),
                         Ok(addr) => match check_relay(addr).await {
-                            Ok(()) => ProbeReply::Reachable,
+                            Ok(()) => ProbeReply::Reachable(
+                                issuer.issue(addr.ip(), p.period, &p.blinded).await,
+                            ),
                             Err(e) => ProbeReply::Unreachable(e.to_string()),
                         },
                     }
@@ -251,14 +297,48 @@ pub async fn serve_probes(control: &Control) -> Result<Vec<u8>> {
 /// Chiede ad altri relay della directory di raggiungere `url`.
 /// `Some(true)` se almeno uno ci riesce, `Some(false)` se tutti falliscono,
 /// `None` se nessuno è disponibile a verificare.
-pub async fn probe_from_network(control: &Control, url: &str, dir: &[RelayAnnounce], me: &Bytes32) -> Option<bool> {
+/// Con `wallet`, chiede anche i gettoni di contributo e li conserva.
+pub async fn probe_from_network(
+    control: &Control,
+    url: &str,
+    dir: &[RelayAnnounce],
+    me: &Bytes32,
+    wallet: Option<&Wallet>,
+) -> Option<bool> {
     let mut asked = 0;
     let mine = canonical(url);
-    for a in dir.iter().filter(|a| !a.probe_route.is_empty() && a.node != *me && canonical(&a.url) != mine).take(3) {
+    for a in dir
+        .iter()
+        .filter(|a| !a.probe_route.is_empty() && a.node != *me && canonical(&a.url) != mine)
+        .take(3)
+    {
         asked += 1;
-        let msg = encode(&ProbeCall { url: mine.clone() });
-        match control.call(&a.probe_route, msg).await.ok().and_then(|r| decode::<ProbeReply>(&r)) {
-            Some(ProbeReply::Reachable) => return Some(true),
+        let pending = wallet.and_then(|_| PendingTokens::prepare(a));
+        let msg = encode(&ProbeCall {
+            url: mine.clone(),
+            period: pending.as_ref().map(|p| p.period()).unwrap_or(0),
+            blinded: pending.as_ref().map(|p| p.blinded()).unwrap_or_default(),
+        });
+        match control
+            .call(&a.probe_route, msg)
+            .await
+            .ok()
+            .and_then(|r| decode::<ProbeReply>(&r))
+        {
+            Some(ProbeReply::Reachable(sigs)) => {
+                if let (Some(w), Some(p)) = (wallet, pending) {
+                    let tokens = p.finalize(&sigs);
+                    if !tokens.is_empty() {
+                        println!(
+                            "ricevuti {} gettoni di contributo da {}",
+                            tokens.len(),
+                            a.url
+                        );
+                        w.add(tokens);
+                    }
+                }
+                return Some(true);
+            }
             Some(ProbeReply::Unreachable(e)) => println!("verifica da {}: {e}", a.url),
             None => {}
         }
@@ -274,6 +354,8 @@ pub async fn probe_from_network(control: &Control, url: &str, dir: &[RelayAnnoun
 pub struct RelayBook {
     configured: Mutex<Vec<String>>,
     state: Mutex<BookState>,
+    /// Chiavi di emissione dei relay della directory, per verificare i gettoni.
+    pub verifier: TokenVerifier,
 }
 
 #[derive(Default)]
@@ -299,7 +381,11 @@ const RECHECK: Duration = Duration::from_secs(10 * 60);
 
 impl RelayBook {
     pub fn new(configured: Vec<String>) -> Arc<Self> {
-        Arc::new(Self { configured: Mutex::new(normalize_relays(&configured)), state: Mutex::default() })
+        Arc::new(Self {
+            configured: Mutex::new(normalize_relays(&configured)),
+            state: Mutex::default(),
+            verifier: TokenVerifier::default(),
+        })
     }
 
     /// Sostituisce i relay presi dalla configurazione (cambiati dall'interfaccia).
@@ -326,6 +412,7 @@ impl RelayBook {
     /// Rilegge la directory e tiene i relay che rispondono davvero.
     pub async fn refresh(&self, control: &Control) -> Result<Vec<RelayAnnounce>> {
         let dir = read_directory(control).await?;
+        self.verifier.update(&dir);
         let mut alive = Vec::new();
         let mut checks = tokio::task::JoinSet::new();
         for a in &dir {
@@ -354,7 +441,11 @@ impl RelayBook {
             }
         }
         while let Some(Ok((url, ok))) = checks.join_next().await {
-            self.state.lock().unwrap().checked.insert(url.clone(), (ok, Instant::now()));
+            self.state
+                .lock()
+                .unwrap()
+                .checked
+                .insert(url.clone(), (ok, Instant::now()));
             if ok {
                 alive.push(url);
             }
@@ -410,17 +501,57 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let id = PowIdentity::load_or_create(dir.path(), "relay").unwrap();
         // Stessa identità ricaricata: stesso proof-of-work dal file.
-        assert_eq!(PowIdentity::load_or_create(dir.path(), "relay").unwrap().pow, id.pow);
+        assert_eq!(
+            PowIdentity::load_or_create(dir.path(), "relay")
+                .unwrap()
+                .pow,
+            id.pow
+        );
 
-        announce(&control, &id, "http://94.165.167.39:3340", 50, vec![]).await.unwrap();
-        announce(&control, &id, "http://94.165.167.40:3340/", 50, vec![]).await.unwrap();
+        announce(
+            &control,
+            &id,
+            "http://94.165.167.39:3340",
+            50,
+            vec![],
+            vec![],
+        )
+        .await
+        .unwrap();
+        announce(
+            &control,
+            &id,
+            "http://94.165.167.40:3340/",
+            50,
+            vec![],
+            vec![],
+        )
+        .await
+        .unwrap();
         let other = PowIdentity::load_or_create(dir.path(), "altro").unwrap();
-        announce(&control, &other, "http://203.0.113.7:3340", 20, vec![]).await.unwrap();
+        announce(
+            &control,
+            &other,
+            "http://203.0.113.7:3340",
+            20,
+            vec![],
+            vec![],
+        )
+        .await
+        .unwrap();
 
-        let mut urls: Vec<String> = read_directory(&control).await.unwrap().into_iter().map(|a| a.url).collect();
+        let mut urls: Vec<String> = read_directory(&control)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|a| a.url)
+            .collect();
         urls.sort();
         // Il primo annuncio è stato sostituito dal secondo (IP cambiato), non duplicato.
-        assert_eq!(urls, vec!["http://203.0.113.7:3340", "http://94.165.167.40:3340"]);
+        assert_eq!(
+            urls,
+            vec!["http://203.0.113.7:3340", "http://94.165.167.40:3340"]
+        );
     }
 
     #[tokio::test]
@@ -434,6 +565,7 @@ mod tests {
             url: "http://203.0.113.9:3340".into(),
             limit_mbit: 10,
             probe_route: vec![],
+            issuer_keys: vec![],
             created: now(),
             node: id.public(),
             id_pow: id.pow,
@@ -441,7 +573,15 @@ mod tests {
         };
         a.signature = id.sign(&a.signing_bytes());
         a.url = "http://203.0.113.10:3340".into(); // alterato dopo la firma
-        control.write_slot(&keys.owner_seed, DIRECTORY_SLOTS, 0, seal(&keys.seal_key, &encode(&a), random24())).await.unwrap();
+        control
+            .write_slot(
+                &keys.owner_seed,
+                DIRECTORY_SLOTS,
+                0,
+                seal(&keys.seal_key, &encode(&a), random24()),
+            )
+            .await
+            .unwrap();
         assert!(read_directory(&control).await.unwrap().is_empty());
     }
 }

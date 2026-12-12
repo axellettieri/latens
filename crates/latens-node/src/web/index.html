@@ -145,8 +145,10 @@
       <input type="text" name="relay_public_url">
       <label>Fornitori in parallelo per download</label>
       <input type="number" name="max_sources" min="1" max="16">
+      <label>Upload contemporanei <small>oltre, gli altri aspettano in coda; chi ha un gettone di contributo passa davanti</small></label>
+      <input type="number" name="max_uploads" min="1" max="32">
       <p><button class="main" type="submit">Salva</button> <span class="muted" id="cfg-info"></span></p>
-      <p class="muted">Rete, bootstrap e relay integrato si applicano al prossimo avvio.</p>
+      <p class="muted">Rete, bootstrap, relay integrato e numero di upload si applicano al prossimo avvio.</p>
     </form>
   </section>
 
@@ -248,7 +250,7 @@ async function loadConfig() {
   f.shared_folders.value = lines(c.shared_folders); f.download_folder.value = c.download_folder;
   f.relays.value = lines(c.relays); f.network_key.value = c.network_key || ""; f.bootstrap.value = lines(c.bootstrap);
   f.relay_port.value = c.relay_port; f.veilid_port.value = c.veilid_port; f.relay_limit_mbit.value = c.relay_limit_mbit; f.relay_total_mbit.value = c.relay_total_mbit || "";
-  f.relay_public_url.value = c.relay_public_url || ""; f.max_sources.value = c.max_sources;
+  f.relay_public_url.value = c.relay_public_url || ""; f.max_sources.value = c.max_sources; f.max_uploads.value = c.max_uploads;
   f.dataset.gui = c.gui_port;
 }
 $("#cfg").onsubmit = async (e) => {
@@ -257,7 +259,7 @@ $("#cfg").onsubmit = async (e) => {
     shared_folders: unlines(f.shared_folders.value), download_folder: f.download_folder.value.trim(),
     relays: unlines(f.relays.value), network_key: f.network_key.value.trim() || null, bootstrap: unlines(f.bootstrap.value),
     relay_port: +f.relay_port.value, veilid_port: +f.veilid_port.value, relay_limit_mbit: +f.relay_limit_mbit.value, relay_total_mbit: f.relay_total_mbit.value ? +f.relay_total_mbit.value : null,
-    relay_public_url: f.relay_public_url.value.trim() || null, gui_port: +(f.dataset.gui || 0), max_sources: +f.max_sources.value,
+    relay_public_url: f.relay_public_url.value.trim() || null, gui_port: +(f.dataset.gui || 0), max_sources: +f.max_sources.value, max_uploads: +f.max_uploads.value,
   };
   try { await api("/config", { method: "POST", body: JSON.stringify(cfg) }); $("#cfg-info").textContent = "Salvato."; loadConfig(); refresh(); }
   catch (err) { $("#cfg-info").textContent = "Errore: " + err.message; }
@@ -281,6 +283,8 @@ async function refresh() {
       ["Relay noti", st.relays_known + " (" + st.relays_directory + " dalla directory)"],
       ["Traffico rete dei messaggi", st.veilid_traffic ? traffico(st.veilid_traffic) : "—"],
       ["Porta della rete dei messaggi", st.veilid_port ? st.veilid_port + " UDP/TCP: aprila sul router per essere un nodo completo" : "casuale"],
+      ["Gettoni di contributo", st.tokens + " (ti fanno passare davanti nelle code; li ricevi restando raggiungibile come relay)"],
+      ["Upload", st.uploads[0] + " su " + st.uploads[1] + " posti" + (st.uploads[2] + st.uploads[3] ? ", in coda " + (st.uploads[2] + st.uploads[3]) + " (" + st.uploads[2] + " con gettone)" : "")],
       ["File condivisi", st.shares], ["Download attivi", st.downloads_active],
     ].map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join("");
 

@@ -54,7 +54,11 @@ impl NetLoad {
                     .max()
                     .unwrap_or(0) as f64
                     / secs;
-                avg = if avg == 0.0 { peak } else { avg * 0.66 + peak * 0.34 };
+                avg = if avg == 0.0 {
+                    peak
+                } else {
+                    avg * 0.66 + peak * 0.34
+                };
                 out.set(avg as u64);
             }
         });

@@ -43,7 +43,10 @@ impl ShareCode {
         let s = s.trim();
         let s = s.strip_prefix("latens:").unwrap_or(s);
         let (h, k) = s.split_once('#')?;
-        Some(Self { hash: unhex32(h)?, key: unhex32(k)? })
+        Some(Self {
+            hash: unhex32(h)?,
+            key: unhex32(k)?,
+        })
     }
 }
 
@@ -96,7 +99,9 @@ pub fn parse_header(buf: &[u8]) -> Option<(String, usize)> {
         return None;
     }
     let len = u16::from_le_bytes([buf[8], buf[9]]) as usize;
-    let name = std::str::from_utf8(buf.get(10..10 + len)?).ok()?.to_string();
+    let name = std::str::from_utf8(buf.get(10..10 + len)?)
+        .ok()?
+        .to_string();
     Some((name, 10 + len))
 }
 
@@ -109,7 +114,10 @@ mod tests {
 
     #[test]
     fn codice_andata_e_ritorno() {
-        let c = ShareCode { hash: [0xab; 32], key: [0x01; 32] };
+        let c = ShareCode {
+            hash: [0xab; 32],
+            key: [0x01; 32],
+        };
         let s = c.to_string();
         assert!(s.starts_with("latens:abab"));
         assert_eq!(ShareCode::parse(&s), Some(c));

@@ -6,6 +6,7 @@ pub mod catalog;
 pub mod config;
 pub mod content;
 pub mod control;
+pub mod credits;
 pub mod data;
 pub mod load;
 pub mod relays;

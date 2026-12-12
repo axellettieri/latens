@@ -41,12 +41,19 @@ pub enum Status {
 /// IPv4 privato o di CGNAT (100.64.0.0/10): da fuori non arriva nessuno.
 pub fn is_non_public_v4(ip: Ipv4Addr) -> bool {
     let o = ip.octets();
-    ip.is_private() || ip.is_loopback() || ip.is_link_local() || (o[0] == 100 && (o[1] & 0xC0) == 64)
+    ip.is_private()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || (o[0] == 100 && (o[1] & 0xC0) == 64)
 }
 
 /// Indirizzo locale usato per uscire verso `target` (nessun pacchetto viene inviato).
 fn route_source(target: SocketAddr) -> Option<IpAddr> {
-    let bind: SocketAddr = if target.is_ipv4() { "0.0.0.0:0".parse().ok()? } else { "[::]:0".parse().ok()? };
+    let bind: SocketAddr = if target.is_ipv4() {
+        "0.0.0.0:0".parse().ok()?
+    } else {
+        "[::]:0".parse().ok()?
+    };
     let sock = UdpSocket::bind(bind).ok()?;
     sock.connect(target).ok()?;
     sock.local_addr().ok().map(|a| a.ip())

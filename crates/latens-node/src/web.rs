@@ -35,7 +35,10 @@ pub async fn serve(app: Arc<App>) -> Result<String> {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
     let addr = listener.local_addr()?;
     let token = hex(&crate::data::random32());
-    let ctx = Ctx { app, token: token.clone() };
+    let ctx = Ctx {
+        app,
+        token: token.clone(),
+    };
 
     let api = Router::new()
         .route("/status", get(status))
@@ -55,7 +58,10 @@ pub async fn serve(app: Arc<App>) -> Result<String> {
 
     let router = Router::new()
         .route("/", get(|| async { Html(INDEX) }))
-        .route("/favicon.png", get(|| async { ([(axum::http::header::CONTENT_TYPE, "image/png")], FAVICON) }))
+        .route(
+            "/favicon.png",
+            get(|| async { ([(axum::http::header::CONTENT_TYPE, "image/png")], FAVICON) }),
+        )
         .nest("/api", api)
         .layer(middleware::from_fn(local_host_only))
         .with_state(ctx);
@@ -68,7 +74,11 @@ pub async fn serve(app: Arc<App>) -> Result<String> {
 
 /// Rifiuta le richieste il cui `Host` non è un nome locale (protezione dal DNS rebinding).
 async fn local_host_only(req: Request, next: Next) -> Response {
-    let host = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("");
+    let host = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|h| h.to_str().ok())
+        .unwrap_or("");
     let name = host.rsplit_once(':').map(|(h, _)| h).unwrap_or(host);
     if matches!(name, "127.0.0.1" | "localhost" | "[::1]") {
         next.run(req).await
@@ -77,8 +87,14 @@ async fn local_host_only(req: Request, next: Next) -> Response {
     }
 }
 
-async fn require_token(State(ctx): State<Ctx>, headers: HeaderMap, req: Request, next: Next) -> Response {
-    let ok = headers.get("x-latens-token").and_then(|v| v.to_str().ok()) == Some(ctx.token.as_str());
+async fn require_token(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    req: Request,
+    next: Next,
+) -> Response {
+    let ok =
+        headers.get("x-latens-token").and_then(|v| v.to_str().ok()) == Some(ctx.token.as_str());
     if ok {
         next.run(req).await
     } else {
@@ -100,6 +116,9 @@ struct StatusView {
     relays_known: usize,
     relays_directory: usize,
     veilid_port: u16,
+    tokens: usize,
+    issuers_known: usize,
+    uploads: (usize, usize, usize, usize),
     veilid_traffic: Option<crate::control::VeilidTraffic>,
     shares: usize,
     downloads_active: usize,
@@ -123,7 +142,12 @@ async fn status(State(ctx): State<Ctx>) -> Json<StatusView> {
     let downloads_active = app
         .download_views()
         .iter()
-        .filter(|d| !matches!(d.state, crate::app::DlState::Completato | crate::app::DlState::Errore))
+        .filter(|d| {
+            !matches!(
+                d.state,
+                crate::app::DlState::Completato | crate::app::DlState::Errore
+            )
+        })
         .count();
     Json(StatusView {
         version: env!("CARGO_PKG_VERSION"),
@@ -134,6 +158,9 @@ async fn status(State(ctx): State<Ctx>) -> Json<StatusView> {
         relays_known,
         relays_directory: app.relays.directory_len(),
         veilid_port: app.config.lock().unwrap().veilid_port,
+        tokens: app.wallet.count(),
+        issuers_known: app.relays.verifier.known_issuers(),
+        uploads: app.slots.status(),
         veilid_traffic: app.control.get().and_then(|c| c.traffic()),
         shares: app.shares.lock().unwrap().len(),
         downloads_active,
@@ -155,16 +182,31 @@ struct HitView {
     sources: usize,
 }
 
-async fn search(State(ctx): State<Ctx>, Query(q): Query<SearchQuery>) -> Result<Json<Vec<HitView>>, (StatusCode, String)> {
-    let control = ctx.app.control.get().cloned().ok_or_else(|| err("rete dei messaggi non ancora pronta"))?;
+async fn search(
+    State(ctx): State<Ctx>,
+    Query(q): Query<SearchQuery>,
+) -> Result<Json<Vec<HitView>>, (StatusCode, String)> {
+    let control = ctx
+        .app
+        .control
+        .get()
+        .cloned()
+        .ok_or_else(|| err("rete dei messaggi non ancora pronta"))?;
     let hits = catalog::search(&control, &q.q).await.map_err(err)?;
     Ok(Json(
         hits.into_iter()
             .take(200)
             .map(|h| HitView {
                 hash: hex(&h.hash),
-                kind: if h.kind == latens::catalog::ContentKind::Folder { "cartella" } else { "file" },
-                name: h.name, size_mib: h.size_mib, sources: h.publishers })
+                kind: if h.kind == latens::catalog::ContentKind::Folder {
+                    "cartella"
+                } else {
+                    "file"
+                },
+                name: h.name,
+                size_mib: h.size_mib,
+                sources: h.publishers,
+            })
             .collect(),
     ))
 }
@@ -187,13 +229,20 @@ struct NewDownload {
     code: String,
 }
 
-async fn add_download(State(ctx): State<Ctx>, Json(d): Json<NewDownload>) -> Result<StatusCode, (StatusCode, String)> {
+async fn add_download(
+    State(ctx): State<Ctx>,
+    Json(d): Json<NewDownload>,
+) -> Result<StatusCode, (StatusCode, String)> {
     if !d.code.trim().is_empty() {
         ctx.app.enqueue_code(&d.code).map_err(err)?;
         return Ok(StatusCode::ACCEPTED);
     }
     let hash: Hash = d.hash.parse().map_err(err)?;
-    let kind = if d.kind == "cartella" { crate::app::DlKind::Folder } else { crate::app::DlKind::File };
+    let kind = if d.kind == "cartella" {
+        crate::app::DlKind::Folder
+    } else {
+        crate::app::DlKind::File
+    };
     ctx.app.enqueue(hash, d.name, kind);
     Ok(StatusCode::ACCEPTED)
 }
@@ -203,18 +252,33 @@ struct HashBody {
     hash: String,
 }
 
-async fn remove_download(State(ctx): State<Ctx>, Json(b): Json<HashBody>) -> Result<StatusCode, (StatusCode, String)> {
-    ctx.app.remove_download(b.hash.parse().map_err(err)?).map_err(err)?;
+async fn remove_download(
+    State(ctx): State<Ctx>,
+    Json(b): Json<HashBody>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    ctx.app
+        .remove_download(b.hash.parse().map_err(err)?)
+        .map_err(err)?;
     Ok(StatusCode::OK)
 }
 
-async fn retry_download(State(ctx): State<Ctx>, Json(b): Json<HashBody>) -> Result<StatusCode, (StatusCode, String)> {
-    ctx.app.retry_download(b.hash.parse().map_err(err)?).map_err(err)?;
+async fn retry_download(
+    State(ctx): State<Ctx>,
+    Json(b): Json<HashBody>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    ctx.app
+        .retry_download(b.hash.parse().map_err(err)?)
+        .map_err(err)?;
     Ok(StatusCode::ACCEPTED)
 }
 
-async fn open_download(State(ctx): State<Ctx>, Json(b): Json<HashBody>) -> Result<StatusCode, (StatusCode, String)> {
-    ctx.app.open_download_folder(b.hash.parse().map_err(err)?).map_err(err)?;
+async fn open_download(
+    State(ctx): State<Ctx>,
+    Json(b): Json<HashBody>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    ctx.app
+        .open_download_folder(b.hash.parse().map_err(err)?)
+        .map_err(err)?;
     Ok(StatusCode::OK)
 }
 
@@ -227,13 +291,23 @@ async fn folders(State(ctx): State<Ctx>) -> Json<Vec<crate::app::FolderInfo>> {
     Json(ctx.app.folders.lock().unwrap().values().cloned().collect())
 }
 
-async fn add_folder(State(ctx): State<Ctx>, Json(b): Json<PathBody>) -> Result<StatusCode, (StatusCode, String)> {
-    ctx.app.publish_folder(b.path.trim().trim_matches('"').into()).map_err(err)?;
+async fn add_folder(
+    State(ctx): State<Ctx>,
+    Json(b): Json<PathBody>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    ctx.app
+        .publish_folder(b.path.trim().trim_matches('"').into())
+        .map_err(err)?;
     Ok(StatusCode::ACCEPTED)
 }
 
-async fn remove_folder(State(ctx): State<Ctx>, Json(b): Json<PathBody>) -> Result<StatusCode, (StatusCode, String)> {
-    ctx.app.unpublish_folder(std::path::Path::new(b.path.trim())).map_err(err)?;
+async fn remove_folder(
+    State(ctx): State<Ctx>,
+    Json(b): Json<PathBody>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    ctx.app
+        .unpublish_folder(std::path::Path::new(b.path.trim()))
+        .map_err(err)?;
     Ok(StatusCode::OK)
 }
 
@@ -264,8 +338,15 @@ async fn private_list(State(ctx): State<Ctx>) -> Json<Vec<PrivateView>> {
     )
 }
 
-async fn add_private(State(ctx): State<Ctx>, Json(b): Json<PathBody>) -> Result<Json<PrivateView>, (StatusCode, String)> {
-    let p = ctx.app.share_private(b.path.trim().trim_matches('"').into()).await.map_err(err)?;
+async fn add_private(
+    State(ctx): State<Ctx>,
+    Json(b): Json<PathBody>,
+) -> Result<Json<PrivateView>, (StatusCode, String)> {
+    let p = ctx
+        .app
+        .share_private(b.path.trim().trim_matches('"').into())
+        .await
+        .map_err(err)?;
     Ok(Json(PrivateView {
         hash: p.share_code().map(|c| hex(&c.hash)).unwrap_or_default(),
         name: p.name,
@@ -275,8 +356,13 @@ async fn add_private(State(ctx): State<Ctx>, Json(b): Json<PathBody>) -> Result<
     }))
 }
 
-async fn remove_private(State(ctx): State<Ctx>, Json(b): Json<HashBody>) -> Result<StatusCode, (StatusCode, String)> {
-    ctx.app.stop_private(b.hash.parse().map_err(err)?).map_err(err)?;
+async fn remove_private(
+    State(ctx): State<Ctx>,
+    Json(b): Json<HashBody>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    ctx.app
+        .stop_private(b.hash.parse().map_err(err)?)
+        .map_err(err)?;
     Ok(StatusCode::OK)
 }
 
@@ -293,7 +379,10 @@ async fn get_config(State(ctx): State<Ctx>) -> Json<Config> {
     Json(ctx.app.config.lock().unwrap().clone())
 }
 
-async fn set_config(State(ctx): State<Ctx>, Json(mut cfg): Json<Config>) -> Result<Json<Config>, (StatusCode, String)> {
+async fn set_config(
+    State(ctx): State<Ctx>,
+    Json(mut cfg): Json<Config>,
+) -> Result<Json<Config>, (StatusCode, String)> {
     // Le cartelle pubblicate si gestiscono dalla scheda Condivisi, non da qui.
     cfg.published_folders = ctx.app.config.lock().unwrap().published_folders.clone();
     cfg.sanitize();

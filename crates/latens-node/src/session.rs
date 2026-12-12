@@ -15,8 +15,8 @@ use std::{
 };
 
 use anyhow::{anyhow, bail, Context, Result};
-use iroh::{protocol::Router, EndpointAddr, EndpointId, RelayUrl, SecretKey, TransportAddr};
 use iroh::endpoint::Connection;
+use iroh::{protocol::Router, EndpointAddr, EndpointId, RelayUrl, SecretKey, TransportAddr};
 use iroh_blobs::{
     api::Store,
     format::collection::Collection,
@@ -28,14 +28,15 @@ use latens::catalog::ContentKind;
 use latens::{
     directory::{acceptable, intersect},
     proto::{
-        commit, decode, encode, open, pair_context, rank_relays, seal, table_keys, Bytes32, Call, OfferId, Reply,
-        Request, Role, SessionId, MAX_RELAY_ATTEMPTS, SWITCH_CODE, VERSION,
+        commit, decode, encode, open, pair_context, rank_relays, seal, table_keys, Bytes32, Call,
+        OfferId, Reply, Request, Role, SessionId, MAX_RELAY_ATTEMPTS, SWITCH_CODE, VERSION,
     },
 };
 use tokio::task::JoinSet;
 
 use crate::{
     control::{Control, IncomingCall},
+    credits::{decode_token, encode_token, UploadSlots, Wallet},
     data::{new_secret, random32, relay_only_endpoint, GatedBlobs, ServeOutcome},
     relays::RelayBook,
 };
@@ -54,6 +55,8 @@ const TRANSFER_TIMEOUT: Duration = Duration::from_secs(3 * 60 * 60);
 const CONNECT_WAIT: Duration = Duration::from_secs(45);
 /// Un pezzo fermo per più di così = relay bloccato o troppo lento: si cambia relay.
 const PIECE_STALL: Duration = Duration::from_secs(45);
+/// Quanto un'offerta può restare in coda presso un fornitore con i posti pieni.
+const QUEUE_WAIT: Duration = Duration::from_secs(10 * 60);
 /// Quanto il richiedente aspetta che il fornitore annunci il relay successivo.
 const SWITCH_WAIT: Duration = Duration::from_secs(70);
 /// Dimensione di un pezzo: 4 MiB = 4096 chunk BLAKE3 da 1 KiB.
@@ -61,7 +64,10 @@ const PIECE_CHUNKS: u64 = 4096;
 const CHUNK: u64 = 1024;
 
 fn now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 fn random16() -> [u8; 16] {
@@ -77,7 +83,9 @@ fn random24() -> [u8; 24] {
 }
 
 fn parse_relay(relays: &[String], idx: usize) -> Result<RelayUrl> {
-    relays[idx].parse().with_context(|| format!("URL relay non valido: {}", relays[idx]))
+    relays[idx]
+        .parse()
+        .with_context(|| format!("URL relay non valido: {}", relays[idx]))
 }
 
 pub fn hex(b: &[u8]) -> String {
@@ -94,6 +102,8 @@ pub struct Provider {
     pub relays: Arc<RelayBook>,
     pub hash: Hash,
     pub size: u64,
+    /// Posti in upload del nodo, condivisi da tutti i contenuti serviti.
+    pub slots: Arc<UploadSlots>,
 }
 
 impl Provider {
@@ -103,10 +113,13 @@ impl Provider {
         let keys = table_keys(&file_hash);
         let mut requests = self.control.watch_requests(&file_hash).await?;
         while let Some(sealed) = requests.recv().await {
-            let Some(req) = open(&keys.seal_key, &sealed).and_then(|pt| decode::<Request>(&pt)) else {
+            let Some(req) = open(&keys.seal_key, &sealed).and_then(|pt| decode::<Request>(&pt))
+            else {
                 continue; // non decifrabile: rumore o spam
             };
-            if req.version != VERSION || now().saturating_sub(req.created) > REQUEST_MAX_AGE.as_secs() {
+            if req.version != VERSION
+                || now().saturating_sub(req.created) > REQUEST_MAX_AGE.as_secs()
+            {
                 continue;
             }
             let me = self.clone();
@@ -127,7 +140,10 @@ impl Provider {
         let offer: OfferId = random16();
         let ctx = pair_context(&session, &offer);
         let tag = hex(&session[..4]);
-        println!("[{tag}] richiesta vista {} s dopo la pubblicazione", now().saturating_sub(req.created));
+        println!(
+            "[{tag}] richiesta vista {} s dopo la pubblicazione",
+            now().saturating_sub(req.created)
+        );
         let t = Instant::now();
         let reveal_b = random32();
         let secret = new_secret();
@@ -136,12 +152,16 @@ impl Provider {
         // 1. Offerta con il nostro impegno e i relay che conosciamo; A risponde con il suo
         //    impegno e la lista comune.
         let my_relays = self.relays.current();
+        // Posti in upload pieni: l'offerta va in coda, e chi ha un gettone passa davanti.
+        let mut permit = self.slots.try_acquire();
+        let queued = permit.is_none();
         let msg = encode(&Call::Offer {
             session,
             offer,
             commit_b: commit(&reveal_b, Role::Provider, &ctx),
             size: self.size,
             relays: my_relays.clone(),
+            queued,
         });
         // La route del richiedente può non essersi ancora propagata: un secondo tentativo.
         let raw = match self.control.call(&req.route, msg.clone()).await {
@@ -152,20 +172,62 @@ impl Provider {
                 self.control.call(&req.route, msg).await?
             }
         };
-        let reply: Reply = decode(&raw).ok_or_else(|| anyhow!("risposta all'offerta illeggibile"))?;
-        let (commit_a, endpoint_a, common) = match reply {
-            Reply::Accept { commit_a, endpoint_a, relays } => (commit_a, endpoint_a, relays),
+        let reply: Reply =
+            decode(&raw).ok_or_else(|| anyhow!("risposta all'offerta illeggibile"))?;
+        let (commit_a, endpoint_a, common, token) = match reply {
+            Reply::Accept {
+                commit_a,
+                endpoint_a,
+                relays,
+                token,
+            } => (commit_a, endpoint_a, relays, token),
             Reply::Busy => return Ok(None),
             Reply::Error(e) => bail!("offerta rifiutata: {e}"),
             other => bail!("risposta inattesa: {other:?}"),
         };
 
         if !acceptable(&my_relays, &common) {
-            bail!("lista comune dei relay non accettabile ({} su {} nostri)", common.len(), my_relays.len());
+            bail!(
+                "lista comune dei relay non accettabile ({} su {} nostri)",
+                common.len(),
+                my_relays.len()
+            );
         }
+        if permit.is_none() {
+            let priority = match token.as_deref().and_then(decode_token) {
+                None => false,
+                Some(t) => match self.relays.verifier.spend(&self.control, &t).await {
+                    Ok(()) => true,
+                    Err(e) => {
+                        println!("[{tag}] gettone rifiutato: {e:#}");
+                        false
+                    }
+                },
+            };
+            let (busy, total, _, _) = self.slots.status();
+            println!(
+                "[{tag}] posti in upload pieni ({busy}/{total}): in coda{}",
+                if priority {
+                    " con precedenza (gettone valido)"
+                } else {
+                    ""
+                }
+            );
+            permit = Some(
+                tokio::time::timeout(QUEUE_WAIT, self.slots.acquire(priority))
+                    .await
+                    .context("coda troppo lunga")?,
+            );
+        }
+        let _permit = permit;
 
         // 2. Entrambi impegnati: riveliamo, A rivela a sua volta.
-        let msg = Call::Reveal { session, offer, reveal_b, endpoint_b };
+        let msg = Call::Reveal {
+            session,
+            offer,
+            reveal_b,
+            endpoint_b,
+        };
         let reply: Reply = decode(&self.control.call(&req.route, encode(&msg)).await?)
             .ok_or_else(|| anyhow!("risposta alla rivelazione illeggibile"))?;
         let reveal_a = match reply {
@@ -180,16 +242,32 @@ impl Provider {
         // 3. Ordine dei relay estratto: il primo, e due riserve se quello non funziona.
         //    Serviamo solo l'endpoint di A.
         let order = rank_relays(&common, &reveal_a, &reveal_b, &ctx);
-        let expected = EndpointId::from_bytes(&endpoint_a).context("endpoint del richiedente non valido")?;
+        let expected =
+            EndpointId::from_bytes(&endpoint_a).context("endpoint del richiedente non valido")?;
         let negotiated = t.elapsed();
         for (attempt, &idx) in order.iter().take(MAX_RELAY_ATTEMPTS).enumerate() {
             let relay = parse_relay(&common, idx)?;
             if attempt == 0 {
-                println!("[{tag}] relay estratto: {relay} (trattativa {:.1} s)", negotiated.as_secs_f64());
+                println!(
+                    "[{tag}] relay estratto: {relay} (trattativa {:.1} s)",
+                    negotiated.as_secs_f64()
+                );
             } else {
-                let msg = encode(&Call::Switch { session, offer, attempt: attempt as u8 });
-                match self.control.call(&req.route, msg).await.ok().and_then(|r| decode::<Reply>(&r)) {
-                    Some(Reply::Switched) => println!("[{tag}] passo al relay di riserva {attempt}: {relay}"),
+                let msg = encode(&Call::Switch {
+                    session,
+                    offer,
+                    attempt: attempt as u8,
+                });
+                match self
+                    .control
+                    .call(&req.route, msg)
+                    .await
+                    .ok()
+                    .and_then(|r| decode::<Reply>(&r))
+                {
+                    Some(Reply::Switched) => {
+                        println!("[{tag}] passo al relay di riserva {attempt}: {relay}")
+                    }
                     _ => bail!("il richiedente non ha confermato il cambio di relay"),
                 }
             }
@@ -197,14 +275,21 @@ impl Provider {
                 println!("[{tag}] relay {relay} saturo");
                 continue;
             }
-            let ep = match relay_only_endpoint(secret.clone(), relay.clone(), vec![iroh_blobs::ALPN.to_vec()]).await {
+            let ep = match relay_only_endpoint(
+                secret.clone(),
+                relay.clone(),
+                vec![iroh_blobs::ALPN.to_vec()],
+            )
+            .await
+            {
                 Ok(ep) => ep,
                 Err(e) => {
                     println!("[{tag}] relay {relay} non disponibile ({e:#})");
                     continue;
                 }
             };
-            let (gate, connected, done) = GatedBlobs::new(BlobsProtocol::new(&self.store, None), expected);
+            let (gate, connected, done) =
+                GatedBlobs::new(BlobsProtocol::new(&self.store, None), expected);
             let router = Router::builder(ep).accept(iroh_blobs::ALPN, gate).spawn();
             let t = Instant::now();
             let outcome = match tokio::time::timeout(CONNECT_WAIT, connected).await {
@@ -223,7 +308,10 @@ impl Provider {
             };
             router.shutdown().await.ok();
             if outcome == ServeOutcome::Done {
-                return Ok(Some(format!("{:.1} s via {relay}", t.elapsed().as_secs_f64())));
+                return Ok(Some(format!(
+                    "{:.1} s via {relay}",
+                    t.elapsed().as_secs_f64()
+                )));
             }
         }
         bail!("nessuno dei relay estratti ha funzionato")
@@ -255,11 +343,21 @@ struct Pieces {
 
 impl Pieces {
     fn empty() -> Self {
-        Self { specs: Vec::new(), total: 0, todo: VecDeque::new(), inflight: HashSet::new(), done: 0, resumed: 0 }
+        Self {
+            specs: Vec::new(),
+            total: 0,
+            todo: VecDeque::new(),
+            inflight: HashSet::new(),
+            done: 0,
+            resumed: 0,
+        }
     }
     fn request(&self, p: usize) -> GetRequest {
         let s = &self.specs[p];
-        GetRequest::blob_ranges(s.hash, ChunkRanges::from(bao_tree::ChunkNum(s.start)..bao_tree::ChunkNum(s.end)))
+        GetRequest::blob_ranges(
+            s.hash,
+            ChunkRanges::from(bao_tree::ChunkNum(s.start)..bao_tree::ChunkNum(s.end)),
+        )
     }
     fn take(&mut self) -> Option<usize> {
         let p = self.todo.pop_front()?;
@@ -289,7 +387,12 @@ impl Pieces {
             let idx = self.specs.len();
             self.specs.push(Piece { hash, start, end });
             self.total += 1;
-            let have = store.remote().local_for_request(self.request(idx)).await.map(|l| l.is_complete()).unwrap_or(false);
+            let have = store
+                .remote()
+                .local_for_request(self.request(idx))
+                .await
+                .map(|l| l.is_complete())
+                .unwrap_or(false);
             if have {
                 self.done += 1;
                 self.resumed += 1;
@@ -310,9 +413,18 @@ async fn init_pieces(store: &Store, hash: Hash, size: u64) -> Result<Pieces> {
 
 /// Scarica per intero un blob piccolo (indice di una collezione), se non c'è già.
 async fn fetch_whole(store: &Store, conn: &Connection, hash: Hash) -> Result<()> {
-    let have = store.remote().local(hash).await.map(|l| l.is_complete()).unwrap_or(false);
+    let have = store
+        .remote()
+        .local(hash)
+        .await
+        .map(|l| l.is_complete())
+        .unwrap_or(false);
     if !have {
-        store.remote().execute_get(conn.clone(), GetRequest::blob(hash)).complete().await?;
+        store
+            .remote()
+            .execute_get(conn.clone(), GetRequest::blob(hash))
+            .complete()
+            .await?;
     }
     Ok(())
 }
@@ -320,11 +432,21 @@ async fn fetch_whole(store: &Store, conn: &Connection, hash: Hash) -> Result<()>
 /// Coda per una cartella: dal primo fornitore collegato prende l'indice della collezione
 /// (elenco degli hash e nomi), poi la dimensione verificata di ogni file che manca.
 async fn prepare_collection(store: &Store, conn: &Connection, root: Hash) -> Result<Pieces> {
-    fetch_whole(store, conn, root).await.context("indice della cartella")?;
-    let links = HashSeq::try_from(store.get_bytes(root).await?).map_err(|e| anyhow!("indice non valido: {e}"))?;
-    let meta = links.iter().next().ok_or_else(|| anyhow!("indice della cartella vuoto"))?;
-    fetch_whole(store, conn, meta).await.context("nomi dei file della cartella")?;
-    let collection = Collection::load(root, store).await.map_err(|e| anyhow!("cartella non valida: {e}"))?;
+    fetch_whole(store, conn, root)
+        .await
+        .context("indice della cartella")?;
+    let links = HashSeq::try_from(store.get_bytes(root).await?)
+        .map_err(|e| anyhow!("indice non valido: {e}"))?;
+    let meta = links
+        .iter()
+        .next()
+        .ok_or_else(|| anyhow!("indice della cartella vuoto"))?;
+    fetch_whole(store, conn, meta)
+        .await
+        .context("nomi dei file della cartella")?;
+    let collection = Collection::load(root, store)
+        .await
+        .map_err(|e| anyhow!("cartella non valida: {e}"))?;
     let mut pieces = Pieces::empty();
     let mut sizes = JoinSet::new();
     let mut order = Vec::new();
@@ -337,14 +459,19 @@ async fn prepare_collection(store: &Store, conn: &Connection, root: Hash) -> Res
             if local.as_ref().is_some_and(|l| l.is_complete()) {
                 return (hash, Ok(None));
             }
-            let size = iroh_blobs::get::request::get_verified_size(&conn, &hash).await.map(|(s, _)| Some(s));
+            let size = iroh_blobs::get::request::get_verified_size(&conn, &hash)
+                .await
+                .map(|(s, _)| Some(s));
             (hash, size.map_err(|e| anyhow!("{e}")))
         });
     }
     let mut found: HashMap<Hash, Option<u64>> = HashMap::new();
     while let Some(r) = sizes.join_next().await {
         let (hash, size) = r?;
-        found.insert(hash, size.with_context(|| format!("dimensione di {}", hash.fmt_short()))?);
+        found.insert(
+            hash,
+            size.with_context(|| format!("dimensione di {}", hash.fmt_short()))?,
+        );
     }
     for hash in order {
         match found.get(&hash).copied().flatten() {
@@ -376,6 +503,8 @@ pub struct Progress {
 pub struct FetchOptions {
     /// Fornitori in parallelo al massimo.
     pub max_sources: usize,
+    /// Gettoni da spendere presso i fornitori con la coda piena.
+    pub wallet: Option<Arc<Wallet>>,
     /// Quante volte ripubblicare la richiesta se restano pezzi e nessun fornitore attivo.
     pub max_rounds: usize,
 }
@@ -403,6 +532,8 @@ struct Pending {
     reveal_a: Bytes32,
     secret: SecretKey,
     relays: Vec<String>,
+    /// Offerta di un fornitore con i posti pieni: può arrivare la rivelazione anche dopo minuti.
+    queued: bool,
 }
 
 pub async fn fetch(
@@ -421,7 +552,8 @@ pub async fn fetch(
 
     // La coda dei pezzi: per un file si prepara alla prima offerta (ne conosciamo la
     // dimensione), per una cartella al primo collegamento (serve l'indice).
-    let queue: Arc<tokio::sync::OnceCell<Arc<Mutex<Pieces>>>> = Arc::new(tokio::sync::OnceCell::new());
+    let queue: Arc<tokio::sync::OnceCell<Arc<Mutex<Pieces>>>> =
+        Arc::new(tokio::sync::OnceCell::new());
     let mut first_negotiation = None;
     let mut transfer_start: Option<Instant> = None;
     let mut sources: Vec<SourceReport> = Vec::new();
@@ -429,8 +561,15 @@ pub async fn fetch(
     for round in 1..=opts.max_rounds {
         let session: SessionId = random16();
         let mut listener = control.listen().await?;
-        let req = Request { version: VERSION, session, route: listener.route.clone(), created: now() };
-        let slot = control.publish_request(&file_hash, seal(&keys.seal_key, &encode(&req), random24())).await?;
+        let req = Request {
+            version: VERSION,
+            session,
+            route: listener.route.clone(),
+            created: now(),
+        };
+        let slot = control
+            .publish_request(&file_hash, seal(&keys.seal_key, &encode(&req), random24()))
+            .await?;
         let round_timeout = offer_timeout(round);
         println!(
             "richiesta pubblicata (giro {round}) a {:.1} s, attendo fornitori...",
@@ -448,7 +587,14 @@ pub async fn fetch(
                 break;
             }
             // Offerte rimaste a metà (fornitore sparito prima di rivelare) scadono dopo 60 s.
-            pending.retain(|_, p| p.since.elapsed() < Duration::from_secs(60));
+            pending.retain(|_, p| {
+                p.since.elapsed()
+                    < if p.queued {
+                        QUEUE_WAIT + Duration::from_secs(60)
+                    } else {
+                        Duration::from_secs(60)
+                    }
+            });
             let active = workers.len() + pending.len();
             let wait = round_timeout.saturating_sub(idle_since.elapsed());
             if active == 0 && wait.is_zero() {
@@ -458,12 +604,13 @@ pub async fn fetch(
                 call = listener.calls.recv() => {
                     let Some(IncomingCall { msg, reply }) = call else { break };
                     let answer = match decode::<Call>(&msg) {
-                        Some(Call::Offer { session: s, offer, commit_b, size, relays: theirs }) if s == session => {
+                        Some(Call::Offer { session: s, offer, commit_b, size, relays: theirs, queued }) if s == session => {
                             let mine = relays.current();
                             let common = intersect(&mine, &theirs);
                             if !acceptable(&theirs, &common) || common.len() * 2 < mine.len() {
                                 Reply::Error(format!("troppo pochi relay in comune ({} su {}/{})", common.len(), mine.len(), theirs.len()))
-                            } else if active >= opts.max_sources {
+                            } else if active >= opts.max_sources || (queued && !workers.is_empty()) {
+                                // Un fornitore in coda serve solo se non stiamo già scaricando.
                                 Reply::Busy
                             } else {
                                 if kind == ContentKind::File && queue.get().is_none() {
@@ -479,8 +626,12 @@ pub async fn fetch(
                                 let secret = new_secret();
                                 let endpoint_a = *secret.public().as_bytes();
                                 let commit_a = commit(&reveal_a, Role::Requester, &pair_context(&session, &offer));
-                                pending.insert(offer, Pending { since: Instant::now(), commit_b, reveal_a, secret, relays: common.clone() });
-                                Reply::Accept { commit_a, endpoint_a, relays: common }
+                                let token = if queued { opts.wallet.as_ref().and_then(|w| w.take()).map(|t| encode_token(&t)) } else { None };
+                                if queued {
+                                    println!("fornitore {} con la coda piena: {}", hex(&offer[..3]), if token.is_some() { "spendo un gettone" } else { "nessun gettone, aspetto il mio turno" });
+                                }
+                                pending.insert(offer, Pending { since: Instant::now(), commit_b, reveal_a, secret, relays: common.clone(), queued });
+                                Reply::Accept { commit_a, endpoint_a, relays: common, token }
                             }
                         }
                         Some(Call::Reveal { session: s, offer, reveal_b, endpoint_b }) if s == session => {
@@ -557,7 +708,10 @@ pub async fn fetch(
         }
     }
 
-    let pieces = queue.get().cloned().ok_or_else(|| anyhow!("nessun fornitore ha risposto"))?;
+    let pieces = queue
+        .get()
+        .cloned()
+        .ok_or_else(|| anyhow!("nessun fornitore ha risposto"))?;
     let (done, total, resumed) = {
         let p = pieces.lock().unwrap();
         (p.done, p.total, p.resumed)
@@ -570,9 +724,17 @@ pub async fn fetch(
         bail!("tutti i pezzi ricevuti ma il blob risulta incompleto");
     }
     if kind == ContentKind::Folder {
-        let c = Collection::load(hash, store).await.map_err(|e| anyhow!("cartella non valida: {e}"))?;
+        let c = Collection::load(hash, store)
+            .await
+            .map_err(|e| anyhow!("cartella non valida: {e}"))?;
         for (name, h) in c.iter() {
-            if !store.remote().local(*h).await.map(|l| l.is_complete()).unwrap_or(false) {
+            if !store
+                .remote()
+                .local(*h)
+                .await
+                .map(|l| l.is_complete())
+                .unwrap_or(false)
+            {
                 bail!("file {name} incompleto");
             }
         }
@@ -629,7 +791,15 @@ async fn source_worker(
     let mut error = None;
     loop {
         let relay = relays[attempt].clone();
-        let run = attempt_source(&store, &relay, &endpoint_b, secret.clone(), &source, &progress, &bytes);
+        let run = attempt_source(
+            &store,
+            &relay,
+            &endpoint_b,
+            secret.clone(),
+            &source,
+            &progress,
+            &bytes,
+        );
         let announced = tokio::select! {
             r = run => match r {
                 Ok(()) => {
@@ -655,10 +825,17 @@ async fn source_worker(
         if next <= attempt || next >= relays.len() {
             break;
         }
-        println!("fornitore passa al relay di riserva {next}: {}", relays[next]);
+        println!(
+            "fornitore passa al relay di riserva {next}: {}",
+            relays[next]
+        );
         attempt = next;
     }
-    SourceReport { relay: relays[attempt].clone(), bytes: bytes.load(Ordering::Relaxed), error }
+    SourceReport {
+        relay: relays[attempt].clone(),
+        bytes: bytes.load(Ordering::Relaxed),
+        error,
+    }
 }
 
 /// Un tentativo su un relay: collegamento al fornitore e pezzi finché ce ne sono.
@@ -697,7 +874,10 @@ async fn attempt_source(
             let p = prepare_collection(store, &conn, source.root).await?;
             progress.pieces_total.store(p.total, Ordering::Relaxed);
             progress.pieces_done.store(p.done, Ordering::Relaxed);
-            println!("cartella: {} pezzi, {} già presenti in locale", p.total, p.resumed);
+            println!(
+                "cartella: {} pezzi, {} già presenti in locale",
+                p.total, p.resumed
+            );
             anyhow::Ok(Arc::new(Mutex::new(p)))
         })
         .await?
@@ -708,13 +888,18 @@ async fn attempt_source(
             p.take().map(|i| (i, p.request(i)))
         };
         let Some((piece, request)) = next else { break };
-        let mut guard = PieceGuard { pieces: pieces.clone(), piece: Some(piece) };
+        let mut guard = PieceGuard {
+            pieces: pieces.clone(),
+            piece: Some(piece),
+        };
         let get = store.remote().execute_get(conn.clone(), request).complete();
         match tokio::time::timeout(PIECE_STALL, get).await {
             Ok(Ok(stats)) => {
                 guard.piece = None;
                 bytes.fetch_add(stats.payload_bytes_read, Ordering::Relaxed);
-                progress.bytes.fetch_add(stats.payload_bytes_read, Ordering::Relaxed);
+                progress
+                    .bytes
+                    .fetch_add(stats.payload_bytes_read, Ordering::Relaxed);
                 let done = {
                     let mut p = pieces.lock().unwrap();
                     p.finish(piece);
@@ -728,7 +913,10 @@ async fn attempt_source(
             }
             Err(_) => {
                 conn.close(SWITCH_CODE.into(), b"cambio relay");
-                bail!("pezzo {piece} fermo da {} s su {relay}", PIECE_STALL.as_secs());
+                bail!(
+                    "pezzo {piece} fermo da {} s su {relay}",
+                    PIECE_STALL.as_secs()
+                );
             }
         }
     }

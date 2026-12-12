@@ -27,6 +27,7 @@ use crate::{
     config::Config,
     content::{self, PrivateShare},
     control::{Control, VeilidControl, VeilidSettings},
+    credits::{Issuer, UploadSlots, Wallet},
     data,
     relays::{self, PowIdentity, RelayBook},
     session::{fetch, hex, FetchOptions, Progress, Provider},
@@ -45,7 +46,10 @@ const DIRECTORY_REFRESH_EVERY: Duration = Duration::from_secs(5 * 60);
 const PROBE_VALID_FOR: Duration = Duration::from_secs(30 * 60);
 
 fn now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -182,6 +186,12 @@ pub struct App {
     relay_server: Mutex<Option<(data::RelayHandle, String)>>,
     /// Relay noti: configurazione più directory della rete.
     pub relays: Arc<RelayBook>,
+    /// Gettoni di contributo ricevuti dalle verifiche.
+    pub wallet: Arc<Wallet>,
+    /// Chiavi con cui il nostro relay firma i gettoni per gli altri.
+    issuer: Arc<Issuer>,
+    /// Posti in upload condivisi da tutto ciò che serviamo.
+    pub slots: Arc<UploadSlots>,
 }
 
 impl App {
@@ -191,9 +201,14 @@ impl App {
         config.save(&data_dir)?;
         let fs = FsStore::load(data_dir.join("blobs")).await?;
         let data_dir2 = data_dir.clone();
-        let identity = Arc::new(tokio::task::spawn_blocking(move || Identity::load_or_create(&data_dir2)).await??);
+        let identity = Arc::new(
+            tokio::task::spawn_blocking(move || Identity::load_or_create(&data_dir2)).await??,
+        );
         let relays = RelayBook::new(config.relays.clone());
         let data_dir_for_private = data_dir.clone();
+        let wallet = Wallet::load(&data_dir);
+        let issuer = Issuer::new(&data_dir);
+        let slots = UploadSlots::new(config.max_uploads);
         let app = Arc::new(App {
             data_dir,
             config: Mutex::new(config),
@@ -208,14 +223,26 @@ impl App {
             provided: Mutex::new(HashMap::new()),
             downloads: Mutex::new(Vec::new()),
             reach: Mutex::new(None),
-            relay: Mutex::new(RelayState { note: "verifica della raggiungibilità...".into(), ..Default::default() }),
+            relay: Mutex::new(RelayState {
+                note: "verifica della raggiungibilità...".into(),
+                ..Default::default()
+            }),
             relay_server: Mutex::new(None),
             relays,
+            wallet,
+            issuer,
+            slots,
         });
 
         for p in app.private.lock().unwrap().clone() {
             if let Some(code) = p.share_code() {
-                app.provide(Hash::from_bytes(code.hash), p.size, p.name.clone(), ContentKind::File, false);
+                app.provide(
+                    Hash::from_bytes(code.hash),
+                    p.size,
+                    p.name.clone(),
+                    ContentKind::File,
+                    false,
+                );
             }
         }
         // I download in sospeso ripartono da soli appena la rete dei messaggi è pronta.
@@ -244,10 +271,13 @@ impl App {
             listen_port,
             bootstrap_server: false,
         };
-        let started = match VeilidControl::start(&dir, settings((port != 0).then_some(port))).await {
+        let started = match VeilidControl::start(&dir, settings((port != 0).then_some(port))).await
+        {
             // Porta occupata (un'altra istanza?): meglio un nodo con porta casuale che nessun nodo.
             Err(e) if port != 0 && !format!("{e:#}").contains("non pronta") => {
-                println!("porta Veilid {port} non utilizzabile ({e:#}), riprovo con una porta casuale");
+                println!(
+                    "porta Veilid {port} non utilizzabile ({e:#}), riprovo con una porta casuale"
+                );
                 VeilidControl::start(&dir, settings(None)).await
             }
             r => r,
@@ -255,7 +285,8 @@ impl App {
         match started {
             Ok(c) => {
                 let control = Control::Veilid(c);
-                self.relays.spawn_refresh(control.clone(), DIRECTORY_REFRESH_EVERY);
+                self.relays
+                    .spawn_refresh(control.clone(), DIRECTORY_REFRESH_EVERY);
                 let _ = self.control.set(control);
                 *self.net_status.lock().unwrap() = if public {
                     "pronta (rete Veilid pubblica)".into()
@@ -276,18 +307,38 @@ impl App {
     /// riverificato da altri relay della rete e riannunciato nella directory.
     async fn reachability_loop(self: Arc<Self>) {
         let dir = self.data_dir.clone();
-        let relay_id = match tokio::task::spawn_blocking(move || PowIdentity::load_or_create(&dir, "relay")).await {
-            Ok(Ok(id)) => id,
-            Ok(Err(e)) => return self.set_relay(false, None, format!("identità del relay non disponibile: {e:#}")),
-            Err(e) => return self.set_relay(false, None, format!("identità del relay non disponibile: {e}")),
-        };
+        let relay_id =
+            match tokio::task::spawn_blocking(move || PowIdentity::load_or_create(&dir, "relay"))
+                .await
+            {
+                Ok(Ok(id)) => id,
+                Ok(Err(e)) => {
+                    return self.set_relay(
+                        false,
+                        None,
+                        format!("identità del relay non disponibile: {e:#}"),
+                    )
+                }
+                Err(e) => {
+                    return self.set_relay(
+                        false,
+                        None,
+                        format!("identità del relay non disponibile: {e}"),
+                    )
+                }
+            };
         let mut probe_route: Option<Vec<u8>> = None;
         let mut verified: Option<(String, std::time::Instant)> = None;
         let mut announced: Option<(String, std::time::Instant)> = None;
         loop {
             let (port, limit, total, manual_url) = {
                 let c = self.config.lock().unwrap();
-                (c.relay_port, c.relay_limit_mbit, c.relay_total_mbit, c.relay_public_url.clone())
+                (
+                    c.relay_port,
+                    c.relay_limit_mbit,
+                    c.relay_total_mbit,
+                    c.relay_public_url.clone(),
+                )
             };
             let r = upnp::check_and_map(port).await;
             let candidate = manual_url
@@ -301,7 +352,12 @@ impl App {
 
             let Some(url) = candidate else {
                 self.stop_relay().await;
-                self.set_relay(false, None, "nessun indirizzo pubblico noto: il nodo partecipa solo alla rete dei messaggi".into());
+                self.set_relay(
+                    false,
+                    None,
+                    "nessun indirizzo pubblico noto: il nodo partecipa solo alla rete dei messaggi"
+                        .into(),
+                );
                 tokio::time::sleep(REACH_EVERY).await;
                 continue;
             };
@@ -314,18 +370,32 @@ impl App {
             }
 
             let Some(control) = self.control.get().cloned() else {
-                self.set_relay(true, Some(url), "relay in ascolto, in attesa della rete dei messaggi".into());
+                self.set_relay(
+                    true,
+                    Some(url),
+                    "relay in ascolto, in attesa della rete dei messaggi".into(),
+                );
                 tokio::time::sleep(Duration::from_secs(10)).await;
                 continue;
             };
 
             // Raggiungibile dall'esterno? Lo dicono altri relay, provando a collegarsi.
-            let still_valid = verified.as_ref().is_some_and(|(u, t)| *u == url && t.elapsed() < PROBE_VALID_FOR);
+            let still_valid = verified
+                .as_ref()
+                .is_some_and(|(u, t)| *u == url && t.elapsed() < PROBE_VALID_FOR);
             let reachable = if still_valid {
                 true
             } else {
                 let dir = relays::read_directory(&control).await.unwrap_or_default();
-                match relays::probe_from_network(&control, &url, &dir, &relay_id.public()).await {
+                match relays::probe_from_network(
+                    &control,
+                    &url,
+                    &dir,
+                    &relay_id.public(),
+                    Some(&self.wallet),
+                )
+                .await
+                {
                     Some(ok) => ok,
                     // Nessun altro relay può verificare (rete appena nata): ci fidiamo della
                     // porta aperta a mano o dal router.
@@ -336,13 +406,25 @@ impl App {
             if reachable {
                 verified = Some((url.clone(), std::time::Instant::now()));
                 if probe_route.is_none() {
-                    probe_route = relays::serve_probes(&control).await.ok();
+                    probe_route = relays::serve_probes(&control, self.issuer.clone())
+                        .await
+                        .ok();
                 }
                 let due = announced.as_ref().is_none_or(|(u, t)| {
                     *u != url || t.elapsed().as_secs() >= latens::directory::ANNOUNCE_EVERY_SECS
                 });
                 if due {
-                    match relays::announce(&control, &relay_id, &url, limit, probe_route.clone().unwrap_or_default()).await {
+                    let keys = self.issuer.public_keys().await.unwrap_or_default();
+                    match relays::announce(
+                        &control,
+                        &relay_id,
+                        &url,
+                        limit,
+                        probe_route.clone().unwrap_or_default(),
+                        keys,
+                    )
+                    .await
+                    {
                         Ok(()) => announced = Some((url.clone(), std::time::Instant::now())),
                         Err(e) => println!("annuncio del relay fallito: {e:#}"),
                     }
@@ -360,7 +442,12 @@ impl App {
                     "relay in ascolto ma non raggiungibile dall'esterno: apri la porta sul router (vedi Stato)".into(),
                 );
             }
-            tokio::time::sleep(if reachable { REACH_EVERY } else { Duration::from_secs(60) }).await;
+            tokio::time::sleep(if reachable {
+                REACH_EVERY
+            } else {
+                Duration::from_secs(60)
+            })
+            .await;
         }
     }
 
@@ -376,8 +463,19 @@ impl App {
     }
 
     /// Avvia il relay integrato, o lo riavvia se il suo URL pubblico è cambiato.
-    async fn ensure_relay(&self, port: u16, limit_mbit: u32, total_mbit: Option<u32>, url: &str) -> Result<()> {
-        let same = self.relay_server.lock().unwrap().as_ref().is_some_and(|(_, u)| u == url);
+    async fn ensure_relay(
+        &self,
+        port: u16,
+        limit_mbit: u32,
+        total_mbit: Option<u32>,
+        url: &str,
+    ) -> Result<()> {
+        let same = self
+            .relay_server
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|(_, u)| u == url);
         if same {
             return Ok(());
         }
@@ -387,7 +485,8 @@ impl App {
             total: total_mbit.map(|m| m as u64 * 1_000_000 / 8),
             load: None,
         };
-        let (server, _) = data::spawn_relay(([0, 0, 0, 0], port).into(), Some(url.to_string()), limits).await?;
+        let (server, _) =
+            data::spawn_relay(([0, 0, 0, 0], port).into(), Some(url.to_string()), limits).await?;
         *self.relay_server.lock().unwrap() = Some((server, url.to_string()));
         Ok(())
     }
@@ -457,11 +556,22 @@ impl App {
                 fp.update(&modified.to_le_bytes());
             }
             let fingerprint = *fp.finalize().as_bytes();
-            let previous = self.folders.lock().unwrap().get(&path).map(|f| (f.fingerprint, f.hash.clone()));
-            if previous.as_ref().is_some_and(|(f, h)| *f == fingerprint && h.is_some()) {
+            let previous = self
+                .folders
+                .lock()
+                .unwrap()
+                .get(&path)
+                .map(|f| (f.fingerprint, f.hash.clone()));
+            if previous
+                .as_ref()
+                .is_some_and(|(f, h)| *f == fingerprint && h.is_some())
+            {
                 continue;
             }
-            let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "cartella".into());
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "cartella".into());
             self.folders.lock().unwrap().insert(
                 path.clone(),
                 FolderInfo {
@@ -477,7 +587,9 @@ impl App {
             );
             let built = content::build_folder(&self.store, &path).await;
             let mut folders = self.folders.lock().unwrap();
-            let Some(info) = folders.get_mut(&path) else { continue };
+            let Some(info) = folders.get_mut(&path) else {
+                continue;
+            };
             match built {
                 Ok(b) => {
                     info.hash = Some(b.root.to_hex().to_string());
@@ -486,7 +598,10 @@ impl App {
                     info.state = "pubblicata".into();
                     info._tag = Some(Arc::new(b.tag));
                     drop(folders);
-                    if let Some(old) = previous.and_then(|(_, h)| h).and_then(|h| h.parse::<Hash>().ok()) {
+                    if let Some(old) = previous
+                        .and_then(|(_, h)| h)
+                        .and_then(|h| h.parse::<Hash>().ok())
+                    {
                         if old != b.root {
                             self.stop_providing(old);
                         }
@@ -501,13 +616,21 @@ impl App {
     /// Condivide un file in privato: copia cifrata, nessun annuncio, codice da passare.
     pub async fn share_private(self: &Arc<Self>, path: PathBuf) -> Result<PrivateShare> {
         let share = content::create_private(&self.store, &self.data_dir, &path).await?;
-        let code = share.share_code().context("codice appena creato non valido")?;
+        let code = share
+            .share_code()
+            .context("codice appena creato non valido")?;
         {
             let mut list = self.private.lock().unwrap();
             list.push(share.clone());
             content::save_private(&self.data_dir, &list)?;
         }
-        self.provide(Hash::from_bytes(code.hash), share.size, share.name.clone(), ContentKind::File, false);
+        self.provide(
+            Hash::from_bytes(code.hash),
+            share.size,
+            share.name.clone(),
+            ContentKind::File,
+            false,
+        );
         Ok(share)
     }
 
@@ -552,23 +675,44 @@ impl App {
             collect_files(f, &mut files, 0);
         }
         for (path, size, modified) in files {
-            let known = self.shares.lock().unwrap().get(&path).map(|s| (s.size, s.modified, s.hash.is_some()));
+            let known = self
+                .shares
+                .lock()
+                .unwrap()
+                .get(&path)
+                .map(|s| (s.size, s.modified, s.hash.is_some()));
             if known == Some((size, modified, true)) {
                 continue;
             }
-            let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
             self.shares.lock().unwrap().insert(
                 path.clone(),
-                ShareInfo { path: path.display().to_string(), name: name.clone(), size, hash: None, state: "calcolo hash".into(), modified },
+                ShareInfo {
+                    path: path.display().to_string(),
+                    name: name.clone(),
+                    size,
+                    hash: None,
+                    state: "calcolo hash".into(),
+                    modified,
+                },
             );
             // Riferimento al file nella sua posizione: nessuna copia, niente spazio raddoppiato.
             let added = self
                 .store
                 .blobs()
-                .add_path_with_opts(AddPathOptions { path: path.clone(), format: BlobFormat::Raw, mode: ImportMode::TryReference })
+                .add_path_with_opts(AddPathOptions {
+                    path: path.clone(),
+                    format: BlobFormat::Raw,
+                    mode: ImportMode::TryReference,
+                })
                 .await;
             let mut shares = self.shares.lock().unwrap();
-            let Some(info) = shares.get_mut(&path) else { continue };
+            let Some(info) = shares.get_mut(&path) else {
+                continue;
+            };
             match added {
                 Ok(tag) => {
                     info.hash = Some(tag.hash.to_hex().to_string());
@@ -583,7 +727,14 @@ impl App {
 
     /// Risponde alle richieste per un contenuto e, se `announce`, lo annuncia nel catalogo.
     /// Una volta per hash.
-    fn provide(self: &Arc<Self>, hash: Hash, size: u64, name: String, kind: ContentKind, announce: bool) {
+    fn provide(
+        self: &Arc<Self>,
+        hash: Hash,
+        size: u64,
+        name: String,
+        kind: ContentKind,
+        announce: bool,
+    ) {
         let mut provided = self.provided.lock().unwrap();
         if provided.contains_key(&hash) {
             return;
@@ -600,7 +751,14 @@ impl App {
                 tokio::time::sleep(Duration::from_millis(500)).await;
             };
             let relays = me.relays.clone();
-            let provider = Arc::new(Provider { control: control.clone(), store: me.store.clone(), relays, hash, size });
+            let provider = Arc::new(Provider {
+                control: control.clone(),
+                store: me.store.clone(),
+                relays,
+                hash,
+                size,
+                slots: me.slots.clone(),
+            });
             let serve = tokio::spawn(provider.serve());
             *slot.lock().unwrap() = Some(serve.abort_handle());
             if !announce {
@@ -609,10 +767,30 @@ impl App {
             }
             let identity = me.identity.clone();
             loop {
-                let (state, ok) = match catalog::publish_kind(&control, &identity, *hash.as_bytes(), kind, size, &name, &[]).await {
-                    Ok(0) => ("condiviso, annuncio nel catalogo non riuscito: riprovo tra 2 minuti".to_string(), false),
-                    Ok(n) => (format!("condiviso e annunciato sotto {n} parole chiave"), true),
-                    Err(e) => (format!("condiviso, annuncio fallito ({e:#}): riprovo tra 2 minuti"), false),
+                let (state, ok) = match catalog::publish_kind(
+                    &control,
+                    &identity,
+                    *hash.as_bytes(),
+                    kind,
+                    size,
+                    &name,
+                    &[],
+                )
+                .await
+                {
+                    Ok(0) => (
+                        "condiviso, annuncio nel catalogo non riuscito: riprovo tra 2 minuti"
+                            .to_string(),
+                        false,
+                    ),
+                    Ok(n) => (
+                        format!("condiviso e annunciato sotto {n} parole chiave"),
+                        true,
+                    ),
+                    Err(e) => (
+                        format!("condiviso, annuncio fallito ({e:#}): riprovo tra 2 minuti"),
+                        false,
+                    ),
                 };
                 let hex_hash = hash.to_hex().to_string();
                 for info in me.shares.lock().unwrap().values_mut() {
@@ -622,13 +800,26 @@ impl App {
                 }
                 for info in me.folders.lock().unwrap().values_mut() {
                     if info.hash.as_deref() == Some(hex_hash.as_str()) {
-                        info.state = state.replace("condiviso", "pubblicata").replace("annunciato", "annunciata");
+                        info.state = state
+                            .replace("condiviso", "pubblicata")
+                            .replace("annunciato", "annunciata");
                     }
                 }
-                tokio::time::sleep(if ok { REANNOUNCE_EVERY } else { Duration::from_secs(120) }).await;
+                tokio::time::sleep(if ok {
+                    REANNOUNCE_EVERY
+                } else {
+                    Duration::from_secs(120)
+                })
+                .await;
             }
         });
-        provided.insert(hash, Provided { main: task.abort_handle(), serve: serve_slot });
+        provided.insert(
+            hash,
+            Provided {
+                main: task.abort_handle(),
+                serve: serve_slot,
+            },
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -638,7 +829,10 @@ impl App {
     pub fn enqueue(self: &Arc<Self>, hash: Hash, name: String, kind: DlKind) {
         {
             let mut dl = self.downloads.lock().unwrap();
-            if dl.iter().any(|d| d.hash == hash && d.state != DlState::Errore) {
+            if dl
+                .iter()
+                .any(|d| d.hash == hash && d.state != DlState::Errore)
+            {
                 return;
             }
             dl.retain(|d| d.hash != hash);
@@ -657,16 +851,27 @@ impl App {
         self.save_downloads();
         let me = self.clone();
         let task = tokio::spawn(async move { me.run_download(hash, name, kind).await });
-        if let Some(d) = self.downloads.lock().unwrap().iter_mut().find(|d| d.hash == hash) {
+        if let Some(d) = self
+            .downloads
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .find(|d| d.hash == hash)
+        {
             d.task = Some(task.abort_handle());
         }
     }
 
     /// Scarica un file condiviso in privato, dal suo codice.
     pub fn enqueue_code(self: &Arc<Self>, code: &str) -> Result<()> {
-        let c = ShareCode::parse(code).context("codice non valido: deve essere latens:<hash>#<chiave>")?;
+        let c = ShareCode::parse(code)
+            .context("codice non valido: deve essere latens:<hash>#<chiave>")?;
         let key = hex(&c.key);
-        self.enqueue(Hash::from_bytes(c.hash), "file privato".into(), DlKind::Private(key));
+        self.enqueue(
+            Hash::from_bytes(c.hash),
+            "file privato".into(),
+            DlKind::Private(key),
+        );
         Ok(())
     }
 
@@ -674,7 +879,10 @@ impl App {
     pub fn retry_download(self: &Arc<Self>, hash: Hash) -> Result<()> {
         let (name, kind) = {
             let dl = self.downloads.lock().unwrap();
-            let d = dl.iter().find(|d| d.hash == hash).context("download non trovato")?;
+            let d = dl
+                .iter()
+                .find(|d| d.hash == hash)
+                .context("download non trovato")?;
             (d.name.clone(), d.kind.clone())
         };
         self.downloads.lock().unwrap().retain(|d| d.hash != hash);
@@ -687,7 +895,10 @@ impl App {
     pub fn remove_download(&self, hash: Hash) -> Result<()> {
         let removed = {
             let mut dl = self.downloads.lock().unwrap();
-            let pos = dl.iter().position(|d| d.hash == hash).context("download non trovato")?;
+            let pos = dl
+                .iter()
+                .position(|d| d.hash == hash)
+                .context("download non trovato")?;
             dl.remove(pos)
         };
         if let Some(t) = removed.task {
@@ -725,7 +936,11 @@ impl App {
         };
         let relays = self.relays.clone();
         let progress = self.set_state(hash, DlState::Cerca, None);
-        let opts = FetchOptions { max_sources, max_rounds: 5 };
+        let opts = FetchOptions {
+            max_sources,
+            max_rounds: 5,
+            wallet: Some(self.wallet.clone()),
+        };
         let result: Result<PathBuf> = async {
             anyhow::ensure!(
                 !relays.current().is_empty(),
@@ -769,7 +984,13 @@ impl App {
         .await;
         match result {
             Ok(out) => {
-                if let Some(d) = self.downloads.lock().unwrap().iter_mut().find(|d| d.hash == hash) {
+                if let Some(d) = self
+                    .downloads
+                    .lock()
+                    .unwrap()
+                    .iter_mut()
+                    .find(|d| d.hash == hash)
+                {
                     d.state = DlState::Completato;
                     // Un file privato si chiama come l'originale solo dopo averlo aperto.
                     if matches!(d.kind, DlKind::Private(_)) {
@@ -788,12 +1009,20 @@ impl App {
     }
 
     fn progress_of(&self, hash: Hash) -> Option<Arc<Progress>> {
-        self.downloads.lock().unwrap().iter().find(|d| d.hash == hash).map(|d| d.progress.clone())
+        self.downloads
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|d| d.hash == hash)
+            .map(|d| d.progress.clone())
     }
 
     fn set_state(&self, hash: Hash, state: DlState, error: Option<String>) -> Arc<Progress> {
         let mut dl = self.downloads.lock().unwrap();
-        let d = dl.iter_mut().find(|d| d.hash == hash).expect("download presente");
+        let d = dl
+            .iter_mut()
+            .find(|d| d.hash == hash)
+            .expect("download presente");
         d.state = state;
         d.error = error;
         d.progress.clone()
@@ -843,10 +1072,16 @@ impl App {
 
     /// Riprende i download non completati all'avvio precedente (i pezzi già presi restano nello store).
     fn resume_downloads(self: &Arc<Self>) {
-        let Ok(bytes) = std::fs::read(self.data_dir.join("downloads.json")) else { return };
-        let Ok(saved) = serde_json::from_slice::<Vec<SavedDownload>>(&bytes) else { return };
+        let Ok(bytes) = std::fs::read(self.data_dir.join("downloads.json")) else {
+            return;
+        };
+        let Ok(saved) = serde_json::from_slice::<Vec<SavedDownload>>(&bytes) else {
+            return;
+        };
         for s in saved {
-            let Ok(hash) = s.hash.parse::<Hash>() else { continue };
+            let Ok(hash) = s.hash.parse::<Hash>() else {
+                continue;
+            };
             if s.done {
                 self.downloads.lock().unwrap().push(Download {
                     hash,
@@ -874,12 +1109,19 @@ fn reveal_in_file_manager(path: &Path) -> Result<()> {
         // explorer vuole "/select," attaccato al percorso, come argomento unico.
         let mut arg = std::ffi::OsString::from("/select,");
         arg.push(path.as_os_str());
-        std::process::Command::new("explorer.exe").arg(arg).spawn().context("apertura di Esplora file")?;
+        std::process::Command::new("explorer.exe")
+            .arg(arg)
+            .spawn()
+            .context("apertura di Esplora file")?;
         Ok(())
     }
     #[cfg(not(windows))]
     {
-        let dir = if path.is_dir() { path } else { path.parent().unwrap_or(path) };
+        let dir = if path.is_dir() {
+            path
+        } else {
+            path.parent().unwrap_or(path)
+        };
         open::that(dir).context("apertura della cartella")
     }
 }
@@ -889,7 +1131,9 @@ pub fn collect_files(dir: &Path, out: &mut Vec<(PathBuf, u64, u64)>, depth: usiz
     if depth > 16 {
         return;
     }
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
     for e in entries.flatten() {
         let name = e.file_name();
         if name.to_string_lossy().starts_with('.') {
@@ -914,7 +1158,13 @@ pub fn collect_files(dir: &Path, out: &mut Vec<(PathBuf, u64, u64)>, depth: usiz
 pub fn sanitize_name(name: &str) -> String {
     let cleaned: String = name
         .chars()
-        .map(|c| if c.is_control() || r#"<>:"/\|?*"#.contains(c) { '_' } else { c })
+        .map(|c| {
+            if c.is_control() || r#"<>:"/\|?*"#.contains(c) {
+                '_'
+            } else {
+                c
+            }
+        })
         .collect();
     let cleaned = cleaned.trim().trim_matches('.').trim();
     let cleaned: String = cleaned.chars().take(200).collect();
@@ -968,7 +1218,10 @@ mod tests {
     fn nomi_unici() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("f.txt"), b"x").unwrap();
-        assert_eq!(unique_path(dir.path(), "f.txt"), dir.path().join("f (2).txt"));
+        assert_eq!(
+            unique_path(dir.path(), "f.txt"),
+            dir.path().join("f (2).txt")
+        );
         assert_eq!(unique_path(dir.path(), "g.txt"), dir.path().join("g.txt"));
     }
 }
