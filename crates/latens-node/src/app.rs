@@ -350,6 +350,12 @@ impl App {
             let res = fetch(&control, &self.store, &relays, hash, &opts, p).await;
             watcher.abort();
             res?;
+            if folder.is_file() {
+                anyhow::bail!(
+                    "la cartella dei download {} esiste già come file: rinomina quel file o scegli un'altra cartella nelle impostazioni, poi premi Riprova",
+                    folder.display()
+                );
+            }
             std::fs::create_dir_all(&folder).with_context(|| format!("creazione {}", folder.display()))?;
             let out = unique_path(&folder, &sanitize_name(&name));
             self.store.blobs().export(hash, &out).await?;

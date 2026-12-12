@@ -207,8 +207,14 @@ async function refresh() {
     for (const d of dls) {
       const pct = d.pieces_total ? Math.round(100 * d.pieces_done / d.pieces_total) : 0;
       const detail = d.state === "completato" ? esc(d.path || "") : d.state === "errore" ? esc(d.error) : `${pct}% · ${mib(d.bytes)}`;
-      db.insertAdjacentHTML("beforeend", `<tr><td>${esc(d.name)}<div class="hash">${d.hash}</div></td><td><span class="tag ${d.state}">${STATI[d.state]}</span></td><td><div class="bar"><b style="width:${d.state === "completato" ? 100 : pct}%"></b></div><div class="muted" style="font-size:12px;margin-top:4px">${detail}</div></td><td class="num">${d.sources}</td></tr>`);
+      const retry = d.state === "errore" ? ` <button class="small" data-retry="${d.hash}" data-name="${esc(d.name)}">Riprova</button>` : "";
+      db.insertAdjacentHTML("beforeend", `<tr><td>${esc(d.name)}<div class="hash">${d.hash}</div></td><td><span class="tag ${d.state}">${STATI[d.state]}</span>${retry}</td><td><div class="bar"><b style="width:${d.state === "completato" ? 100 : pct}%"></b></div><div class="muted" style="font-size:12px;margin-top:4px">${detail}</div></td><td class="num">${d.sources}</td></tr>`);
     }
+    db.querySelectorAll("[data-retry]").forEach((b) => b.onclick = async () => {
+      b.disabled = true;
+      await api("/downloads", { method: "POST", body: JSON.stringify({ hash: b.dataset.retry, name: b.dataset.name }) });
+      refresh();
+    });
 
     $("#shares-info").textContent = `${shares.length} file nelle cartelle condivise`;
     const sb = $("#shares tbody");
