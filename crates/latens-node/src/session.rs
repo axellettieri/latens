@@ -7,7 +7,10 @@
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -218,6 +221,15 @@ async fn init_pieces(store: &Store, hash: Hash, size: u64) -> Result<Pieces> {
 // Richiedente (A)
 // ---------------------------------------------------------------------------
 
+/// Avanzamento di un download, leggibile da un'altra parte del programma (interfaccia).
+#[derive(Default)]
+pub struct Progress {
+    pub pieces_done: AtomicUsize,
+    pub pieces_total: AtomicUsize,
+    pub bytes: AtomicU64,
+    pub active_sources: AtomicUsize,
+}
+
 pub struct FetchOptions {
     /// Fornitori in parallelo al massimo.
     pub max_sources: usize,
@@ -255,7 +267,9 @@ pub async fn fetch(
     relays: &[String],
     hash: Hash,
     opts: &FetchOptions,
+    progress: Option<Arc<Progress>>,
 ) -> Result<FetchReport> {
+    let progress = progress.unwrap_or_default();
     let t0 = Instant::now();
     let file_hash: Bytes32 = *hash.as_bytes();
     let keys = table_keys(&file_hash);
@@ -305,6 +319,8 @@ pub async fn fetch(
                                 if pieces.is_none() {
                                     let p = init_pieces(store, hash, size).await?;
                                     resumed = p.done;
+                                    progress.pieces_total.store(p.total, Ordering::Relaxed);
+                                    progress.pieces_done.store(p.done, Ordering::Relaxed);
                                     if resumed > 0 {
                                         println!("ripresa: {resumed}/{} pezzi già presenti in locale", p.total);
                                     }
@@ -331,7 +347,8 @@ pub async fn fetch(
                                         transfer_start.get_or_insert_with(Instant::now);
                                         println!("fornitore {} su {relay} ({:.1} s)", hex(&offer[..3]), t0.elapsed().as_secs_f64());
                                         let pieces = pieces.clone().expect("inizializzati all'offerta");
-                                        workers.spawn(source_worker(store.clone(), hash, relay, endpoint_b, p.secret, pieces));
+                                        progress.active_sources.fetch_add(1, Ordering::Relaxed);
+                                        workers.spawn(source_worker(store.clone(), hash, relay, endpoint_b, p.secret, pieces, progress.clone()));
                                         Reply::Revealed { reveal_a: p.reveal_a }
                                     }
                                 }
@@ -342,6 +359,7 @@ pub async fn fetch(
                     let _ = reply.send(encode(&answer));
                 }
                 Some(res) = workers.join_next(), if !workers.is_empty() => {
+                    progress.active_sources.fetch_sub(1, Ordering::Relaxed);
                     if let Ok(r) = res {
                         if let Some(e) = &r.error {
                             println!("fornitore su {} perso: {e}", r.relay);
@@ -356,6 +374,7 @@ pub async fn fetch(
 
         // Fine giro: chi lavora ancora finisce i suoi pezzi.
         while let Some(res) = workers.join_next().await {
+            progress.active_sources.fetch_sub(1, Ordering::Relaxed);
             if let Ok(r) = res {
                 sources.push(r);
             }
@@ -395,6 +414,7 @@ async fn source_worker(
     endpoint_b: Bytes32,
     secret: SecretKey,
     pieces: Arc<Mutex<Pieces>>,
+    progress: Arc<Progress>,
 ) -> SourceReport {
     let mut bytes = 0u64;
     let res: Result<()> = async {
@@ -424,7 +444,13 @@ async fn source_worker(
             match store.remote().execute_get(conn.clone(), GetRequest::blob_ranges(hash, range)).complete().await {
                 Ok(stats) => {
                     bytes += stats.payload_bytes_read;
-                    pieces.lock().unwrap().finish(piece);
+                    progress.bytes.fetch_add(stats.payload_bytes_read, Ordering::Relaxed);
+                    let done = {
+                        let mut p = pieces.lock().unwrap();
+                        p.finish(piece);
+                        p.done
+                    };
+                    progress.pieces_done.store(done, Ordering::Relaxed);
                 }
                 Err(e) => {
                     pieces.lock().unwrap().give_back(piece);

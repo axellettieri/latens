@@ -1,0 +1,224 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Latens</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --panel: #ffffff; --text: #1d2330; --muted: #6b7385; --line: #e3e6ec;
+    --accent: #2f6f6a; --accent-soft: #e2efed; --ok: #2e7d4f; --warn: #b7791f; --bad: #b83b3b;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #14171c; --panel: #1c2027; --text: #e6e9ef; --muted: #98a1b3; --line: #2c323c;
+            --accent: #6cc2b8; --accent-soft: #1f3331; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.45 system-ui, "Segoe UI", sans-serif; background: var(--bg); color: var(--text); }
+  header { display: flex; align-items: center; gap: 24px; padding: 14px 24px; background: var(--panel); border-bottom: 1px solid var(--line); }
+  header h1 { margin: 0; font-size: 18px; letter-spacing: .5px; }
+  header h1 span { color: var(--muted); font-weight: 400; font-size: 13px; margin-left: 8px; }
+  nav { display: flex; gap: 4px; }
+  nav button { border: 0; background: none; color: var(--muted); padding: 8px 12px; border-radius: 6px; cursor: pointer; font: inherit; }
+  nav button.on { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+  #dot { margin-left: auto; display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 13px; }
+  #dot i { width: 10px; height: 10px; border-radius: 50%; background: var(--muted); display: inline-block; }
+  main { max-width: 1100px; margin: 0 auto; padding: 24px; }
+  section { display: none; } section.on { display: block; }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 18px; margin-bottom: 16px; }
+  .row { display: flex; gap: 8px; }
+  input[type=text], input[type=number], textarea { width: 100%; padding: 9px 11px; border: 1px solid var(--line); border-radius: 7px; background: var(--bg); color: var(--text); font: inherit; }
+  textarea { min-height: 70px; font-family: ui-monospace, Consolas, monospace; font-size: 13px; }
+  button.main { background: var(--accent); color: #fff; border: 0; border-radius: 7px; padding: 9px 16px; cursor: pointer; font: inherit; font-weight: 600; white-space: nowrap; }
+  button.small { background: none; border: 1px solid var(--line); color: var(--text); border-radius: 6px; padding: 4px 10px; cursor: pointer; font: inherit; }
+  table { width: 100%; border-collapse: collapse; }
+  th { text-align: left; color: var(--muted); font-weight: 500; font-size: 12px; text-transform: uppercase; letter-spacing: .4px; padding: 6px 8px; border-bottom: 1px solid var(--line); }
+  td { padding: 8px; border-bottom: 1px solid var(--line); vertical-align: middle; }
+  td.num { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .hash { font-family: ui-monospace, Consolas, monospace; color: var(--muted); font-size: 12px; }
+  .bar { height: 6px; background: var(--line); border-radius: 3px; overflow: hidden; min-width: 120px; }
+  .bar b { display: block; height: 100%; background: var(--accent); }
+  .tag { display: inline-block; padding: 1px 8px; border-radius: 10px; font-size: 12px; background: var(--accent-soft); color: var(--accent); }
+  .tag.errore { background: #f6dede; color: var(--bad); } .tag.completato { background: #dff0e6; color: var(--ok); }
+  .warn { border-left: 3px solid var(--warn); padding: 8px 12px; margin-bottom: 8px; background: var(--panel); border-radius: 0 6px 6px 0; }
+  .muted { color: var(--muted); }
+  label { display: block; font-weight: 600; margin: 14px 0 6px; } label small { font-weight: 400; color: var(--muted); }
+  .empty { color: var(--muted); padding: 18px 8px; text-align: center; }
+  dl { display: grid; grid-template-columns: 220px 1fr; gap: 8px 16px; margin: 0; } dt { color: var(--muted); } dd { margin: 0; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Latens<span id="ver"></span></h1>
+  <nav>
+    <button data-tab="cerca" class="on">Cerca</button>
+    <button data-tab="download">Download</button>
+    <button data-tab="condivisi">Condivisi</button>
+    <button data-tab="impostazioni">Impostazioni</button>
+    <button data-tab="stato">Stato</button>
+  </nav>
+  <div id="dot"><i></i><span>avvio...</span></div>
+</header>
+<main>
+  <div id="warnings"></div>
+
+  <section id="cerca" class="on">
+    <div class="panel">
+      <form id="search-form" class="row">
+        <input type="text" id="q" placeholder="Parole da cercare, per esempio: titolo anno lingua" autofocus>
+        <button class="main" type="submit">Cerca</button>
+      </form>
+      <p class="muted" id="search-info" style="margin:10px 0 0">I risultati contengono tutte le parole indicate.</p>
+    </div>
+    <div class="panel"><table id="results"><thead><tr><th>Nome</th><th class="num">Dimensione</th><th class="num">Fonti</th><th></th></tr></thead><tbody></tbody></table></div>
+  </section>
+
+  <section id="download">
+    <div class="panel"><table id="downloads"><thead><tr><th>Nome</th><th>Stato</th><th>Avanzamento</th><th class="num">Fonti</th></tr></thead><tbody></tbody></table></div>
+  </section>
+
+  <section id="condivisi">
+    <div class="panel">
+      <div class="row" style="justify-content:space-between;align-items:center">
+        <span class="muted" id="shares-info"></span>
+        <button class="small" id="rescan">Riscandisci ora</button>
+      </div>
+    </div>
+    <div class="panel"><table id="shares"><thead><tr><th>File</th><th class="num">Dimensione</th><th>Stato</th></tr></thead><tbody></tbody></table></div>
+  </section>
+
+  <section id="impostazioni">
+    <form class="panel" id="cfg">
+      <label>Cartelle condivise <small>una per riga; anche le sottocartelle vengono condivise</small></label>
+      <textarea name="shared_folders"></textarea>
+      <label>Cartella dei download</label>
+      <input type="text" name="download_folder">
+      <label>Relay dati <small>uno per riga; deve essere la stessa lista per tutti i nodi</small></label>
+      <textarea name="relays" placeholder="http://relay.esempio.it:3340"></textarea>
+      <label>Chiave della rete Latens <small>vuota = rete Veilid pubblica, solo per prove</small></label>
+      <input type="text" name="network_key">
+      <label>Nodi di bootstrap <small>uno per riga, facoltativi</small></label>
+      <textarea name="bootstrap"></textarea>
+      <label>Porta del relay integrato</label>
+      <input type="number" name="relay_port" min="1" max="65535">
+      <label>Banda massima del relay per client, in Mbit/s <small>minimo 2: fare da relay è obbligatorio</small></label>
+      <input type="number" name="relay_limit_mbit" min="2">
+      <label>URL pubblico del relay <small>solo se hai aperto la porta a mano sul router, es. http://tuo-ip:3340</small></label>
+      <input type="text" name="relay_public_url">
+      <label>Fornitori in parallelo per download</label>
+      <input type="number" name="max_sources" min="1" max="16">
+      <p><button class="main" type="submit">Salva</button> <span class="muted" id="cfg-info"></span></p>
+      <p class="muted">Rete, bootstrap e relay integrato si applicano al prossimo avvio.</p>
+    </form>
+  </section>
+
+  <section id="stato">
+    <div class="panel"><dl id="status"></dl></div>
+  </section>
+</main>
+
+<script>
+const token = new URLSearchParams(location.hash.slice(1)).get("t") || sessionStorage.getItem("latens-token");
+if (token) { sessionStorage.setItem("latens-token", token); history.replaceState(null, "", "/"); }
+
+async function api(path, opts = {}) {
+  const res = await fetch("/api" + path, { ...opts, headers: { "x-latens-token": token || "", "content-type": "application/json", ...(opts.headers || {}) } });
+  if (!res.ok) throw new Error(await res.text() || res.statusText);
+  const type = res.headers.get("content-type") || "";
+  return type.includes("json") ? res.json() : null;
+}
+const $ = (s) => document.querySelector(s);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const mib = (b) => b >= 1 << 30 ? (b / (1 << 30)).toFixed(2) + " GiB" : (b / (1 << 20)).toFixed(1) + " MiB";
+const STATI = { attesa: "in coda", cerca: "cerco fonti", scarica: "in download", completato: "completato", errore: "errore" };
+
+document.querySelectorAll("nav button").forEach((b) => b.onclick = () => {
+  document.querySelectorAll("nav button, section").forEach((e) => e.classList.remove("on"));
+  b.classList.add("on"); $("#" + b.dataset.tab).classList.add("on");
+  if (b.dataset.tab === "impostazioni") loadConfig();
+});
+
+$("#search-form").onsubmit = async (e) => {
+  e.preventDefault();
+  const q = $("#q").value.trim(); if (!q) return;
+  $("#search-info").textContent = "Ricerca in corso...";
+  const body = $("#results tbody"); body.innerHTML = "";
+  try {
+    const t = performance.now();
+    const hits = await api("/search?q=" + encodeURIComponent(q));
+    $("#search-info").textContent = `${hits.length} risultati in ${((performance.now() - t) / 1000).toFixed(1)} s`;
+    if (!hits.length) body.innerHTML = '<tr><td colspan="4" class="empty">Nessun risultato</td></tr>';
+    for (const h of hits) {
+      const tr = document.createElement("tr");
+      tr.innerHTML = `<td>${esc(h.name)}<div class="hash">${h.hash}</div></td><td class="num">${h.size_mib} MiB</td><td class="num">${h.sources}</td><td class="num"><button class="small">Scarica</button></td>`;
+      tr.querySelector("button").onclick = async (ev) => {
+        await api("/downloads", { method: "POST", body: JSON.stringify({ hash: h.hash, name: h.name }) });
+        ev.target.textContent = "In coda"; ev.target.disabled = true; refresh();
+      };
+      body.appendChild(tr);
+    }
+  } catch (err) { $("#search-info").textContent = "Errore: " + err.message; }
+};
+
+$("#rescan").onclick = async () => { await api("/shares/rescan", { method: "POST" }); refresh(); };
+
+const lines = (v) => (v || []).join("\n");
+const unlines = (s) => s.split("\n").map((x) => x.trim()).filter(Boolean);
+async function loadConfig() {
+  const c = await api("/config"); const f = $("#cfg");
+  f.shared_folders.value = lines(c.shared_folders); f.download_folder.value = c.download_folder;
+  f.relays.value = lines(c.relays); f.network_key.value = c.network_key || ""; f.bootstrap.value = lines(c.bootstrap);
+  f.relay_port.value = c.relay_port; f.relay_limit_mbit.value = c.relay_limit_mbit;
+  f.relay_public_url.value = c.relay_public_url || ""; f.max_sources.value = c.max_sources;
+  f.dataset.gui = c.gui_port;
+}
+$("#cfg").onsubmit = async (e) => {
+  e.preventDefault(); const f = e.target;
+  const cfg = {
+    shared_folders: unlines(f.shared_folders.value), download_folder: f.download_folder.value.trim(),
+    relays: unlines(f.relays.value), network_key: f.network_key.value.trim() || null, bootstrap: unlines(f.bootstrap.value),
+    relay_port: +f.relay_port.value, relay_limit_mbit: +f.relay_limit_mbit.value,
+    relay_public_url: f.relay_public_url.value.trim() || null, gui_port: +(f.dataset.gui || 0), max_sources: +f.max_sources.value,
+  };
+  try { await api("/config", { method: "POST", body: JSON.stringify(cfg) }); $("#cfg-info").textContent = "Salvato."; loadConfig(); refresh(); }
+  catch (err) { $("#cfg-info").textContent = "Errore: " + err.message; }
+};
+
+async function refresh() {
+  try {
+    const [st, dls, shares] = await Promise.all([api("/status"), api("/downloads"), api("/shares")]);
+    $("#ver").textContent = "v" + st.version;
+    const color = { verde: "var(--ok)", giallo: "var(--warn)", rosso: "var(--bad)" }[st.reach?.status] || "var(--muted)";
+    $("#dot i").style.background = color;
+    $("#dot span").textContent = st.network.startsWith("pronta") ? "in rete" : st.network;
+    $("#warnings").innerHTML = st.warnings.map((w) => `<div class="warn">${esc(w)}</div>`).join("");
+
+    const r = st.reach || {};
+    $("#status").innerHTML = [
+      ["Rete dei messaggi", st.network], ["Pseudonimo", st.pseudonym],
+      ["Raggiungibilità", r.summary || "verifica in corso..."], ["IPv4 locale", r.local_ipv4 || "—"],
+      ["IPv4 pubblico (router)", r.external_ipv4 || "—"], ["Porta aperta via UPnP", r.upnp_mapped ? "sì" : "no"],
+      ["IPv6 globale", r.ipv6 || "—"], ["Relay integrato", st.relay.note + (st.relay.url ? " — " + st.relay.url : "")],
+      ["File condivisi", st.shares], ["Download attivi", st.downloads_active],
+    ].map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join("");
+
+    const db = $("#downloads tbody");
+    db.innerHTML = dls.length ? "" : '<tr><td colspan="4" class="empty">Nessun download</td></tr>';
+    for (const d of dls) {
+      const pct = d.pieces_total ? Math.round(100 * d.pieces_done / d.pieces_total) : 0;
+      const detail = d.state === "completato" ? esc(d.path || "") : d.state === "errore" ? esc(d.error) : `${pct}% · ${mib(d.bytes)}`;
+      db.insertAdjacentHTML("beforeend", `<tr><td>${esc(d.name)}<div class="hash">${d.hash}</div></td><td><span class="tag ${d.state}">${STATI[d.state]}</span></td><td><div class="bar"><b style="width:${d.state === "completato" ? 100 : pct}%"></b></div><div class="muted" style="font-size:12px;margin-top:4px">${detail}</div></td><td class="num">${d.sources}</td></tr>`);
+    }
+
+    $("#shares-info").textContent = `${shares.length} file nelle cartelle condivise`;
+    const sb = $("#shares tbody");
+    sb.innerHTML = shares.length ? "" : '<tr><td colspan="3" class="empty">Nessun file: aggiungi una cartella nelle impostazioni</td></tr>';
+    for (const s of shares) sb.insertAdjacentHTML("beforeend", `<tr><td>${esc(s.name)}<div class="hash">${esc(s.path)}</div></td><td class="num">${mib(s.size)}</td><td>${esc(s.state)}</td></tr>`);
+  } catch (err) {
+    $("#dot span").textContent = token ? "interfaccia scollegata: " + err.message : "apri Latens dall'icona vicino all'orologio";
+  }
+}
+refresh(); setInterval(refresh, 2000);
+</script>
+</body>
+</html>

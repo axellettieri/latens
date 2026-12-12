@@ -16,7 +16,20 @@ Work in progress.
 | `crates/latens-node/` | `latens` binary: control plane on Veilid, data plane on iroh relays, iroh-blobs transfers |
 | `spikes/` | Phase 0 feasibility spikes — see [`spikes/README.md`](spikes/README.md) |
 
-## Usage (Phase 3)
+## Desktop app (Phase 4)
+
+`latens-app` (Windows: no console, icon next to the clock) starts a full node and opens its web
+interface on localhost: search, downloads queue, shared folders, settings and status. Data lives in
+`%LOCALAPPDATA%\Latens` (`config.json`, blob store, pseudonym, Veilid state). Shared files are
+referenced in place (no copy). On start the node tries UPnP to open the relay port and, if
+reachable, runs the mandatory built-in relay with a per-client bandwidth limit (minimum 2 Mbit/s).
+
+On servers: `latens app --headless --data DIR`, then reach the interface through an SSH tunnel.
+
+The interface only listens on 127.0.0.1, requires the random token passed in the URL fragment,
+and rejects non-local `Host` headers (DNS rebinding).
+
+## Usage (CLI)
 
 ```text
 latens demo --size-mb 256 --providers 3         # whole flow in one process, no network needed

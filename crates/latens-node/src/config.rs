@@ -1,0 +1,105 @@
+//! Impostazioni del nodo, salvate in `config.json` nella cartella dati.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+
+/// Limite minimo di banda per il relay: il relay è obbligatorio e non si può azzerare.
+pub const MIN_RELAY_MBIT: u32 = 2;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    /// Cartelle i cui file vengono condivisi (anche le sottocartelle).
+    pub shared_folders: Vec<PathBuf>,
+    /// Dove finiscono i file scaricati.
+    pub download_folder: PathBuf,
+    /// Relay dati noti. Tutti i nodi devono usare la stessa lista (finché non arriva l'elenco nella rete).
+    pub relays: Vec<String>,
+    /// Chiave della rete Veilid privata di Latens. Vuota = rete pubblica (solo prove).
+    pub network_key: Option<String>,
+    pub bootstrap: Vec<String>,
+    /// Porta TCP del relay integrato.
+    pub relay_port: u16,
+    /// Banda massima che il relay integrato accetta da ciascun client, in Mbit/s (minimo 2).
+    pub relay_limit_mbit: u32,
+    /// URL pubblico del relay integrato, se la porta è aperta a mano (redirect sul router).
+    pub relay_public_url: Option<String>,
+    /// Porta dell'interfaccia web su localhost (0 = scelta a caso).
+    pub gui_port: u16,
+    /// Fornitori in parallelo per ogni download.
+    pub max_sources: usize,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            shared_folders: Vec::new(),
+            download_folder: default_download_folder(),
+            relays: Vec::new(),
+            network_key: None,
+            bootstrap: Vec::new(),
+            relay_port: 3340,
+            relay_limit_mbit: 50,
+            relay_public_url: None,
+            gui_port: 0,
+            max_sources: 4,
+        }
+    }
+}
+
+fn default_download_folder() -> PathBuf {
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from);
+    home.map(|h| h.join("Downloads").join("Latens")).unwrap_or_else(|| PathBuf::from("Latens-download"))
+}
+
+impl Config {
+    pub fn load_or_default(data_dir: &Path) -> Result<Self> {
+        let path = data_dir.join("config.json");
+        let mut cfg: Config = match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).with_context(|| format!("{} non valido", path.display()))?,
+            Err(_) => Config::default(),
+        };
+        cfg.sanitize();
+        Ok(cfg)
+    }
+
+    pub fn save(&self, data_dir: &Path) -> Result<()> {
+        std::fs::create_dir_all(data_dir)?;
+        let path = data_dir.join("config.json");
+        std::fs::write(&path, serde_json::to_vec_pretty(self)?).with_context(|| format!("scrittura {}", path.display()))
+    }
+
+    /// Riporta i valori nei limiti ammessi.
+    pub fn sanitize(&mut self) {
+        self.relay_limit_mbit = self.relay_limit_mbit.max(MIN_RELAY_MBIT);
+        self.max_sources = self.max_sources.clamp(1, 16);
+        self.relays.retain(|r| !r.trim().is_empty());
+        if self.network_key.as_deref().is_some_and(|k| k.trim().is_empty()) {
+            self.network_key = None;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn il_limite_del_relay_non_si_azzera() {
+        let mut c = Config { relay_limit_mbit: 0, max_sources: 0, ..Config::default() };
+        c.sanitize();
+        assert_eq!(c.relay_limit_mbit, MIN_RELAY_MBIT);
+        assert_eq!(c.max_sources, 1);
+    }
+
+    #[test]
+    fn salva_e_ricarica() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = Config { relays: vec!["http://r:1".into()], ..Config::default() };
+        c.save(dir.path()).unwrap();
+        let d = Config::load_or_default(dir.path()).unwrap();
+        assert_eq!(d.relays, c.relays);
+    }
+}

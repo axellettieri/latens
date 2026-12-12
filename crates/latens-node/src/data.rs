@@ -18,7 +18,12 @@ use iroh_relay::server::{RelayConfig, RelayUrls, Server, ServerConfig};
 use tokio::sync::oneshot;
 
 /// Avvia un relay. Solo HTTP per ora: il contenuto è comunque cifrato end-to-end da QUIC.
-pub async fn spawn_relay(bind: SocketAddr, public_url: Option<String>) -> Result<(Server, RelayUrl)> {
+/// `limit_bytes_per_sec`: banda massima accettata da ciascun client (None = illimitata).
+pub async fn spawn_relay(
+    bind: SocketAddr,
+    public_url: Option<String>,
+    limit_bytes_per_sec: Option<u32>,
+) -> Result<(Server, RelayUrl)> {
     let listener = std::net::TcpListener::bind(bind).context("bind del relay")?;
     let local = listener.local_addr()?;
     let url: RelayUrl = match public_url {
@@ -28,6 +33,11 @@ pub async fn spawn_relay(bind: SocketAddr, public_url: Option<String>) -> Result
     };
     let mut relay = RelayConfig::from_http_listener(listener)?;
     relay.relay_urls = Some(RelayUrls::new([url.clone()])?);
+    if let Some(bps) = limit_bytes_per_sec.and_then(std::num::NonZeroU32::new) {
+        let mut rate = iroh_relay::server::ClientRateLimit::new(bps);
+        rate.max_burst_bytes = std::num::NonZeroU32::new(bps.get().saturating_mul(2));
+        relay.limits.client_rx = Some(rate);
+    }
     let mut config = ServerConfig::default();
     config.relay = Some(relay);
     let server = Server::spawn(config).await?;
