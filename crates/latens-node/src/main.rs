@@ -1,5 +1,6 @@
 //! `latens` — nodo della rete Latens (Fase 1: un trasferimento completo da una fonte).
 
+mod catalog;
 mod control;
 mod data;
 mod session;
@@ -26,7 +27,7 @@ struct NetOpts {
     #[arg(long, default_value = "./latens-data")]
     data: PathBuf,
     /// URL dei relay dati, separati da virgola. Deve essere la stessa lista su tutti i nodi.
-    #[arg(long, value_delimiter = ',', required = true)]
+    #[arg(long, value_delimiter = ',')]
     relays: Vec<String>,
     /// Chiave della rete Veilid privata di Latens. Senza, si usa la rete Veilid pubblica (solo prove).
     #[arg(long)]
@@ -46,9 +47,18 @@ enum Cmd {
         #[arg(long)]
         public_url: Option<String>,
     },
-    /// Condivide un file e serve le richieste finché non si preme Ctrl+C
+    /// Condivide un file, lo annuncia nel catalogo e serve le richieste finché non si preme Ctrl+C
     Share {
         file: PathBuf,
+        /// Parole chiave aggiuntive oltre a quelle ricavate dal nome del file
+        #[arg(long, value_delimiter = ',')]
+        keywords: Vec<String>,
+        #[command(flatten)]
+        net: NetOpts,
+    },
+    /// Cerca nel catalogo i file che contengono tutte le parole indicate
+    Search {
+        query: String,
         #[command(flatten)]
         net: NetOpts,
     },
@@ -90,7 +100,8 @@ async fn main() -> Result<()> {
             println!("relay attivo: {url}");
             tokio::signal::ctrl_c().await?;
         }
-        Cmd::Share { file, net } => {
+        Cmd::Share { file, keywords, net } => {
+            need_relays(&net)?;
             let store = FsStore::load(net.data.join("blobs")).await?;
             println!("calcolo l'hash di {}...", file.display());
             let path = std::path::absolute(&file)?;
@@ -99,6 +110,21 @@ async fn main() -> Result<()> {
             println!("hash: {}", tag.hash.to_hex());
             println!("dimensione: {:.1} MiB", size as f64 / 1048576.0);
             let control = start_control(&net).await?;
+            let identity = catalog::Identity::load_or_create(&net.data)?;
+            let name = file.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            // Annuncio nel catalogo ora e poi ogni 6 ore, finché il file resta condiviso.
+            {
+                let (control, hash, name) = (control.clone(), *tag.hash.as_bytes(), name.clone());
+                tokio::spawn(async move {
+                    loop {
+                        match catalog::publish(&control, &identity, hash, size, &name, &keywords).await {
+                            Ok(n) => println!("annunciato nel catalogo sotto {n} parole chiave"),
+                            Err(e) => println!("annuncio nel catalogo fallito: {e:#}"),
+                        }
+                        tokio::time::sleep(std::time::Duration::from_secs(6 * 3600)).await;
+                    }
+                });
+            }
             println!("in ascolto delle richieste (Ctrl+C per uscire)");
             let provider = Arc::new(Provider {
                 control: control.clone(),
@@ -113,7 +139,25 @@ async fn main() -> Result<()> {
             }
             control.shutdown().await;
         }
+        Cmd::Search { query, net } => {
+            let control = start_control(&net).await?;
+            let t = Instant::now();
+            let res = catalog::search(&control, &query).await;
+            control.shutdown().await;
+            let hits = res?;
+            println!("{} risultati in {:.1} s", hits.len(), t.elapsed().as_secs_f64());
+            for h in hits.iter().take(50) {
+                println!(
+                    "{}  {:>7} MiB  {:>2} fonti  {}",
+                    session::hex(&h.hash),
+                    h.size_mib,
+                    h.publishers,
+                    h.name
+                );
+            }
+        }
         Cmd::Get { hash, out, max_sources, net } => {
+            need_relays(&net)?;
             let hash: Hash = hash.parse().context("hash non valido")?;
             let store = FsStore::load(net.data.join("blobs")).await?;
             let control = start_control(&net).await?;
@@ -128,6 +172,13 @@ async fn main() -> Result<()> {
         Cmd::Demo { size_mb, relays, providers, interrupt_ms, kill_provider_ms } => {
             demo(size_mb, relays, providers, interrupt_ms, kill_provider_ms).await?
         }
+    }
+    Ok(())
+}
+
+fn need_relays(net: &NetOpts) -> Result<()> {
+    if net.relays.is_empty() {
+        bail!("serve --relays con almeno un relay");
     }
     Ok(())
 }
@@ -193,7 +244,7 @@ async fn demo(
     println!("relay locali: {}", relays.len());
 
     // File di prova pseudo-casuale (contenuto diverso a ogni esecuzione).
-    let src = tmp.join("sorgente.bin");
+    let src = tmp.join("Latens Demo - Prova Città.bin");
     {
         use std::io::Write;
         let mut f = std::io::BufWriter::new(std::fs::File::create(&src)?);
@@ -216,6 +267,8 @@ async fn demo(
         }
         let tag = store.blobs().add_path(&src).await?;
         hash = Some(tag.hash);
+        let ident = catalog::Identity::load_or_create(&tmp.join(format!("id{i}")))?;
+        catalog::publish(&control, &ident, *tag.hash.as_bytes(), size_mb << 20, "Latens Demo - Prova Città.bin", &[]).await?;
         let provider = Arc::new(Provider {
             control: control.clone(),
             store: (*store).clone(),
@@ -227,6 +280,19 @@ async fn demo(
     }
     let hash = hash.expect("almeno un fornitore");
     println!("file di prova: {size_mb} MiB su {n_providers} fornitori, hash {}", hash.to_hex());
+
+    let hits = catalog::search(&control, "prova citta").await?;
+    let found = hits.first().ok_or_else(|| anyhow::anyhow!("la ricerca non trova il file"))?;
+    println!(
+        "ricerca \"prova citta\": {} risultato, \"{}\" da {} fonti, hash {}",
+        hits.len(),
+        found.name,
+        found.publishers,
+        session::hex(&found.hash[..8])
+    );
+    if found.hash != *hash.as_bytes() {
+        bail!("la ricerca ha restituito un hash diverso");
+    }
 
     let store_a = FsStore::load(tmp.join("a")).await?;
     let opts = FetchOptions { max_sources: 4, max_rounds: 3 };

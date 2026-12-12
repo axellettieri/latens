@@ -8,3 +8,5 @@
 //! Vedi il documento di design per il quadro completo.
 
 pub mod proto;
+
+pub mod catalog;
