@@ -104,6 +104,8 @@
       <input type="number" name="relay_port" min="1" max="65535">
       <label>Banda massima del relay per client, in Mbit/s <small>minimo 2: fare da relay è obbligatorio</small></label>
       <input type="number" name="relay_limit_mbit" min="2">
+      <label>Banda massima totale del relay, in Mbit/s <small>vuoto = nessun tetto; vale per tutti i client insieme</small></label>
+      <input type="number" name="relay_total_mbit" min="2">
       <label>URL pubblico fisso del relay <small>di solito vuoto: l'indirizzo attuale viene rilevato e riverificato da solo, anche con IP dinamico</small></label>
       <input type="text" name="relay_public_url">
       <label>Fornitori in parallelo per download</label>
@@ -169,7 +171,7 @@ async function loadConfig() {
   const c = await api("/config"); const f = $("#cfg");
   f.shared_folders.value = lines(c.shared_folders); f.download_folder.value = c.download_folder;
   f.relays.value = lines(c.relays); f.network_key.value = c.network_key || ""; f.bootstrap.value = lines(c.bootstrap);
-  f.relay_port.value = c.relay_port; f.relay_limit_mbit.value = c.relay_limit_mbit;
+  f.relay_port.value = c.relay_port; f.relay_limit_mbit.value = c.relay_limit_mbit; f.relay_total_mbit.value = c.relay_total_mbit || "";
   f.relay_public_url.value = c.relay_public_url || ""; f.max_sources.value = c.max_sources;
   f.dataset.gui = c.gui_port;
 }
@@ -178,7 +180,7 @@ $("#cfg").onsubmit = async (e) => {
   const cfg = {
     shared_folders: unlines(f.shared_folders.value), download_folder: f.download_folder.value.trim(),
     relays: unlines(f.relays.value), network_key: f.network_key.value.trim() || null, bootstrap: unlines(f.bootstrap.value),
-    relay_port: +f.relay_port.value, relay_limit_mbit: +f.relay_limit_mbit.value,
+    relay_port: +f.relay_port.value, relay_limit_mbit: +f.relay_limit_mbit.value, relay_total_mbit: f.relay_total_mbit.value ? +f.relay_total_mbit.value : null,
     relay_public_url: f.relay_public_url.value.trim() || null, gui_port: +(f.dataset.gui || 0), max_sources: +f.max_sources.value,
   };
   try { await api("/config", { method: "POST", body: JSON.stringify(cfg) }); $("#cfg-info").textContent = "Salvato."; loadConfig(); refresh(); }

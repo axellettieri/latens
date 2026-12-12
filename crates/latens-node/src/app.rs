@@ -117,7 +117,7 @@ pub struct App {
     pub downloads: Mutex<Vec<Download>>,
     pub reach: Mutex<Option<Reachability>>,
     pub relay: Mutex<RelayState>,
-    relay_server: Mutex<Option<(iroh_relay::server::Server, String)>>,
+    relay_server: Mutex<Option<(data::RelayHandle, String)>>,
     /// Relay noti: configurazione più directory della rete.
     pub relays: Arc<RelayBook>,
 }
@@ -164,7 +164,7 @@ impl App {
             (c.network_key.clone(), c.bootstrap.clone())
         };
         let public = network_key.is_none();
-        match VeilidControl::start(&self.data_dir.join("veilid"), VeilidSettings { network_key, bootstrap, listen_port: None }).await {
+        match VeilidControl::start(&crate::control::veilid_dir(&self.data_dir, network_key.as_deref()), VeilidSettings { network_key, bootstrap, listen_port: None }).await {
             Ok(c) => {
                 let control = Control::Veilid(c);
                 self.relays.spawn_refresh(control.clone(), DIRECTORY_REFRESH_EVERY);
@@ -198,9 +198,9 @@ impl App {
         let mut verified: Option<(String, std::time::Instant)> = None;
         let mut announced: Option<(String, std::time::Instant)> = None;
         loop {
-            let (port, limit, manual_url) = {
+            let (port, limit, total, manual_url) = {
                 let c = self.config.lock().unwrap();
-                (c.relay_port, c.relay_limit_mbit, c.relay_public_url.clone())
+                (c.relay_port, c.relay_limit_mbit, c.relay_total_mbit, c.relay_public_url.clone())
             };
             let r = upnp::check_and_map(port).await;
             let candidate = manual_url
@@ -220,7 +220,7 @@ impl App {
             };
 
             // Relay integrato in ascolto con l'URL attuale (riparte se l'IP è cambiato).
-            if let Err(e) = self.ensure_relay(port, limit, &url).await {
+            if let Err(e) = self.ensure_relay(port, limit, total, &url).await {
                 self.set_relay(false, None, format!("relay non avviato: {e:#}"));
                 tokio::time::sleep(REACH_EVERY).await;
                 continue;
@@ -284,19 +284,22 @@ impl App {
     async fn stop_relay(&self) {
         let old = self.relay_server.lock().unwrap().take();
         if let Some((server, _)) = old {
-            server.shutdown().await.ok();
+            server.shutdown().await;
         }
     }
 
     /// Avvia il relay integrato, o lo riavvia se il suo URL pubblico è cambiato.
-    async fn ensure_relay(&self, port: u16, limit_mbit: u32, url: &str) -> Result<()> {
+    async fn ensure_relay(&self, port: u16, limit_mbit: u32, total_mbit: Option<u32>, url: &str) -> Result<()> {
         let same = self.relay_server.lock().unwrap().as_ref().is_some_and(|(_, u)| u == url);
         if same {
             return Ok(());
         }
         self.stop_relay().await;
-        let bps = limit_mbit.saturating_mul(1_000_000 / 8);
-        let (server, _) = data::spawn_relay(([0, 0, 0, 0], port).into(), Some(url.to_string()), Some(bps)).await?;
+        let limits = data::RelayLimits {
+            per_client: Some(limit_mbit.saturating_mul(1_000_000 / 8)),
+            total: total_mbit.map(|m| m as u64 * 1_000_000 / 8),
+        };
+        let (server, _) = data::spawn_relay(([0, 0, 0, 0], port).into(), Some(url.to_string()), limits).await?;
         *self.relay_server.lock().unwrap() = Some((server, url.to_string()));
         Ok(())
     }

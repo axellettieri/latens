@@ -24,6 +24,8 @@ pub struct Config {
     pub relay_port: u16,
     /// Banda massima che il relay integrato accetta da ciascun client, in Mbit/s (minimo 2).
     pub relay_limit_mbit: u32,
+    /// Banda massima totale del relay integrato, in Mbit/s per direzione (vuoto = nessun tetto).
+    pub relay_total_mbit: Option<u32>,
     /// URL pubblico del relay integrato, se la porta è aperta a mano (redirect sul router).
     pub relay_public_url: Option<String>,
     /// Porta dell'interfaccia web su localhost (0 = scelta a caso).
@@ -42,6 +44,7 @@ impl Default for Config {
             bootstrap: Vec::new(),
             relay_port: 3340,
             relay_limit_mbit: 50,
+            relay_total_mbit: None,
             relay_public_url: None,
             gui_port: 0,
             max_sources: 4,
@@ -74,6 +77,7 @@ impl Config {
     /// Riporta i valori nei limiti ammessi.
     pub fn sanitize(&mut self) {
         self.relay_limit_mbit = self.relay_limit_mbit.max(MIN_RELAY_MBIT);
+        self.relay_total_mbit = self.relay_total_mbit.filter(|t| *t > 0).map(|t| t.max(MIN_RELAY_MBIT));
         self.max_sources = self.max_sources.clamp(1, 16);
         self.relays.retain(|r| !r.trim().is_empty());
         if self.network_key.as_deref().is_some_and(|k| k.trim().is_empty()) {

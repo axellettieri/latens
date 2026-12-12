@@ -74,3 +74,8 @@ its odds). The hosting node reaches its own relay through localhost, so no NAT l
 Catalog pseudonyms carry the same identity proof-of-work, and a pseudonym occupying more than four
 slots of one keyword record is ignored there. Requests are removed from the request table when a
 round ends.
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT)
+at your option.

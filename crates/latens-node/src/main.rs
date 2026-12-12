@@ -52,6 +52,9 @@ enum Cmd {
         /// Banda massima per client in Mbit/s
         #[arg(long)]
         limit_mbit: Option<u32>,
+        /// Banda massima totale del relay in Mbit/s, per direzione
+        #[arg(long)]
+        total_mbit: Option<u32>,
         /// Annuncia il relay nella directory della rete
         #[arg(long)]
         announce: bool,
@@ -111,15 +114,21 @@ enum Cmd {
         /// Spegne il primo fornitore dopo questi millisecondi dall'inizio del download
         #[arg(long)]
         kill_provider_ms: Option<u64>,
+        /// Tetto di banda totale di ciascun relay locale, in Mbit/s
+        #[arg(long)]
+        relay_total_mbit: Option<u32>,
     },
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     match Cli::parse().cmd {
-        Cmd::Relay { bind, public_url, limit_mbit, announce, veilid_port, net } => {
-            let bps = limit_mbit.map(|m| m.max(latens_node::config::MIN_RELAY_MBIT).saturating_mul(1_000_000 / 8));
-            let (_server, url) = data::spawn_relay(bind, public_url.clone(), bps).await?;
+        Cmd::Relay { bind, public_url, limit_mbit, total_mbit, announce, veilid_port, net } => {
+            let limits = data::RelayLimits {
+                per_client: limit_mbit.map(|m| m.max(latens_node::config::MIN_RELAY_MBIT).saturating_mul(1_000_000 / 8)),
+                total: total_mbit.map(|m| m.max(latens_node::config::MIN_RELAY_MBIT) as u64 * 1_000_000 / 8),
+            };
+            let (_server, url) = data::spawn_relay(bind, public_url.clone(), limits).await?;
             println!("relay attivo: {url}");
             if !announce {
                 tokio::signal::ctrl_c().await?;
@@ -130,19 +139,35 @@ async fn main() -> Result<()> {
             let dir = net.data.clone();
             let id = tokio::task::spawn_blocking(move || PowIdentity::load_or_create(&dir, "relay")).await??;
             let control = start_control_on(&net, veilid_port).await?;
-            let route = relays::serve_probes(&control).await?;
-            println!("verifiche di raggiungibilità attive per gli altri relay");
             let every = std::time::Duration::from_secs(latens::directory::ANNOUNCE_EVERY_SECS);
+            let mut route: Option<Vec<u8>> = None;
             loop {
-                match relays::announce(&control, &id, &public, limit_mbit.unwrap_or(0), route.clone()).await {
-                    Ok(()) => match relays::read_directory(&control).await {
-                        Ok(d) => println!("annunciato; relay nella directory: {}", d.len()),
-                        Err(_) => println!("annunciato"),
-                    },
-                    Err(e) => println!("annuncio fallito: {e:#}"),
+                // Il primo nodo di una rete nuova non può creare route finché non arriva qualcun
+                // altro: si annuncia senza verifiche e riprova al giro dopo.
+                if route.is_none() {
+                    match relays::serve_probes(&control).await {
+                        Ok(r) => {
+                            println!("verifiche di raggiungibilità attive per gli altri relay");
+                            route = Some(r);
+                        }
+                        Err(e) => println!("verifiche non ancora disponibili: {e:#}"),
+                    }
                 }
+                let wait = match relays::announce(&control, &id, &public, limit_mbit.unwrap_or(0), route.clone().unwrap_or_default()).await {
+                    Ok(()) => {
+                        match relays::read_directory(&control).await {
+                            Ok(d) => println!("annunciato; relay nella directory: {}", d.len()),
+                            Err(_) => println!("annunciato"),
+                        }
+                        if route.is_some() { every } else { std::time::Duration::from_secs(30) }
+                    }
+                    Err(e) => {
+                        println!("annuncio fallito: {e:#} (riprovo tra 30 s)");
+                        std::time::Duration::from_secs(30)
+                    }
+                };
                 tokio::select! {
-                    _ = tokio::time::sleep(every) => {}
+                    _ = tokio::time::sleep(wait) => {}
                     _ = tokio::signal::ctrl_c() => break,
                 }
             }
@@ -218,8 +243,8 @@ async fn main() -> Result<()> {
             println!("salvato in {}", out.display());
         }
         Cmd::App { data, headless } => latens_node::app::run_blocking_web(data, headless).await?,
-        Cmd::Demo { size_mb, relays, providers, interrupt_ms, kill_provider_ms } => {
-            demo(size_mb, relays, providers, interrupt_ms, kill_provider_ms).await?
+        Cmd::Demo { size_mb, relays, providers, interrupt_ms, kill_provider_ms, relay_total_mbit } => {
+            demo(size_mb, relays, providers, interrupt_ms, kill_provider_ms, relay_total_mbit).await?
         }
     }
     Ok(())
@@ -251,7 +276,7 @@ async fn start_control_on(net: &NetOpts, listen_port: Option<u16>) -> Result<Con
     println!("collegamento alla rete dei messaggi...");
     let t = Instant::now();
     let c = VeilidControl::start(
-        &net.data.join("veilid"),
+        &latens_node::control::veilid_dir(&net.data, net.network_key.as_deref()),
         VeilidSettings { network_key: net.network_key.clone(), bootstrap: net.bootstrap.clone(), listen_port },
     )
     .await?;
@@ -288,6 +313,7 @@ async fn demo(
     n_providers: usize,
     interrupt_ms: Option<u64>,
     kill_provider_ms: Option<u64>,
+    relay_total_mbit: Option<u32>,
 ) -> Result<()> {
     if n_relays == 0 || n_providers == 0 {
         bail!("servono almeno un relay e un fornitore");
@@ -298,7 +324,12 @@ async fn demo(
     let mut servers = Vec::new();
     let mut relays = Vec::new();
     for _ in 0..n_relays {
-        let (s, url) = data::spawn_relay(([127, 0, 0, 1], 0).into(), None, None).await?;
+        let (s, url) = data::spawn_relay(
+            ([127, 0, 0, 1], 0).into(),
+            None,
+            data::RelayLimits { per_client: None, total: relay_total_mbit.map(|m| m as u64 * 1_000_000 / 8) },
+        )
+        .await?;
         relays.push(url.to_string());
         servers.push(s);
     }
