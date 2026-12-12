@@ -81,9 +81,9 @@ mod tray {
     pub fn run(url: String) -> ! {
         let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
         let proxy = event_loop.create_proxy();
-        MenuEvent::set_event_handler(Some(move |e| {
+        MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |e: MenuEvent| {
             let _ = proxy.send_event(UserEvent::Menu(e));
-        }));
+        })));
 
         let menu = Menu::new();
         let open_item = MenuItem::new("Apri Latens", true, None);
