@@ -218,6 +218,8 @@ impl App {
                 app.provide(Hash::from_bytes(code.hash), p.size, p.name.clone(), ContentKind::File, false);
             }
         }
+        // I download in sospeso ripartono da soli appena la rete dei messaggi è pronta.
+        app.resume_downloads();
         tokio::spawn(app.clone().connect());
         tokio::spawn(app.clone().share_loop());
         tokio::spawn(app.clone().reachability_loop());
@@ -260,7 +262,6 @@ impl App {
                 } else {
                     "pronta (rete privata Latens)".into()
                 };
-                self.resume_downloads();
             }
             Err(e) => *self.net_status.lock().unwrap() = format!("errore: {e:#}"),
         }
@@ -666,6 +667,18 @@ impl App {
         let c = ShareCode::parse(code).context("codice non valido: deve essere latens:<hash>#<chiave>")?;
         let key = hex(&c.key);
         self.enqueue(Hash::from_bytes(c.hash), "file privato".into(), DlKind::Private(key));
+        Ok(())
+    }
+
+    /// Riprova un download finito in errore, con lo stesso tipo (e chiave, se privato).
+    pub fn retry_download(self: &Arc<Self>, hash: Hash) -> Result<()> {
+        let (name, kind) = {
+            let dl = self.downloads.lock().unwrap();
+            let d = dl.iter().find(|d| d.hash == hash).context("download non trovato")?;
+            (d.name.clone(), d.kind.clone())
+        };
+        self.downloads.lock().unwrap().retain(|d| d.hash != hash);
+        self.enqueue(hash, name, kind);
         Ok(())
     }
 

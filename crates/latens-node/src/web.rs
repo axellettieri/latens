@@ -42,6 +42,7 @@ pub async fn serve(app: Arc<App>) -> Result<String> {
         .route("/search", get(search))
         .route("/downloads", get(downloads).post(add_download))
         .route("/downloads/remove", post(remove_download))
+        .route("/downloads/retry", post(retry_download))
         .route("/downloads/open", post(open_download))
         .route("/shares", get(shares))
         .route("/folders", get(folders).post(add_folder))
@@ -205,6 +206,11 @@ struct HashBody {
 async fn remove_download(State(ctx): State<Ctx>, Json(b): Json<HashBody>) -> Result<StatusCode, (StatusCode, String)> {
     ctx.app.remove_download(b.hash.parse().map_err(err)?).map_err(err)?;
     Ok(StatusCode::OK)
+}
+
+async fn retry_download(State(ctx): State<Ctx>, Json(b): Json<HashBody>) -> Result<StatusCode, (StatusCode, String)> {
+    ctx.app.retry_download(b.hash.parse().map_err(err)?).map_err(err)?;
+    Ok(StatusCode::ACCEPTED)
 }
 
 async fn open_download(State(ctx): State<Ctx>, Json(b): Json<HashBody>) -> Result<StatusCode, (StatusCode, String)> {
