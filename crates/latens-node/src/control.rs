@@ -221,6 +221,15 @@ struct VeilidState {
     watches: HashMap<String, mpsc::Sender<Vec<u32>>>,
 }
 
+/// Cartella dello stato Veilid per una rete: ogni chiave di rete ha la sua, così i nodi
+/// conosciuti su una rete non finiscono nella tabella di un'altra.
+pub fn veilid_dir(data_dir: &Path, network_key: Option<&str>) -> std::path::PathBuf {
+    match network_key {
+        None => data_dir.join("veilid"),
+        Some(k) => data_dir.join(format!("veilid-{}", &blake3::hash(k.as_bytes()).to_hex()[..12])),
+    }
+}
+
 impl VeilidControl {
     pub async fn start(data_dir: &Path, settings: VeilidSettings) -> Result<Self> {
         std::fs::create_dir_all(data_dir)?;
@@ -264,10 +273,16 @@ impl VeilidControl {
             opt_public_internet_ready: Some(true),
             opt_local_network_ready: None,
         };
-        let _ = api
-            .wait_for_attachment_condition(Some(ready), Some(Duration::from_secs(120)))
-            .await
-            .map_err(|e| anyhow!("rete Veilid non pronta entro 120 s: {e}"))?;
+        if settings.listen_port.is_some() {
+            // Nodo di bootstrap: può essere il primo della rete, nessuno da aspettare.
+            // Attende al massimo 20 s che arrivi qualcuno, poi parte comunque.
+            let _ = api.wait_for_attachment_condition(Some(ready), Some(Duration::from_secs(20))).await;
+        } else {
+            let _ = api
+                .wait_for_attachment_condition(Some(ready), Some(Duration::from_secs(120)))
+                .await
+                .map_err(|e| anyhow!("rete Veilid non pronta entro 120 s: {e}"))?;
+        }
 
         let rc = api
             .routing_context()
