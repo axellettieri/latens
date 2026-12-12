@@ -1,0 +1,11 @@
+//! Nodo Latens: piano di controllo (Veilid), piano dati (relay iroh), catalogo,
+//! e l'applicazione con interfaccia web per l'uso quotidiano.
+
+pub mod app;
+pub mod catalog;
+pub mod config;
+pub mod control;
+pub mod data;
+pub mod session;
+pub mod upnp;
+pub mod web;

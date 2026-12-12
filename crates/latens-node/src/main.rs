@@ -1,9 +1,5 @@
 //! `latens` — nodo della rete Latens (Fase 1: un trasferimento completo da una fonte).
 
-mod catalog;
-mod control;
-mod data;
-mod session;
 
 use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Instant};
 
@@ -11,8 +7,12 @@ use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use iroh_blobs::{store::fs::FsStore, Hash};
 
-use control::{Control, MemControl, VeilidControl, VeilidSettings};
-use session::{fetch, FetchOptions, Provider};
+use latens_node::{
+    catalog,
+    control::{Control, MemControl, VeilidControl, VeilidSettings},
+    data,
+    session::{self, fetch, FetchOptions, Provider},
+};
 
 #[derive(Parser)]
 #[command(name = "latens", version, about = "Latens: file sharing P2P difficile da monitorare")]
@@ -74,6 +74,14 @@ enum Cmd {
         #[command(flatten)]
         net: NetOpts,
     },
+    /// Avvia il nodo completo con interfaccia web (sui VPS: --headless)
+    App {
+        #[arg(long, default_value = "./latens-data")]
+        data: PathBuf,
+        /// Non aprire il browser
+        #[arg(long)]
+        headless: bool,
+    },
     /// Prova completa in un solo processo: relay locali, rete dei messaggi in memoria
     Demo {
         #[arg(long, default_value_t = 256)]
@@ -96,7 +104,7 @@ enum Cmd {
 async fn main() -> Result<()> {
     match Cli::parse().cmd {
         Cmd::Relay { bind, public_url } => {
-            let (_server, url) = data::spawn_relay(bind, public_url).await?;
+            let (_server, url) = data::spawn_relay(bind, public_url, None).await?;
             println!("relay attivo: {url}");
             tokio::signal::ctrl_c().await?;
         }
@@ -162,13 +170,14 @@ async fn main() -> Result<()> {
             let store = FsStore::load(net.data.join("blobs")).await?;
             let control = start_control(&net).await?;
             let opts = FetchOptions { max_sources, max_rounds: 5 };
-            let res = fetch(&control, &store, &net.relays, hash, &opts).await;
+            let res = fetch(&control, &store, &net.relays, hash, &opts, None).await;
             control.shutdown().await;
             let report = res?;
             store.blobs().export(hash, std::path::absolute(&out)?).await?;
             print_report(&report);
             println!("salvato in {}", out.display());
         }
+        Cmd::App { data, headless } => latens_node::app::run_blocking_web(data, headless).await?,
         Cmd::Demo { size_mb, relays, providers, interrupt_ms, kill_provider_ms } => {
             demo(size_mb, relays, providers, interrupt_ms, kill_provider_ms).await?
         }
@@ -237,7 +246,7 @@ async fn demo(
     let mut servers = Vec::new();
     let mut relays = Vec::new();
     for _ in 0..n_relays {
-        let (s, url) = data::spawn_relay(([127, 0, 0, 1], 0).into(), None).await?;
+        let (s, url) = data::spawn_relay(([127, 0, 0, 1], 0).into(), None, None).await?;
         relays.push(url.to_string());
         servers.push(s);
     }
@@ -306,12 +315,12 @@ async fn demo(
     if let Some(ms) = interrupt_ms {
         let first = tokio::time::timeout(
             std::time::Duration::from_millis(ms),
-            fetch(&control, &store_a, &relays, hash, &opts),
+            fetch(&control, &store_a, &relays, hash, &opts, None),
         )
         .await;
         println!("primo download interrotto dopo {ms} ms ({})", if first.is_err() { "a metà" } else { "già finito" });
     }
-    let report = fetch(&control, &store_a, &relays, hash, &opts).await?;
+    let report = fetch(&control, &store_a, &relays, hash, &opts, None).await?;
     let out = tmp.join("ricevuto.bin");
     store_a.blobs().export(hash, &out).await?;
     print_report(&report);

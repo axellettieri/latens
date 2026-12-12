@@ -7,9 +7,17 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/axellettieri/latens"
 publish = false
 
+[lib]
+name = "latens_node"
+path = "src/lib.rs"
+
 [[bin]]
 name = "latens"
 path = "src/main.rs"
+
+[[bin]]
+name = "latens-app"
+path = "src/bin/latens-app.rs"
 
 [dependencies]
 latens = { path = "../.." }
@@ -25,6 +33,15 @@ ed25519-dalek = "3"
 getrandom = "0.3"
 n0-future = "0.3"
 bao-tree = "0.17"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+axum = "0.8"
+igd-next = { version = "0.18", features = ["aio_tokio"] }
+open = "5"
+
+[target.'cfg(windows)'.dependencies]
+tray-icon = "0.28"
+tao = "0.38"
 
 [dev-dependencies]
 tempfile = "3"
