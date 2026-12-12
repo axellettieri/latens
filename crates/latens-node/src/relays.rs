@@ -284,6 +284,17 @@ struct BookState {
     last_refresh: Option<Instant>,
 }
 
+/// Indirizzo locale del relay ospitato da questo nodo, se `url` è il suo URL pubblico.
+fn own_local(url: &str) -> Option<SocketAddr> {
+    let relay: iroh::RelayUrl = url.parse().ok()?;
+    let dial = crate::data::dial_url(&relay);
+    if dial == relay {
+        return None;
+    }
+    let host = dial.host_str()?.parse::<IpAddr>().ok()?;
+    Some(SocketAddr::new(host, dial.port()?))
+}
+
 const RECHECK: Duration = Duration::from_secs(10 * 60);
 
 impl RelayBook {
@@ -329,7 +340,12 @@ impl RelayBook {
                 _ => {
                     checks.spawn(async move {
                         let ok = match public_socket(&url) {
-                            Ok(addr) => check_relay(addr).await.is_ok(),
+                            // Il nostro relay si controlla da localhost: dall'interno della rete
+                            // di casa l'IP pubblico può non essere raggiungibile (NAT loopback).
+                            Ok(addr) => match own_local(&url) {
+                                Some(local) => check_relay(local).await.is_ok(),
+                                None => check_relay(addr).await.is_ok(),
+                            },
                             Err(_) => false,
                         };
                         (url, ok)
