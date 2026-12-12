@@ -2648,6 +2648,7 @@ name = "latens-node"
 version = "0.0.1"
 dependencies = [
  "anyhow",
+ "bao-tree",
  "blake3",
  "clap",
  "ed25519-dalek",

@@ -16,14 +16,19 @@ Work in progress.
 | `crates/latens-node/` | `latens` binary: control plane on Veilid, data plane on iroh relays, iroh-blobs transfers |
 | `spikes/` | Phase 0 feasibility spikes — see [`spikes/README.md`](spikes/README.md) |
 
-## Usage (Phase 1)
+## Usage (Phase 2)
 
 ```text
-latens demo --size-mb 256                       # whole flow in one process, no network needed
+latens demo --size-mb 256 --providers 3         # whole flow in one process, no network needed
+latens demo --providers 3 --kill-provider-ms 800 # a provider disappears mid-transfer
+latens demo --providers 3 --interrupt-ms 1500    # download interrupted and resumed
 latens relay --bind 0.0.0.0:3340 --public-url http://HOST:3340
 latens share FILE --relays http://HOST:3340      # prints the hash, serves requests
-latens get HASH --out FILE --relays http://HOST:3340
+latens get HASH --out FILE --relays http://HOST:3340 [--max-sources 4]
 ```
+
+Downloads use up to `--max-sources` providers in parallel, each over its own randomly drawn relay,
+in 4 MiB pieces. Lost providers hand their pieces back; re-running `get` resumes from local pieces.
 
 All nodes must use the same relay list. Without `--network-key` the public Veilid network is used
 (testing only); with it, a private Latens network (`--bootstrap` to give its bootstrap nodes).

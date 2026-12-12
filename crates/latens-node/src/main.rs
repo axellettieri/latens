@@ -11,7 +11,7 @@ use clap::{Args, Parser, Subcommand};
 use iroh_blobs::{store::fs::FsStore, Hash};
 
 use control::{Control, MemControl, VeilidControl, VeilidSettings};
-use session::{fetch, Provider};
+use session::{fetch, FetchOptions, Provider};
 
 #[derive(Parser)]
 #[command(name = "latens", version, about = "Latens: file sharing P2P difficile da monitorare")]
@@ -58,6 +58,9 @@ enum Cmd {
         /// File di destinazione
         #[arg(long)]
         out: PathBuf,
+        /// Fornitori in parallelo al massimo
+        #[arg(long, default_value_t = 4)]
+        max_sources: usize,
         #[command(flatten)]
         net: NetOpts,
     },
@@ -65,8 +68,17 @@ enum Cmd {
     Demo {
         #[arg(long, default_value_t = 256)]
         size_mb: u64,
-        #[arg(long, default_value_t = 3)]
+        #[arg(long, default_value_t = 5)]
         relays: usize,
+        /// Quanti fornitori hanno il file
+        #[arg(long, default_value_t = 3)]
+        providers: usize,
+        /// Interrompe il primo download dopo questi millisecondi e poi lo riprende
+        #[arg(long)]
+        interrupt_ms: Option<u64>,
+        /// Spegne il primo fornitore dopo questi millisecondi dall'inizio del download
+        #[arg(long)]
+        kill_provider_ms: Option<u64>,
     },
 }
 
@@ -101,18 +113,21 @@ async fn main() -> Result<()> {
             }
             control.shutdown().await;
         }
-        Cmd::Get { hash, out, net } => {
+        Cmd::Get { hash, out, max_sources, net } => {
             let hash: Hash = hash.parse().context("hash non valido")?;
             let store = FsStore::load(net.data.join("blobs")).await?;
             let control = start_control(&net).await?;
-            let res = fetch(&control, &store, &net.relays, hash).await;
+            let opts = FetchOptions { max_sources, max_rounds: 5 };
+            let res = fetch(&control, &store, &net.relays, hash, &opts).await;
             control.shutdown().await;
             let report = res?;
             store.blobs().export(hash, std::path::absolute(&out)?).await?;
             print_report(&report);
             println!("salvato in {}", out.display());
         }
-        Cmd::Demo { size_mb, relays } => demo(size_mb, relays).await?,
+        Cmd::Demo { size_mb, relays, providers, interrupt_ms, kill_provider_ms } => {
+            demo(size_mb, relays, providers, interrupt_ms, kill_provider_ms).await?
+        }
     }
     Ok(())
 }
@@ -134,8 +149,13 @@ async fn start_control(net: &NetOpts) -> Result<Control> {
 
 fn print_report(r: &session::FetchReport) {
     let mib = r.bytes as f64 / 1048576.0;
-    let secs = r.transfer.as_secs_f64();
-    println!("trattativa: {:.2} s, relay: {}", r.negotiation.as_secs_f64(), r.relay);
+    let secs = r.transfer.as_secs_f64().max(1e-3);
+    if let Some(n) = r.first_negotiation {
+        println!("prima trattativa conclusa a {:.2} s", n.as_secs_f64());
+    }
+    if r.resumed_pieces > 0 {
+        println!("ripresi da locale {}/{} pezzi", r.resumed_pieces, r.total_pieces);
+    }
     println!(
         "trasferiti {:.1} MiB in {:.2} s = {:.1} MiB/s ({:.0} Mbit/s), verificati BLAKE3",
         mib,
@@ -143,12 +163,22 @@ fn print_report(r: &session::FetchReport) {
         mib / secs,
         r.bytes as f64 * 8.0 / 1e6 / secs
     );
+    for s in &r.sources {
+        let state = s.error.as_deref().map(|e| format!(" — interrotto: {e}")).unwrap_or_default();
+        println!("  {:>7.1} MiB da un fornitore via {}{state}", s.bytes as f64 / 1048576.0, s.relay);
+    }
 }
 
 /// Tutto il flusso in un processo: utile per sviluppo e test senza rete.
-async fn demo(size_mb: u64, n_relays: usize) -> Result<()> {
-    if n_relays == 0 {
-        bail!("serve almeno un relay");
+async fn demo(
+    size_mb: u64,
+    n_relays: usize,
+    n_providers: usize,
+    interrupt_ms: Option<u64>,
+    kill_provider_ms: Option<u64>,
+) -> Result<()> {
+    if n_relays == 0 || n_providers == 0 {
+        bail!("servono almeno un relay e un fornitore");
     }
     let tmp = std::env::temp_dir().join(format!("latens-demo-{}", std::process::id()));
     std::fs::create_dir_all(&tmp)?;
@@ -160,7 +190,7 @@ async fn demo(size_mb: u64, n_relays: usize) -> Result<()> {
         relays.push(url.to_string());
         servers.push(s);
     }
-    println!("relay locali: {}", relays.join(", "));
+    println!("relay locali: {}", relays.len());
 
     // File di prova pseudo-casuale (contenuto diverso a ogni esecuzione).
     let src = tmp.join("sorgente.bin");
@@ -177,23 +207,47 @@ async fn demo(size_mb: u64, n_relays: usize) -> Result<()> {
     }
 
     let control = Control::Mem(MemControl::default());
-    let store_b = FsStore::load(tmp.join("b")).await?;
-    let tag = store_b.blobs().add_path(&src).await?;
-    println!("file di prova: {size_mb} MiB, hash {}", tag.hash.to_hex());
-
-    let provider = Arc::new(Provider {
-        control: control.clone(),
-        store: (*store_b).clone(),
-        relays: relays.clone(),
-        hash: tag.hash,
-        size: size_mb << 20,
-    });
-    tokio::spawn(provider.serve());
+    let mut hash = None;
+    let mut first_store = None;
+    for i in 0..n_providers {
+        let store = FsStore::load(tmp.join(format!("b{i}"))).await?;
+        if i == 0 {
+            first_store = Some((*store).clone());
+        }
+        let tag = store.blobs().add_path(&src).await?;
+        hash = Some(tag.hash);
+        let provider = Arc::new(Provider {
+            control: control.clone(),
+            store: (*store).clone(),
+            relays: relays.clone(),
+            hash: tag.hash,
+            size: size_mb << 20,
+        });
+        tokio::spawn(provider.serve());
+    }
+    let hash = hash.expect("almeno un fornitore");
+    println!("file di prova: {size_mb} MiB su {n_providers} fornitori, hash {}", hash.to_hex());
 
     let store_a = FsStore::load(tmp.join("a")).await?;
-    let report = fetch(&control, &store_a, &relays, tag.hash).await?;
+    let opts = FetchOptions { max_sources: 4, max_rounds: 3 };
+    if let (Some(ms), Some(victim)) = (kill_provider_ms, first_store) {
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+            println!("--- spengo il primo fornitore ---");
+            victim.shutdown().await.ok();
+        });
+    }
+    if let Some(ms) = interrupt_ms {
+        let first = tokio::time::timeout(
+            std::time::Duration::from_millis(ms),
+            fetch(&control, &store_a, &relays, hash, &opts),
+        )
+        .await;
+        println!("primo download interrotto dopo {ms} ms ({})", if first.is_err() { "a metà" } else { "già finito" });
+    }
+    let report = fetch(&control, &store_a, &relays, hash, &opts).await?;
     let out = tmp.join("ricevuto.bin");
-    store_a.blobs().export(tag.hash, &out).await?;
+    store_a.blobs().export(hash, &out).await?;
     print_report(&report);
 
     let same = blake3::hash(&std::fs::read(&src)?) == blake3::hash(&std::fs::read(&out)?);
