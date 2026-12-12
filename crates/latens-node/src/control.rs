@@ -76,6 +76,25 @@ impl Control {
         }
     }
 
+    /// Legge tutte le caselle di un record condiviso (proprietario derivato da `owner_seed`).
+    pub async fn read_slots(&self, owner_seed: &Bytes32, slots: u16) -> Result<Vec<Option<Vec<u8>>>> {
+        match self {
+            Control::Mem(c) => Ok(c.read_slots(owner_seed, slots)),
+            Control::Veilid(c) => c.read_slots(owner_seed, slots).await,
+        }
+    }
+
+    /// Scrive una casella di un record condiviso.
+    pub async fn write_slot(&self, owner_seed: &Bytes32, slots: u16, idx: u16, data: Vec<u8>) -> Result<()> {
+        match self {
+            Control::Mem(c) => {
+                c.write_slot(owner_seed, slots, idx, data);
+                Ok(())
+            }
+            Control::Veilid(c) => c.write_slot(owner_seed, slots, idx, data).await,
+        }
+    }
+
     pub async fn shutdown(self) {
         if let Control::Veilid(c) = self {
             c.api.shutdown().await;
@@ -103,6 +122,7 @@ struct MemState {
     routes: HashMap<Vec<u8>, mpsc::Sender<IncomingCall>>,
     tables: HashMap<Bytes32, Vec<Vec<u8>>>,
     watchers: HashMap<Bytes32, Vec<mpsc::Sender<Vec<u8>>>>,
+    shared: HashMap<Bytes32, Vec<Option<Vec<u8>>>>,
 }
 
 impl MemControl {
@@ -134,6 +154,19 @@ impl MemControl {
         st.tables.entry(*file_hash).or_default().push(sealed.clone());
         if let Some(ws) = st.watchers.get_mut(file_hash) {
             ws.retain(|w| w.try_send(sealed.clone()).is_ok());
+        }
+    }
+
+    fn read_slots(&self, owner_seed: &Bytes32, slots: u16) -> Vec<Option<Vec<u8>>> {
+        let st = self.inner.lock().unwrap();
+        st.shared.get(owner_seed).cloned().unwrap_or_else(|| vec![None; slots as usize])
+    }
+
+    fn write_slot(&self, owner_seed: &Bytes32, slots: u16, idx: u16, data: Vec<u8>) {
+        let mut st = self.inner.lock().unwrap();
+        let rec = st.shared.entry(*owner_seed).or_insert_with(|| vec![None; slots as usize]);
+        if let Some(slot) = rec.get_mut(idx as usize) {
+            *slot = Some(data);
         }
     }
 
@@ -291,15 +324,19 @@ impl VeilidControl {
     /// Apre (o crea, se non esiste) il record DHT condiviso che fa da Tabella 2 per un file.
     /// Proprietario e posizione derivano dall'hash del file: chiunque lo conosca trova la stessa tabella.
     async fn open_table(&self, file_hash: &Bytes32) -> Result<RecordKey> {
-        let keys = table_keys(file_hash);
-        let signing = ed25519_dalek::SigningKey::from_bytes(&keys.owner_seed);
+        self.open_shared(&table_keys(file_hash).owner_seed, REQUEST_SLOTS).await
+    }
+
+    /// Apre (o crea) un record condiviso il cui proprietario è derivato da un seme noto
+    /// a chi deve usarlo. Il contenuto lo cifriamo noi, quindi niente cifratura Veilid.
+    async fn open_shared(&self, owner_seed: &Bytes32, slots: u16) -> Result<RecordKey> {
+        let signing = ed25519_dalek::SigningKey::from_bytes(owner_seed);
         let public = signing.verifying_key().to_bytes();
         let owner = KeyPair::new(
             CRYPTO_KIND_VLD0,
-            BareKeyPair::new(BarePublicKey::new(&public), BareSecretKey::new(&keys.owner_seed)),
+            BareKeyPair::new(BarePublicKey::new(&public), BareSecretKey::new(owner_seed)),
         );
-        let schema = DHTSchema::dflt(REQUEST_SLOTS).map_err(|e| anyhow!("{e}"))?;
-        // Chiave senza cifratura Veilid: il contenuto lo cifriamo noi con la chiave derivata dall'hash.
+        let schema = DHTSchema::dflt(slots).map_err(|e| anyhow!("{e}"))?;
         let key = self
             .api
             .get_dht_record_key(schema.clone(), PublicKey::new(CRYPTO_KIND_VLD0, BarePublicKey::new(&public)), None)
@@ -310,19 +347,55 @@ impl VeilidControl {
             match self.rc.open_dht_record(key.clone(), Some(owner.clone()), None).await {
                 Ok(_) => return Ok(key),
                 Err(VeilidAPIError::KeyNotFound { .. }) => {
-                    // Prima richiesta in assoluto per questo file: creiamo noi il record.
+                    // Primo uso in assoluto di questo record: lo creiamo noi.
                     match self.rc.create_dht_record(CRYPTO_KIND_VLD0, schema.clone(), Some(owner.clone())).await {
                         Ok(desc) => {
                             let _ = self.rc.close_dht_record(desc.key()).await;
                         }
-                        Err(e) => tracing_note(&format!("creazione tabella: {e}")),
+                        Err(e) => tracing_note(&format!("creazione record: {e}")),
                     }
                 }
                 Err(VeilidAPIError::TryAgain { .. }) => tokio::time::sleep(Duration::from_secs(2)).await,
-                Err(e) => bail!("apertura tabella: {e}"),
+                Err(e) => bail!("apertura record: {e}"),
             }
         }
-        bail!("tabella non disponibile dopo 60 s")
+        bail!("record non disponibile dopo 60 s")
+    }
+
+    async fn read_slots(&self, owner_seed: &Bytes32, slots: u16) -> Result<Vec<Option<Vec<u8>>>> {
+        let key = self.open_shared(owner_seed, slots).await?;
+        // Un giro per sapere quali caselle esistono in rete, poi le leggiamo in parallelo.
+        let present: Vec<u32> = match self.rc.inspect_dht_record(key.clone(), None, DHTReportScope::SyncGet).await {
+            Ok(report) => report
+                .network_seqs()
+                .iter()
+                .enumerate()
+                .filter(|(_, seq)| Option::<u32>::from(**seq).is_some())
+                .map(|(i, _)| i as u32)
+                .collect(),
+            Err(_) => (0..slots as u32).collect(),
+        };
+        let mut reads = tokio::task::JoinSet::new();
+        for subkey in present {
+            let (rc, key) = (self.rc.clone(), key.clone());
+            reads.spawn(async move { (subkey, rc.get_dht_value(key, subkey, true).await) });
+        }
+        let mut out = vec![None; slots as usize];
+        while let Some(res) = reads.join_next().await {
+            if let Ok((i, Ok(Some(v)))) = res {
+                out[i as usize] = Some(v.data().to_vec());
+            }
+        }
+        Ok(out)
+    }
+
+    async fn write_slot(&self, owner_seed: &Bytes32, slots: u16, idx: u16, data: Vec<u8>) -> Result<()> {
+        let key = self.open_shared(owner_seed, slots).await?;
+        self.rc
+            .set_dht_value(key, idx as u32, data, None)
+            .await
+            .map_err(|e| anyhow!("scrittura record: {e}"))?;
+        Ok(())
     }
 
     async fn publish_request(&self, file_hash: &Bytes32, sealed: Vec<u8>) -> Result<()> {
