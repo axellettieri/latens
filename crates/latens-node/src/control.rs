@@ -58,13 +58,23 @@ impl Control {
         }
     }
 
-    pub async fn publish_request(&self, file_hash: &Bytes32, sealed: Vec<u8>) -> Result<()> {
+    /// Pubblica una richiesta in una casella a caso della Tabella 2; restituisce la casella
+    /// (se la tabella ne ha) per poterla togliere con [`Control::clear_request`].
+    pub async fn publish_request(&self, file_hash: &Bytes32, sealed: Vec<u8>) -> Result<Option<u16>> {
         match self {
             Control::Mem(c) => {
                 c.publish(file_hash, sealed);
-                Ok(())
+                Ok(None)
             }
-            Control::Veilid(c) => c.publish_request(file_hash, sealed).await,
+            Control::Veilid(c) => c.publish_request(file_hash, sealed).await.map(Some),
+        }
+    }
+
+    /// Sovrascrive la casella di una richiesta con byte casuali, che i fornitori scartano.
+    pub async fn clear_request(&self, file_hash: &Bytes32, slot: u16) -> Result<()> {
+        match self {
+            Control::Mem(_) => Ok(()),
+            Control::Veilid(c) => c.clear_request(file_hash, slot).await,
         }
     }
 
@@ -189,8 +199,11 @@ impl MemControl {
 pub struct VeilidSettings {
     /// Chiave della rete privata di Latens. `None` = rete Veilid pubblica (solo per prove).
     pub network_key: Option<String>,
-    /// Nodi di bootstrap. Vuoto = quelli di default di Veilid.
+    /// Nodi di bootstrap, es. `udp://217.160.210.204:5150`. Vuoto = quelli di default di Veilid.
     pub bootstrap: Vec<String>,
+    /// Porta fissa UDP/TCP del nodo Veilid. Serve a chi fa da bootstrap della rete privata
+    /// (gli altri la usano nel proprio `bootstrap`); `None` = scelta automatica.
+    pub listen_port: Option<u16>,
 }
 
 #[derive(Clone)]
@@ -226,11 +239,21 @@ impl VeilidControl {
         // Chiavi del nodo su file nella cartella dati (funziona anche su VPS senza portachiavi).
         config.protected_store.always_use_insecure_storage = true;
         config.protected_store.allow_insecure_fallback = true;
-        if let Some(k) = settings.network_key {
+        if let Some(k) = settings.network_key.clone() {
             config.network.network_key_password = Some(k);
         }
+        let private = settings.network_key.is_some();
         if !settings.bootstrap.is_empty() {
             config.network.routing_table.bootstrap = settings.bootstrap;
+            if private {
+                // Rete privata: i record di bootstrap non sono firmati dalla Veilid Foundation.
+                config.network.routing_table.bootstrap_keys = Vec::new();
+            }
+        }
+        if let Some(port) = settings.listen_port {
+            config.network.protocol.udp.listen_address = format!(":{port}");
+            config.network.protocol.tcp.listen_address = format!(":{port}");
+            config.network.routing_table.serve_direct_bootstrap = true;
         }
 
         let api = api_startup(callback, config).await.map_err(|e| anyhow!("avvio Veilid: {e}"))?;
@@ -398,13 +421,22 @@ impl VeilidControl {
         Ok(())
     }
 
-    async fn publish_request(&self, file_hash: &Bytes32, sealed: Vec<u8>) -> Result<()> {
+    async fn publish_request(&self, file_hash: &Bytes32, sealed: Vec<u8>) -> Result<u16> {
         let key = self.open_table(file_hash).await?;
         let slot = u16::from_le_bytes(random::<2>()) % REQUEST_SLOTS;
         self.rc
             .set_dht_value(key, slot as u32, sealed, None)
             .await
             .map_err(|e| anyhow!("pubblicazione richiesta: {e}"))?;
+        Ok(slot)
+    }
+
+    async fn clear_request(&self, file_hash: &Bytes32, slot: u16) -> Result<()> {
+        let key = self.open_table(file_hash).await?;
+        self.rc
+            .set_dht_value(key, slot as u32, random::<16>().to_vec(), None)
+            .await
+            .map_err(|e| anyhow!("rimozione richiesta: {e}"))?;
         Ok(())
     }
 

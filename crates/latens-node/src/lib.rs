@@ -6,6 +6,7 @@ pub mod catalog;
 pub mod config;
 pub mod control;
 pub mod data;
+pub mod relays;
 pub mod session;
 pub mod upnp;
 pub mod web;

@@ -11,7 +11,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::proto::Bytes32;
 
-pub const CATALOG_VERSION: u8 = 1;
+pub const CATALOG_VERSION: u8 = 2;
+
+/// Voci dello stesso pseudonimo considerate al massimo in un record: oltre è spam.
+pub const MAX_PER_PUBLISHER: usize = 4;
 
 /// Caselle del record di una parola chiave: voci per parola, le più vecchie vengono rimpiazzate.
 pub const CATALOG_SLOTS: u16 = 64;
@@ -35,6 +38,8 @@ pub struct CatalogEntry {
     pub created: u64,
     /// Chiave pubblica Ed25519 dello pseudonimo che pubblica.
     pub publisher: Bytes32,
+    /// Proof-of-work dello pseudonimo (vedi [`crate::pow`]).
+    pub id_pow: u64,
     /// Firma Ed25519 di [`CatalogEntry::signing_bytes`].
     pub signature: Vec<u8>,
 }
@@ -50,8 +55,9 @@ impl CatalogEntry {
             &self.keywords,
             self.created,
             &self.publisher,
+            self.id_pow,
         );
-        let mut out = b"latens v1 catalog entry".to_vec();
+        let mut out = b"latens v2 catalog entry".to_vec();
         out.extend(postcard::to_allocvec(&unsigned).expect("serializzazione in memoria"));
         out
     }
@@ -145,6 +151,7 @@ mod tests {
             keywords: vec!["prova".into()],
             created: 1,
             publisher: [2; 32],
+                id_pow: 0,
             signature: vec![],
         };
         let mut f = e.clone();

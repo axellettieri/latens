@@ -90,6 +90,8 @@ struct StatusView {
     pseudonym: String,
     reach: Option<crate::upnp::Reachability>,
     relay: crate::app::RelayState,
+    relays_known: usize,
+    relays_directory: usize,
     shares: usize,
     downloads_active: usize,
     warnings: Vec<String>,
@@ -99,8 +101,9 @@ async fn status(State(ctx): State<Ctx>) -> Json<StatusView> {
     let app = &ctx.app;
     let cfg = app.config.lock().unwrap().clone();
     let mut warnings = Vec::new();
-    if cfg.relays.is_empty() {
-        warnings.push("Nessun relay configurato: aggiungine almeno uno nelle impostazioni, altrimenti non si scarica né si condivide.".into());
+    let relays_known = app.relays.current().len();
+    if relays_known == 0 {
+        warnings.push("Nessun relay noto: attendi la directory della rete o aggiungi un relay di partenza nelle impostazioni.".into());
     }
     if cfg.network_key.is_none() {
         warnings.push("Rete Veilid pubblica: va bene per le prove, per l'uso reale imposta la chiave della rete Latens.".into());
@@ -119,6 +122,8 @@ async fn status(State(ctx): State<Ctx>) -> Json<StatusView> {
         pseudonym: app.pseudonym(),
         reach: app.reach.lock().unwrap().clone(),
         relay: app.relay.lock().unwrap().clone(),
+        relays_known,
+        relays_directory: app.relays.directory_len(),
         shares: app.shares.lock().unwrap().len(),
         downloads_active,
         warnings,
@@ -181,6 +186,7 @@ async fn get_config(State(ctx): State<Ctx>) -> Json<Config> {
 async fn set_config(State(ctx): State<Ctx>, Json(mut cfg): Json<Config>) -> Result<Json<Config>, (StatusCode, String)> {
     cfg.sanitize();
     cfg.save(&ctx.app.data_dir).map_err(err)?;
+    ctx.app.relays.set_configured(&cfg.relays);
     *ctx.app.config.lock().unwrap() = cfg.clone();
     ctx.app.rescan_now();
     Ok(Json(cfg))

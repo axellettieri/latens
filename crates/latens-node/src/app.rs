@@ -25,6 +25,7 @@ use crate::{
     config::Config,
     control::{Control, VeilidControl, VeilidSettings},
     data,
+    relays::{self, PowIdentity, RelayBook},
     session::{fetch, hex, FetchOptions, Progress, Provider},
     upnp::{self, Reachability},
 };
@@ -33,8 +34,12 @@ use crate::{
 const RESCAN_EVERY: Duration = Duration::from_secs(10 * 60);
 /// Ogni quanto si riannunciano i file nel catalogo.
 const REANNOUNCE_EVERY: Duration = Duration::from_secs(6 * 3600);
-/// Ogni quanto si rinnova la porta sul router (il lease UPnP dura 2 ore).
-const UPNP_RENEW_EVERY: Duration = Duration::from_secs(3600);
+/// Ogni quanto si ricontrollano router, indirizzo pubblico e relay (il lease UPnP dura 2 ore).
+const REACH_EVERY: Duration = Duration::from_secs(5 * 60);
+/// Ogni quanto si rilegge la directory dei relay.
+const DIRECTORY_REFRESH_EVERY: Duration = Duration::from_secs(5 * 60);
+/// Una verifica di raggiungibilità riuscita vale per questo tempo (o finché l'URL non cambia).
+const PROBE_VALID_FOR: Duration = Duration::from_secs(30 * 60);
 
 fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
@@ -112,7 +117,9 @@ pub struct App {
     pub downloads: Mutex<Vec<Download>>,
     pub reach: Mutex<Option<Reachability>>,
     pub relay: Mutex<RelayState>,
-    relay_server: Mutex<Option<iroh_relay::server::Server>>,
+    relay_server: Mutex<Option<(iroh_relay::server::Server, String)>>,
+    /// Relay noti: configurazione più directory della rete.
+    pub relays: Arc<RelayBook>,
 }
 
 impl App {
@@ -121,7 +128,9 @@ impl App {
         let config = Config::load_or_default(&data_dir)?;
         config.save(&data_dir)?;
         let fs = FsStore::load(data_dir.join("blobs")).await?;
-        let identity = Arc::new(Identity::load_or_create(&data_dir)?);
+        let data_dir2 = data_dir.clone();
+        let identity = Arc::new(tokio::task::spawn_blocking(move || Identity::load_or_create(&data_dir2)).await??);
+        let relays = RelayBook::new(config.relays.clone());
         let app = Arc::new(App {
             data_dir,
             config: Mutex::new(config),
@@ -136,6 +145,7 @@ impl App {
             reach: Mutex::new(None),
             relay: Mutex::new(RelayState { note: "verifica della raggiungibilità...".into(), ..Default::default() }),
             relay_server: Mutex::new(None),
+            relays,
         });
 
         tokio::spawn(app.clone().connect());
@@ -154,9 +164,11 @@ impl App {
             (c.network_key.clone(), c.bootstrap.clone())
         };
         let public = network_key.is_none();
-        match VeilidControl::start(&self.data_dir.join("veilid"), VeilidSettings { network_key, bootstrap }).await {
+        match VeilidControl::start(&self.data_dir.join("veilid"), VeilidSettings { network_key, bootstrap, listen_port: None }).await {
             Ok(c) => {
-                let _ = self.control.set(Control::Veilid(c));
+                let control = Control::Veilid(c);
+                self.relays.spawn_refresh(control.clone(), DIRECTORY_REFRESH_EVERY);
+                let _ = self.control.set(control);
                 *self.net_status.lock().unwrap() = if public {
                     "pronta (rete Veilid pubblica: solo per prove)".into()
                 } else {
@@ -172,47 +184,121 @@ impl App {
     // Raggiungibilità e relay integrato
     // -----------------------------------------------------------------------
 
+    /// Ogni 5 minuti: porta sul router, indirizzo pubblico attuale, relay integrato.
+    /// Se l'indirizzo cambia (IP dinamico) il relay riparte con il nuovo URL, viene
+    /// riverificato da altri relay della rete e riannunciato nella directory.
     async fn reachability_loop(self: Arc<Self>) {
+        let dir = self.data_dir.clone();
+        let relay_id = match tokio::task::spawn_blocking(move || PowIdentity::load_or_create(&dir, "relay")).await {
+            Ok(Ok(id)) => id,
+            Ok(Err(e)) => return self.set_relay(false, None, format!("identità del relay non disponibile: {e:#}")),
+            Err(e) => return self.set_relay(false, None, format!("identità del relay non disponibile: {e}")),
+        };
+        let mut probe_route: Option<Vec<u8>> = None;
+        let mut verified: Option<(String, std::time::Instant)> = None;
+        let mut announced: Option<(String, std::time::Instant)> = None;
         loop {
             let (port, limit, manual_url) = {
                 let c = self.config.lock().unwrap();
                 (c.relay_port, c.relay_limit_mbit, c.relay_public_url.clone())
             };
             let r = upnp::check_and_map(port).await;
-            let public_url = manual_url.or_else(|| match (r.status, r.external_ipv4) {
-                (upnp::Status::Verde, Some(ip)) => Some(format!("http://{ip}:{port}")),
-                _ => None,
-            });
+            let candidate = manual_url
+                .clone()
+                .map(|u| latens::directory::canonical(&u))
+                .or_else(|| r.external_ipv4.map(|ip| format!("http://{ip}:{port}")))
+                // Un indirizzo privato o CGNAT non è raggiungibile da fuori: inutile provarci.
+                .filter(|u| relays::public_socket(u).is_ok());
+            let mapped = r.upnp_mapped;
             *self.reach.lock().unwrap() = Some(r);
 
-            let running = self.relay_server.lock().unwrap().is_some();
-            if !running {
-                if let Some(url) = public_url {
-                    let bps = limit.saturating_mul(1_000_000 / 8);
-                    match data::spawn_relay(([0, 0, 0, 0], port).into(), Some(url.clone()), Some(bps)).await {
-                        Ok((server, url)) => {
-                            *self.relay_server.lock().unwrap() = Some(server);
-                            *self.relay.lock().unwrap() = RelayState {
-                                running: true,
-                                url: Some(url.to_string()),
-                                note: format!("relay attivo, massimo {limit} Mbit/s per client"),
-                            };
-                        }
-                        Err(e) => {
-                            *self.relay.lock().unwrap() =
-                                RelayState { running: false, url: None, note: format!("relay non avviato: {e:#}") };
-                        }
-                    }
-                } else {
-                    *self.relay.lock().unwrap() = RelayState {
-                        running: false,
-                        url: None,
-                        note: "nessun ingresso dall'esterno: il nodo partecipa solo alla rete dei messaggi".into(),
-                    };
-                }
+            let Some(url) = candidate else {
+                self.stop_relay().await;
+                self.set_relay(false, None, "nessun indirizzo pubblico noto: il nodo partecipa solo alla rete dei messaggi".into());
+                tokio::time::sleep(REACH_EVERY).await;
+                continue;
+            };
+
+            // Relay integrato in ascolto con l'URL attuale (riparte se l'IP è cambiato).
+            if let Err(e) = self.ensure_relay(port, limit, &url).await {
+                self.set_relay(false, None, format!("relay non avviato: {e:#}"));
+                tokio::time::sleep(REACH_EVERY).await;
+                continue;
             }
-            tokio::time::sleep(UPNP_RENEW_EVERY).await;
+
+            let Some(control) = self.control.get().cloned() else {
+                self.set_relay(true, Some(url), "relay in ascolto, in attesa della rete dei messaggi".into());
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                continue;
+            };
+
+            // Raggiungibile dall'esterno? Lo dicono altri relay, provando a collegarsi.
+            let still_valid = verified.as_ref().is_some_and(|(u, t)| *u == url && t.elapsed() < PROBE_VALID_FOR);
+            let reachable = if still_valid {
+                true
+            } else {
+                let dir = relays::read_directory(&control).await.unwrap_or_default();
+                match relays::probe_from_network(&control, &url, &dir, &relay_id.public()).await {
+                    Some(ok) => ok,
+                    // Nessun altro relay può verificare (rete appena nata): ci fidiamo della
+                    // porta aperta a mano o dal router.
+                    None => manual_url.is_some() || mapped,
+                }
+            };
+
+            if reachable {
+                verified = Some((url.clone(), std::time::Instant::now()));
+                if probe_route.is_none() {
+                    probe_route = relays::serve_probes(&control).await.ok();
+                }
+                let due = announced.as_ref().is_none_or(|(u, t)| {
+                    *u != url || t.elapsed().as_secs() >= latens::directory::ANNOUNCE_EVERY_SECS
+                });
+                if due {
+                    match relays::announce(&control, &relay_id, &url, limit, probe_route.clone().unwrap_or_default()).await {
+                        Ok(()) => announced = Some((url.clone(), std::time::Instant::now())),
+                        Err(e) => println!("annuncio del relay fallito: {e:#}"),
+                    }
+                }
+                let note = match &announced {
+                    Some((u, _)) if *u == url => format!("relay raggiungibile e annunciato nella rete, massimo {limit} Mbit/s per client"),
+                    _ => "relay raggiungibile, annuncio non ancora riuscito".into(),
+                };
+                self.set_relay(true, Some(url), note);
+            } else {
+                verified = None;
+                self.set_relay(
+                    true,
+                    Some(url),
+                    "relay in ascolto ma non raggiungibile dall'esterno: apri la porta sul router (vedi Stato)".into(),
+                );
+            }
+            tokio::time::sleep(if reachable { REACH_EVERY } else { Duration::from_secs(60) }).await;
         }
+    }
+
+    fn set_relay(&self, running: bool, url: Option<String>, note: String) {
+        *self.relay.lock().unwrap() = RelayState { running, url, note };
+    }
+
+    async fn stop_relay(&self) {
+        let old = self.relay_server.lock().unwrap().take();
+        if let Some((server, _)) = old {
+            server.shutdown().await.ok();
+        }
+    }
+
+    /// Avvia il relay integrato, o lo riavvia se il suo URL pubblico è cambiato.
+    async fn ensure_relay(&self, port: u16, limit_mbit: u32, url: &str) -> Result<()> {
+        let same = self.relay_server.lock().unwrap().as_ref().is_some_and(|(_, u)| u == url);
+        if same {
+            return Ok(());
+        }
+        self.stop_relay().await;
+        let bps = limit_mbit.saturating_mul(1_000_000 / 8);
+        let (server, _) = data::spawn_relay(([0, 0, 0, 0], port).into(), Some(url.to_string()), Some(bps)).await?;
+        *self.relay_server.lock().unwrap() = Some((server, url.to_string()));
+        Ok(())
     }
 
     // -----------------------------------------------------------------------
@@ -282,7 +368,7 @@ impl App {
                 }
                 tokio::time::sleep(Duration::from_millis(500)).await;
             };
-            let relays = me.config.lock().unwrap().relays.clone();
+            let relays = me.relays.clone();
             let provider = Arc::new(Provider { control: control.clone(), store: me.store.clone(), relays, hash, size });
             tokio::spawn(provider.serve());
             let identity = me.identity.clone();
@@ -327,14 +413,18 @@ impl App {
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
         };
-        let (relays, max_sources, folder) = {
+        let (max_sources, folder) = {
             let c = self.config.lock().unwrap();
-            (c.relays.clone(), c.max_sources, c.download_folder.clone())
+            (c.max_sources, c.download_folder.clone())
         };
+        let relays = self.relays.clone();
         let progress = self.set_state(hash, DlState::Cerca, None);
         let opts = FetchOptions { max_sources, max_rounds: 5 };
         let result: Result<PathBuf> = async {
-            anyhow::ensure!(!relays.is_empty(), "nessun relay configurato nelle impostazioni");
+            anyhow::ensure!(
+                !relays.current().is_empty(),
+                "nessun relay noto: aggiungine uno nelle impostazioni o attendi la directory della rete"
+            );
             let me = self.clone();
             let watcher = tokio::spawn(async move {
                 // Passa a "scarica" appena arriva la prima fonte.

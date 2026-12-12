@@ -32,7 +32,15 @@ pub async fn spawn_relay(
         None => format!("http://{local}").parse()?,
     };
     let mut relay = RelayConfig::from_http_listener(listener)?;
-    relay.relay_urls = Some(RelayUrls::new([url.clone()])?);
+    // Il relay accetta sia l'URL pubblico sia quello locale: il nodo che lo ospita ci si
+    // collega da localhost, senza dipendere dal NAT loopback del router.
+    let local: RelayUrl = format!("http://127.0.0.1:{}", local.port()).parse()?;
+    if local != url {
+        relay.relay_urls = Some(RelayUrls::new([url.clone(), local.clone()])?);
+        set_local_alias(Some((url.clone(), local)));
+    } else {
+        relay.relay_urls = Some(RelayUrls::new([url.clone()])?);
+    }
     if let Some(bps) = limit_bytes_per_sec.and_then(std::num::NonZeroU32::new) {
         let mut rate = iroh_relay::server::ClientRateLimit::new(bps);
         rate.max_burst_bytes = std::num::NonZeroU32::new(bps.get().saturating_mul(2));
@@ -44,9 +52,25 @@ pub async fn spawn_relay(
     Ok((server, url))
 }
 
+static LOCAL_ALIAS: Mutex<Option<(RelayUrl, RelayUrl)>> = Mutex::new(None);
+
+/// Registra (o toglie) l'URL locale del relay ospitato da questo nodo.
+pub fn set_local_alias(alias: Option<(RelayUrl, RelayUrl)>) {
+    *LOCAL_ALIAS.lock().unwrap() = alias;
+}
+
+/// URL da comporre davvero per raggiungere `relay`: quello locale se il relay è il nostro.
+pub fn dial_url(relay: &RelayUrl) -> RelayUrl {
+    match &*LOCAL_ALIAS.lock().unwrap() {
+        Some((public, local)) if public == relay => local.clone(),
+        _ => relay.clone(),
+    }
+}
+
 /// Endpoint che comunica SOLO tramite il relay indicato: nessun socket diretto,
 /// nessun relay di terzi, nessun indirizzo IP pubblicato. Chiave effimera passata dal chiamante.
 pub async fn relay_only_endpoint(secret: SecretKey, relay: RelayUrl, alpns: Vec<Vec<u8>>) -> Result<Endpoint> {
+    let relay = dial_url(&relay);
     let ep = Endpoint::builder(presets::Minimal)
         .secret_key(secret)
         .relay_mode(RelayMode::Custom(RelayMap::from(relay)))

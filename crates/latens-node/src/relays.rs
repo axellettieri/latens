@@ -1,0 +1,431 @@
+//! Directory dei relay lato nodo: annunci, verifiche di raggiungibilità e la rubrica
+//! dei relay da usare nelle trattative.
+
+use std::{
+    collections::HashMap,
+    net::{IpAddr, SocketAddr},
+    path::Path,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::{anyhow, bail, Context, Result};
+use ed25519_dalek::{Signer, SigningKey, Verifier, VerifyingKey};
+use latens::{
+    directory::{
+        canonical, directory_keys, normalize_relays, ProbeCall, ProbeReply, RelayAnnounce, ANNOUNCE_MAX_AGE_SECS,
+        DIRECTORY_SLOTS, DIRECTORY_VERSION, MAX_RELAYS,
+    },
+    pow::{find_id_pow, id_pow_ok, ID_POW_BITS},
+    proto::{decode, encode, open, seal, Bytes32},
+};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+use crate::control::{Control, IncomingCall};
+
+fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+fn random24() -> [u8; 24] {
+    let mut b = [0u8; 24];
+    getrandom::fill(&mut b).expect("generatore casuale del sistema");
+    b
+}
+
+// ---------------------------------------------------------------------------
+// Identità con proof-of-work
+// ---------------------------------------------------------------------------
+
+/// Chiave Ed25519 salvata su file, con il suo proof-of-work.
+/// Il nodo ne ha due distinte: lo pseudonimo del catalogo e l'identità di relay,
+/// così l'IP pubblico di un relay non si collega ai file che quel nodo condivide.
+pub struct PowIdentity {
+    pub(crate) key: SigningKey,
+    pub pow: u64,
+}
+
+impl PowIdentity {
+    /// Carica `<nome>.key` (e `<nome>.pow`) dalla cartella, o li crea. Il primo calcolo
+    /// del proof-of-work richiede qualche secondo.
+    pub fn load_or_create(data_dir: &Path, name: &str) -> Result<Self> {
+        std::fs::create_dir_all(data_dir)?;
+        let path = data_dir.join(format!("{name}.key"));
+        let seed: [u8; 32] = match std::fs::read(&path) {
+            Ok(b) => b.try_into().map_err(|_| anyhow!("{} danneggiato", path.display()))?,
+            Err(_) => {
+                let seed = crate::data::random32();
+                std::fs::write(&path, seed).with_context(|| format!("scrittura {}", path.display()))?;
+                seed
+            }
+        };
+        let key = SigningKey::from_bytes(&seed);
+        let public = key.verifying_key().to_bytes();
+        let pow_path = data_dir.join(format!("{name}.pow"));
+        let cached = std::fs::read(&pow_path)
+            .ok()
+            .and_then(|b| <[u8; 8]>::try_from(b).ok())
+            .map(u64::from_le_bytes)
+            .filter(|n| id_pow_ok(&public, *n, ID_POW_BITS));
+        let pow = match cached {
+            Some(n) => n,
+            None => {
+                let n = find_id_pow(&public, ID_POW_BITS);
+                std::fs::write(&pow_path, n.to_le_bytes()).ok();
+                n
+            }
+        };
+        Ok(Self { key, pow })
+    }
+
+    pub fn public(&self) -> Bytes32 {
+        self.key.verifying_key().to_bytes()
+    }
+
+    pub fn sign(&self, msg: &[u8]) -> Vec<u8> {
+        self.key.sign(msg).to_bytes().to_vec()
+    }
+}
+
+pub fn verify(public: &Bytes32, msg: &[u8], signature: &[u8]) -> bool {
+    let Ok(vk) = VerifyingKey::from_bytes(public) else { return false };
+    let Ok(sig) = ed25519_dalek::Signature::from_slice(signature) else { return false };
+    vk.verify(msg, &sig).is_ok()
+}
+
+// ---------------------------------------------------------------------------
+// Directory nella DHT
+// ---------------------------------------------------------------------------
+
+fn read_announce(seal_key: &Bytes32, data: &[u8], t: u64) -> Option<RelayAnnounce> {
+    let a: RelayAnnounce = decode(&open(seal_key, data)?)?;
+    if a.version != DIRECTORY_VERSION || t.saturating_sub(a.created) > ANNOUNCE_MAX_AGE_SECS {
+        return None;
+    }
+    if !id_pow_ok(&a.node, a.id_pow, ID_POW_BITS) || !verify(&a.node, &a.signing_bytes(), &a.signature) {
+        return None;
+    }
+    public_socket(&a.url).ok()?;
+    Some(a)
+}
+
+/// Annunci validi presenti nella directory: uno per URL (il più recente).
+pub async fn read_directory(control: &Control) -> Result<Vec<RelayAnnounce>> {
+    let keys = directory_keys();
+    let slots = control.read_slots(&keys.owner_seed, DIRECTORY_SLOTS).await?;
+    let t = now();
+    let mut by_url: HashMap<String, RelayAnnounce> = HashMap::new();
+    for a in slots.iter().flatten().filter_map(|d| read_announce(&keys.seal_key, d, t)) {
+        let url = canonical(&a.url);
+        if by_url.get(&url).is_none_or(|old| old.created < a.created) {
+            by_url.insert(url, a);
+        }
+    }
+    Ok(by_url.into_values().collect())
+}
+
+/// Pubblica l'annuncio del nostro relay. Casella: la nostra precedente, poi una libera
+/// o scaduta, infine la più vecchia.
+pub async fn announce(
+    control: &Control,
+    identity: &PowIdentity,
+    url: &str,
+    limit_mbit: u32,
+    probe_route: Vec<u8>,
+) -> Result<()> {
+    let mut a = RelayAnnounce {
+        version: DIRECTORY_VERSION,
+        url: canonical(url),
+        limit_mbit,
+        probe_route,
+        created: now(),
+        node: identity.public(),
+        id_pow: identity.pow,
+        signature: Vec::new(),
+    };
+    a.signature = identity.sign(&a.signing_bytes());
+    let keys = directory_keys();
+    let slots = control.read_slots(&keys.owner_seed, DIRECTORY_SLOTS).await?;
+    let t = now();
+    let (mut mine, mut free, mut oldest) = (None, None, None::<(u64, usize)>);
+    for (i, slot) in slots.iter().enumerate() {
+        match slot.as_deref().and_then(|d| read_announce(&keys.seal_key, d, t)) {
+            None => {
+                free.get_or_insert(i);
+            }
+            Some(old) => {
+                if old.node == a.node {
+                    mine.get_or_insert(i);
+                }
+                if oldest.is_none_or(|(c, _)| old.created < c) {
+                    oldest = Some((old.created, i));
+                }
+            }
+        }
+    }
+    let idx = mine.or(free).or(oldest.map(|(_, i)| i)).unwrap_or(0);
+    control
+        .write_slot(&keys.owner_seed, DIRECTORY_SLOTS, idx as u16, seal(&keys.seal_key, &encode(&a), random24()))
+        .await
+}
+
+// ---------------------------------------------------------------------------
+// Verifica di raggiungibilità
+// ---------------------------------------------------------------------------
+
+/// L'URL di un relay dev'essere `http://IP-pubblico:porta`: niente nomi (non si sa dove
+/// puntano), niente indirizzi privati (un nodo non deve poter far bussare gli altri alla
+/// rete di casa loro).
+pub fn public_socket(url: &str) -> Result<SocketAddr> {
+    let rest = canonical(url);
+    let rest = rest.strip_prefix("http://").ok_or_else(|| anyhow!("solo URL http://"))?;
+    let addr: SocketAddr = rest.parse().map_err(|_| anyhow!("serve IP:porta, non un nome"))?;
+    let ok = match addr.ip() {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            !(v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || (o[0] == 100 && (64..128).contains(&o[1])))
+        }
+        IpAddr::V6(v6) => {
+            let s = v6.segments()[0];
+            !(v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() || (s & 0xfe00) == 0xfc00 || (s & 0xffc0) == 0xfe80)
+        }
+    };
+    if !ok || addr.port() == 0 {
+        bail!("indirizzo non pubblico");
+    }
+    Ok(addr)
+}
+
+/// Controlla che all'indirizzo risponda davvero un relay iroh (GET /ping → 200).
+pub async fn check_relay(addr: SocketAddr) -> Result<()> {
+    let fut = async {
+        let mut s = tokio::net::TcpStream::connect(addr).await?;
+        let req = format!("GET /ping HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+        s.write_all(req.as_bytes()).await?;
+        let mut buf = [0u8; 64];
+        let n = s.read(&mut buf).await?;
+        anyhow::Ok(String::from_utf8_lossy(&buf[..n]).starts_with("HTTP/1.1 200"))
+    };
+    match tokio::time::timeout(Duration::from_secs(5), fut).await {
+        Ok(Ok(true)) => Ok(()),
+        Ok(Ok(false)) => bail!("risponde, ma non è un relay"),
+        Ok(Err(e)) => bail!("{e}"),
+        Err(_) => bail!("nessuna risposta entro 5 s"),
+    }
+}
+
+/// Servizio di verifica offerto dai relay: altri nodi chiedono "prova a raggiungermi".
+/// Restituisce la route da mettere nell'annuncio. Al massimo una verifica ogni 2 s.
+pub async fn serve_probes(control: &Control) -> Result<Vec<u8>> {
+    let mut listener = control.listen().await?;
+    let route = listener.route.clone();
+    tokio::spawn(async move {
+        let mut last = Instant::now() - Duration::from_secs(10);
+        while let Some(IncomingCall { msg, reply }) = listener.calls.recv().await {
+            let answer = match decode::<ProbeCall>(&msg) {
+                None => ProbeReply::Unreachable("richiesta illeggibile".into()),
+                Some(_) if last.elapsed() < Duration::from_secs(2) => ProbeReply::Unreachable("riprova".into()),
+                Some(p) => {
+                    last = Instant::now();
+                    match public_socket(&p.url) {
+                        Err(e) => ProbeReply::Unreachable(e.to_string()),
+                        Ok(addr) => match check_relay(addr).await {
+                            Ok(()) => ProbeReply::Reachable,
+                            Err(e) => ProbeReply::Unreachable(e.to_string()),
+                        },
+                    }
+                }
+            };
+            let _ = reply.send(encode(&answer));
+        }
+    });
+    Ok(route)
+}
+
+/// Chiede ad altri relay della directory di raggiungere `url`.
+/// `Some(true)` se almeno uno ci riesce, `Some(false)` se tutti falliscono,
+/// `None` se nessuno è disponibile a verificare.
+pub async fn probe_from_network(control: &Control, url: &str, dir: &[RelayAnnounce], me: &Bytes32) -> Option<bool> {
+    let mut asked = 0;
+    let mine = canonical(url);
+    for a in dir.iter().filter(|a| !a.probe_route.is_empty() && a.node != *me && canonical(&a.url) != mine).take(3) {
+        asked += 1;
+        let msg = encode(&ProbeCall { url: mine.clone() });
+        match control.call(&a.probe_route, msg).await.ok().and_then(|r| decode::<ProbeReply>(&r)) {
+            Some(ProbeReply::Reachable) => return Some(true),
+            Some(ProbeReply::Unreachable(e)) => println!("verifica da {}: {e}", a.url),
+            None => {}
+        }
+    }
+    (asked > 0).then_some(false)
+}
+
+// ---------------------------------------------------------------------------
+// Rubrica dei relay
+// ---------------------------------------------------------------------------
+
+/// Relay noti al nodo: quelli in configurazione più quelli della directory che rispondono.
+pub struct RelayBook {
+    configured: Mutex<Vec<String>>,
+    state: Mutex<BookState>,
+}
+
+#[derive(Default)]
+struct BookState {
+    directory: Vec<String>,
+    /// Esito dell'ultimo controllo per URL, con il momento.
+    checked: HashMap<String, (bool, Instant)>,
+    last_refresh: Option<Instant>,
+}
+
+const RECHECK: Duration = Duration::from_secs(10 * 60);
+
+impl RelayBook {
+    pub fn new(configured: Vec<String>) -> Arc<Self> {
+        Arc::new(Self { configured: Mutex::new(normalize_relays(&configured)), state: Mutex::default() })
+    }
+
+    /// Sostituisce i relay presi dalla configurazione (cambiati dall'interfaccia).
+    pub fn set_configured(&self, relays: &[String]) {
+        *self.configured.lock().unwrap() = normalize_relays(relays);
+    }
+
+    /// Lista canonica da usare ora nelle trattative.
+    pub fn current(&self) -> Vec<String> {
+        let st = self.state.lock().unwrap();
+        let mut v = self.configured.lock().unwrap().clone();
+        v.extend(st.directory.iter().cloned());
+        normalize_relays(&v)
+    }
+
+    pub fn directory_len(&self) -> usize {
+        self.state.lock().unwrap().directory.len()
+    }
+
+    pub fn last_refresh(&self) -> Option<Duration> {
+        self.state.lock().unwrap().last_refresh.map(|t| t.elapsed())
+    }
+
+    /// Rilegge la directory e tiene i relay che rispondono davvero.
+    pub async fn refresh(&self, control: &Control) -> Result<Vec<RelayAnnounce>> {
+        let dir = read_directory(control).await?;
+        let mut alive = Vec::new();
+        let mut checks = tokio::task::JoinSet::new();
+        for a in &dir {
+            let url = canonical(&a.url);
+            let cached = self.state.lock().unwrap().checked.get(&url).copied();
+            match cached {
+                Some((ok, at)) if at.elapsed() < RECHECK => {
+                    if ok {
+                        alive.push(url);
+                    }
+                }
+                _ => {
+                    checks.spawn(async move {
+                        let ok = match public_socket(&url) {
+                            Ok(addr) => check_relay(addr).await.is_ok(),
+                            Err(_) => false,
+                        };
+                        (url, ok)
+                    });
+                }
+            }
+        }
+        while let Some(Ok((url, ok))) = checks.join_next().await {
+            self.state.lock().unwrap().checked.insert(url.clone(), (ok, Instant::now()));
+            if ok {
+                alive.push(url);
+            }
+        }
+        alive.sort();
+        alive.truncate(MAX_RELAYS);
+        let mut st = self.state.lock().unwrap();
+        st.directory = alive;
+        st.last_refresh = Some(Instant::now());
+        Ok(dir)
+    }
+
+    /// Aggiorna la rubrica ogni `every`, per sempre.
+    pub fn spawn_refresh(self: &Arc<Self>, control: Control, every: Duration) {
+        let me = self.clone();
+        tokio::spawn(async move {
+            loop {
+                if let Err(e) = me.refresh(&control).await {
+                    println!("lettura della directory dei relay fallita: {e:#}");
+                }
+                tokio::time::sleep(every).await;
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::control::MemControl;
+
+    #[test]
+    fn solo_indirizzi_pubblici() {
+        assert!(public_socket("http://94.165.167.39:3340").is_ok());
+        assert!(public_socket("http://94.165.167.39:3340/").is_ok());
+        assert!(public_socket("http://[2a01:4f8::1]:3340").is_ok());
+        for bad in [
+            "http://192.168.178.9:3340",
+            "http://127.0.0.1:3340",
+            "http://100.70.1.1:3340",
+            "http://relay.example:3340",
+            "https://94.165.167.39:3340",
+            "http://[fe80::1]:3340",
+            "http://94.165.167.39:0",
+        ] {
+            assert!(public_socket(bad).is_err(), "{bad} accettato");
+        }
+    }
+
+    #[tokio::test]
+    async fn annuncio_letto_dalla_directory_e_ripubblicato_nella_stessa_casella() {
+        let control = Control::Mem(MemControl::default());
+        let dir = tempfile::tempdir().unwrap();
+        let id = PowIdentity::load_or_create(dir.path(), "relay").unwrap();
+        // Stessa identità ricaricata: stesso proof-of-work dal file.
+        assert_eq!(PowIdentity::load_or_create(dir.path(), "relay").unwrap().pow, id.pow);
+
+        announce(&control, &id, "http://94.165.167.39:3340", 50, vec![]).await.unwrap();
+        announce(&control, &id, "http://94.165.167.40:3340/", 50, vec![]).await.unwrap();
+        let other = PowIdentity::load_or_create(dir.path(), "altro").unwrap();
+        announce(&control, &other, "http://203.0.113.7:3340", 20, vec![]).await.unwrap();
+
+        let mut urls: Vec<String> = read_directory(&control).await.unwrap().into_iter().map(|a| a.url).collect();
+        urls.sort();
+        // Il primo annuncio è stato sostituito dal secondo (IP cambiato), non duplicato.
+        assert_eq!(urls, vec!["http://203.0.113.7:3340", "http://94.165.167.40:3340"]);
+    }
+
+    #[tokio::test]
+    async fn annuncio_falsificato_ignorato() {
+        let control = Control::Mem(MemControl::default());
+        let dir = tempfile::tempdir().unwrap();
+        let id = PowIdentity::load_or_create(dir.path(), "relay").unwrap();
+        let keys = directory_keys();
+        let mut a = RelayAnnounce {
+            version: DIRECTORY_VERSION,
+            url: "http://203.0.113.9:3340".into(),
+            limit_mbit: 10,
+            probe_route: vec![],
+            created: now(),
+            node: id.public(),
+            id_pow: id.pow,
+            signature: vec![],
+        };
+        a.signature = id.sign(&a.signing_bytes());
+        a.url = "http://203.0.113.10:3340".into(); // alterato dopo la firma
+        control.write_slot(&keys.owner_seed, DIRECTORY_SLOTS, 0, seal(&keys.seal_key, &encode(&a), random24())).await.unwrap();
+        assert!(read_directory(&control).await.unwrap().is_empty());
+    }
+}
