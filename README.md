@@ -35,10 +35,13 @@ and rejects non-local `Host` headers (DNS rebinding).
 latens demo --size-mb 256 --providers 3         # whole flow in one process, no network needed
 latens demo --providers 3 --kill-provider-ms 800 # a provider disappears mid-transfer
 latens demo --providers 3 --interrupt-ms 1500    # download interrupted and resumed
-latens relay --bind 0.0.0.0:3340 --public-url http://HOST:3340
-latens share FILE --relays http://HOST:3340      # prints the hash, announces it in the catalog, serves requests
+latens relay --public-url http://IP:3340          # bare relay
+latens relay --public-url http://IP:3340 --announce [--veilid-port 5150]
+                                                 # relay announced in the network directory; with a
+                                                 # fixed Veilid port it is also a bootstrap node
+latens share FILE [--relays http://IP:3340]      # prints the hash, announces it in the catalog, serves requests
 latens search "words to find"                    # catalog search: hash, size, number of sources, name
-latens get HASH --out FILE --relays http://HOST:3340 [--max-sources 4]
+latens get HASH --out FILE [--relays ...] [--max-sources 4]
 ```
 
 Catalog entries live under each keyword in a shared DHT record whose location and encryption key
@@ -49,5 +52,25 @@ re-announced (`share` re-announces every 6 h).
 Downloads use up to `--max-sources` providers in parallel, each over its own randomly drawn relay,
 in 4 MiB pieces. Lost providers hand their pieces back; re-running `get` resumes from local pieces.
 
-All nodes must use the same relay list. Without `--network-key` the public Veilid network is used
-(testing only); with it, a private Latens network (`--bootstrap` to give its bootstrap nodes).
+Without `--network-key` the public Veilid network is used (testing only); with it, a private Latens
+network (`--bootstrap udp://IP:5150,tcp://IP:5150` to give its bootstrap nodes).
+
+## Relay directory and dynamic IPs (Phase 5)
+
+Every reachable node is a relay and announces itself in a shared DHT record: URL
+(`http://public-IP:port`, never a name or a private address), bandwidth limit and a private route
+for reachability checks. Announcements are signed by a dedicated relay identity (separate from the
+catalog pseudonym, so a relay's IP is not linked to what that node shares), carry an identity
+proof-of-work, expire after 30 minutes and are renewed every 10 minutes — and immediately when the
+public address changes, so dynamic IPs are fine. Before announcing, a node asks up to three other
+relays to connect back (`GET /ping`); only relays that answer are announced and used.
+
+Each node's relay list is its configured relays plus the live directory entries. In the
+negotiation (protocol v3) the provider sends its list, the requester answers with the relays both
+know, and the relay is drawn among those. A party rejects a common list that does not cover at
+least half of its own: neither side can narrow the draw to relays it controls (at most it doubles
+its odds). The hosting node reaches its own relay through localhost, so no NAT loopback is needed.
+
+Catalog pseudonyms carry the same identity proof-of-work, and a pseudonym occupying more than four
+slots of one keyword record is ignored there. Requests are removed from the request table when a
+round ends.
