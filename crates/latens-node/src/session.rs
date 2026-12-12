@@ -16,11 +16,15 @@ use std::{
 
 use anyhow::{anyhow, bail, Context, Result};
 use iroh::{protocol::Router, EndpointAddr, EndpointId, RelayUrl, SecretKey, TransportAddr};
+use iroh::endpoint::Connection;
 use iroh_blobs::{
     api::Store,
+    format::collection::Collection,
+    hashseq::HashSeq,
     protocol::{ChunkRanges, GetRequest},
     BlobsProtocol, Hash,
 };
+use latens::catalog::ContentKind;
 use latens::{
     directory::{acceptable, intersect},
     proto::{
@@ -230,20 +234,32 @@ impl Provider {
 // Coda dei pezzi
 // ---------------------------------------------------------------------------
 
-/// Pezzi da scaricare, condivisi tra le connessioni verso i vari fornitori.
+/// Un pezzo: un intervallo di chunk di un blob.
+struct Piece {
+    hash: Hash,
+    start: u64,
+    end: u64,
+}
+
+/// Pezzi da scaricare, condivisi tra le connessioni verso i vari fornitori. Per un file
+/// sono pezzi di un solo blob; per una cartella, i pezzi di tutti i suoi file.
 struct Pieces {
-    num_chunks: u64,
+    specs: Vec<Piece>,
     total: usize,
     todo: VecDeque<usize>,
     inflight: HashSet<usize>,
     done: usize,
+    /// Pezzi già presenti in locale alla partenza.
+    resumed: usize,
 }
 
 impl Pieces {
-    fn range(&self, p: usize) -> ChunkRanges {
-        let start = p as u64 * PIECE_CHUNKS;
-        let end = ((p as u64 + 1) * PIECE_CHUNKS).min(self.num_chunks);
-        ChunkRanges::from(bao_tree::ChunkNum(start)..bao_tree::ChunkNum(end))
+    fn empty() -> Self {
+        Self { specs: Vec::new(), total: 0, todo: VecDeque::new(), inflight: HashSet::new(), done: 0, resumed: 0 }
+    }
+    fn request(&self, p: usize) -> GetRequest {
+        let s = &self.specs[p];
+        GetRequest::blob_ranges(s.hash, ChunkRanges::from(bao_tree::ChunkNum(s.start)..bao_tree::ChunkNum(s.end)))
     }
     fn take(&mut self) -> Option<usize> {
         let p = self.todo.pop_front()?;
@@ -263,20 +279,82 @@ impl Pieces {
     fn complete(&self) -> bool {
         self.done == self.total
     }
+
+    /// Aggiunge i pezzi di un blob di `size` byte; quelli già completi in locale contano come fatti.
+    async fn add_blob(&mut self, store: &Store, hash: Hash, size: u64) {
+        let num_chunks = size.div_ceil(CHUNK).max(1);
+        let mut start = 0;
+        while start < num_chunks {
+            let end = (start + PIECE_CHUNKS).min(num_chunks);
+            let idx = self.specs.len();
+            self.specs.push(Piece { hash, start, end });
+            self.total += 1;
+            let have = store.remote().local_for_request(self.request(idx)).await.map(|l| l.is_complete()).unwrap_or(false);
+            if have {
+                self.done += 1;
+                self.resumed += 1;
+            } else {
+                self.todo.push_back(idx);
+            }
+            start = end;
+        }
+    }
 }
 
-/// Prepara la coda: solo i pezzi che lo store locale non ha già completi.
+/// Coda per un file: solo i pezzi che lo store locale non ha già completi.
 async fn init_pieces(store: &Store, hash: Hash, size: u64) -> Result<Pieces> {
-    let num_chunks = size.div_ceil(CHUNK).max(1);
-    let total = num_chunks.div_ceil(PIECE_CHUNKS) as usize;
-    let mut pieces = Pieces { num_chunks, total, todo: VecDeque::new(), inflight: HashSet::new(), done: 0 };
-    for p in 0..total {
-        let req = GetRequest::blob_ranges(hash, pieces.range(p));
-        let have = store.remote().local_for_request(req).await.map(|l| l.is_complete()).unwrap_or(false);
-        if have {
-            pieces.done += 1;
-        } else {
-            pieces.todo.push_back(p);
+    let mut pieces = Pieces::empty();
+    pieces.add_blob(store, hash, size).await;
+    Ok(pieces)
+}
+
+/// Scarica per intero un blob piccolo (indice di una collezione), se non c'è già.
+async fn fetch_whole(store: &Store, conn: &Connection, hash: Hash) -> Result<()> {
+    let have = store.remote().local(hash).await.map(|l| l.is_complete()).unwrap_or(false);
+    if !have {
+        store.remote().execute_get(conn.clone(), GetRequest::blob(hash)).complete().await?;
+    }
+    Ok(())
+}
+
+/// Coda per una cartella: dal primo fornitore collegato prende l'indice della collezione
+/// (elenco degli hash e nomi), poi la dimensione verificata di ogni file che manca.
+async fn prepare_collection(store: &Store, conn: &Connection, root: Hash) -> Result<Pieces> {
+    fetch_whole(store, conn, root).await.context("indice della cartella")?;
+    let links = HashSeq::try_from(store.get_bytes(root).await?).map_err(|e| anyhow!("indice non valido: {e}"))?;
+    let meta = links.iter().next().ok_or_else(|| anyhow!("indice della cartella vuoto"))?;
+    fetch_whole(store, conn, meta).await.context("nomi dei file della cartella")?;
+    let collection = Collection::load(root, store).await.map_err(|e| anyhow!("cartella non valida: {e}"))?;
+    let mut pieces = Pieces::empty();
+    let mut sizes = JoinSet::new();
+    let mut order = Vec::new();
+    for (_, hash) in collection.iter() {
+        let hash = *hash;
+        order.push(hash);
+        let (store, conn) = (store.clone(), conn.clone());
+        sizes.spawn(async move {
+            let local = store.remote().local(hash).await.ok();
+            if local.as_ref().is_some_and(|l| l.is_complete()) {
+                return (hash, Ok(None));
+            }
+            let size = iroh_blobs::get::request::get_verified_size(&conn, &hash).await.map(|(s, _)| Some(s));
+            (hash, size.map_err(|e| anyhow!("{e}")))
+        });
+    }
+    let mut found: HashMap<Hash, Option<u64>> = HashMap::new();
+    while let Some(r) = sizes.join_next().await {
+        let (hash, size) = r?;
+        found.insert(hash, size.with_context(|| format!("dimensione di {}", hash.fmt_short()))?);
+    }
+    for hash in order {
+        match found.get(&hash).copied().flatten() {
+            // File già presente per intero: un pezzo già fatto.
+            None => {
+                pieces.total += 1;
+                pieces.done += 1;
+                pieces.resumed += 1;
+            }
+            Some(size) => pieces.add_blob(store, hash, size).await,
         }
     }
     Ok(pieces)
@@ -332,6 +410,7 @@ pub async fn fetch(
     store: &Store,
     relays: &RelayBook,
     hash: Hash,
+    kind: ContentKind,
     opts: &FetchOptions,
     progress: Option<Arc<Progress>>,
 ) -> Result<FetchReport> {
@@ -340,8 +419,9 @@ pub async fn fetch(
     let file_hash: Bytes32 = *hash.as_bytes();
     let keys = table_keys(&file_hash);
 
-    let mut pieces: Option<Arc<Mutex<Pieces>>> = None;
-    let mut resumed = 0usize;
+    // La coda dei pezzi: per un file si prepara alla prima offerta (ne conosciamo la
+    // dimensione), per una cartella al primo collegamento (serve l'indice).
+    let queue: Arc<tokio::sync::OnceCell<Arc<Mutex<Pieces>>>> = Arc::new(tokio::sync::OnceCell::new());
     let mut first_negotiation = None;
     let mut transfer_start: Option<Instant> = None;
     let mut sources: Vec<SourceReport> = Vec::new();
@@ -364,7 +444,7 @@ pub async fn fetch(
         let mut idle_since = Instant::now();
 
         loop {
-            if pieces.as_ref().is_some_and(|p| p.lock().unwrap().complete()) {
+            if queue.get().is_some_and(|p| p.lock().unwrap().complete()) {
                 break;
             }
             // Offerte rimaste a metà (fornitore sparito prima di rivelare) scadono dopo 60 s.
@@ -386,15 +466,14 @@ pub async fn fetch(
                             } else if active >= opts.max_sources {
                                 Reply::Busy
                             } else {
-                                if pieces.is_none() {
+                                if kind == ContentKind::File && queue.get().is_none() {
                                     let p = init_pieces(store, hash, size).await?;
-                                    resumed = p.done;
                                     progress.pieces_total.store(p.total, Ordering::Relaxed);
                                     progress.pieces_done.store(p.done, Ordering::Relaxed);
-                                    if resumed > 0 {
-                                        println!("ripresa: {resumed}/{} pezzi già presenti in locale", p.total);
+                                    if p.resumed > 0 {
+                                        println!("ripresa: {}/{} pezzi già presenti in locale", p.resumed, p.total);
                                     }
-                                    pieces = Some(Arc::new(Mutex::new(p)));
+                                    let _ = queue.set(Arc::new(Mutex::new(p)));
                                 }
                                 let reveal_a = random32();
                                 let secret = new_secret();
@@ -420,11 +499,11 @@ pub async fn fetch(
                                         first_negotiation.get_or_insert(t0.elapsed());
                                         transfer_start.get_or_insert_with(Instant::now);
                                         println!("fornitore {} su {} ({:.1} s)", hex(&offer[..3]), order[0], t0.elapsed().as_secs_f64());
-                                        let pieces = pieces.clone().expect("inizializzati all'offerta");
+                                        let pieces = Source { queue: queue.clone(), root: hash, kind };
                                         progress.active_sources.fetch_add(1, Ordering::Relaxed);
                                         let (tx, rx) = tokio::sync::watch::channel(0usize);
                                         switchers.insert(offer, tx);
-                                        workers.spawn(source_worker(store.clone(), hash, order, endpoint_b, p.secret, pieces, progress.clone(), rx));
+                                        workers.spawn(source_worker(store.clone(), order, endpoint_b, p.secret, pieces, progress.clone(), rx));
                                         Reply::Revealed { reveal_a: p.reveal_a }
                                     }
                                 }
@@ -464,7 +543,7 @@ pub async fn fetch(
 
         // File completo: le connessioni rimaste (es. a metà di un cambio di relay) non
         // servono più. Altrimenti, fine giro: chi lavora ancora finisce i suoi pezzi.
-        if pieces.as_ref().is_some_and(|p| p.lock().unwrap().complete()) {
+        if queue.get().is_some_and(|p| p.lock().unwrap().complete()) {
             workers.abort_all();
         }
         while let Some(res) = workers.join_next().await {
@@ -473,15 +552,15 @@ pub async fn fetch(
                 sources.push(r);
             }
         }
-        if pieces.as_ref().is_some_and(|p| p.lock().unwrap().complete()) {
+        if queue.get().is_some_and(|p| p.lock().unwrap().complete()) {
             break;
         }
     }
 
-    let pieces = pieces.ok_or_else(|| anyhow!("nessun fornitore ha risposto"))?;
-    let (done, total) = {
+    let pieces = queue.get().cloned().ok_or_else(|| anyhow!("nessun fornitore ha risposto"))?;
+    let (done, total, resumed) = {
         let p = pieces.lock().unwrap();
-        (p.done, p.total)
+        (p.done, p.total, p.resumed)
     };
     if done < total {
         bail!("scaricati {done}/{total} pezzi: rilancia lo stesso comando per riprendere");
@@ -489,6 +568,14 @@ pub async fn fetch(
     let info = store.remote().local(hash).await?;
     if !info.is_complete() {
         bail!("tutti i pezzi ricevuti ma il blob risulta incompleto");
+    }
+    if kind == ContentKind::Folder {
+        let c = Collection::load(hash, store).await.map_err(|e| anyhow!("cartella non valida: {e}"))?;
+        for (name, h) in c.iter() {
+            if !store.remote().local(*h).await.map(|l| l.is_complete()).unwrap_or(false) {
+                bail!("file {name} incompleto");
+            }
+        }
     }
     Ok(FetchReport {
         first_negotiation,
@@ -498,6 +585,15 @@ pub async fn fetch(
         total_pieces: total,
         sources,
     })
+}
+
+/// Dove una connessione prende il lavoro: la coda condivisa (preparata dal primo che si
+/// collega, se è una cartella).
+#[derive(Clone)]
+struct Source {
+    queue: Arc<tokio::sync::OnceCell<Arc<Mutex<Pieces>>>>,
+    root: Hash,
+    kind: ContentKind,
 }
 
 /// Pezzo in lavorazione: se il tentativo viene interrotto (cambio di relay, errore) torna
@@ -521,11 +617,10 @@ impl Drop for PieceGuard {
 #[allow(clippy::too_many_arguments)]
 async fn source_worker(
     store: Store,
-    hash: Hash,
     relays: Vec<RelayUrl>,
     endpoint_b: Bytes32,
     secret: SecretKey,
-    pieces: Arc<Mutex<Pieces>>,
+    source: Source,
     progress: Arc<Progress>,
     mut switch: tokio::sync::watch::Receiver<usize>,
 ) -> SourceReport {
@@ -534,7 +629,7 @@ async fn source_worker(
     let mut error = None;
     loop {
         let relay = relays[attempt].clone();
-        let run = attempt_source(&store, hash, &relay, &endpoint_b, secret.clone(), &pieces, &progress, &bytes);
+        let run = attempt_source(&store, &relay, &endpoint_b, secret.clone(), &source, &progress, &bytes);
         let announced = tokio::select! {
             r = run => match r {
                 Ok(()) => {
@@ -570,11 +665,10 @@ async fn source_worker(
 #[allow(clippy::too_many_arguments)]
 async fn attempt_source(
     store: &Store,
-    hash: Hash,
     relay: &RelayUrl,
     endpoint_b: &Bytes32,
     secret: SecretKey,
-    pieces: &Arc<Mutex<Pieces>>,
+    source: &Source,
     progress: &Arc<Progress>,
     bytes: &AtomicU64,
 ) -> Result<()> {
@@ -595,14 +689,27 @@ async fn attempt_source(
     if conn.paths().iter().any(|p| p.is_ip()) {
         bail!("percorso diretto rilevato: violazione del relay-only");
     }
+    let pieces = source
+        .queue
+        .get_or_try_init(|| async {
+            // Solo per le cartelle: i file si preparano all'offerta.
+            debug_assert_eq!(source.kind, ContentKind::Folder);
+            let p = prepare_collection(store, &conn, source.root).await?;
+            progress.pieces_total.store(p.total, Ordering::Relaxed);
+            progress.pieces_done.store(p.done, Ordering::Relaxed);
+            println!("cartella: {} pezzi, {} già presenti in locale", p.total, p.resumed);
+            anyhow::Ok(Arc::new(Mutex::new(p)))
+        })
+        .await?
+        .clone();
     loop {
         let next = {
             let mut p = pieces.lock().unwrap();
-            p.take().map(|i| (i, p.range(i)))
+            p.take().map(|i| (i, p.request(i)))
         };
-        let Some((piece, range)) = next else { break };
+        let Some((piece, request)) = next else { break };
         let mut guard = PieceGuard { pieces: pieces.clone(), piece: Some(piece) };
-        let get = store.remote().execute_get(conn.clone(), GetRequest::blob_ranges(hash, range)).complete();
+        let get = store.remote().execute_get(conn.clone(), request).complete();
         match tokio::time::timeout(PIECE_STALL, get).await {
             Ok(Ok(stats)) => {
                 guard.piece = None;

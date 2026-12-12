@@ -41,7 +41,14 @@ pub async fn serve(app: Arc<App>) -> Result<String> {
         .route("/status", get(status))
         .route("/search", get(search))
         .route("/downloads", get(downloads).post(add_download))
+        .route("/downloads/remove", post(remove_download))
+        .route("/downloads/retry", post(retry_download))
+        .route("/downloads/open", post(open_download))
         .route("/shares", get(shares))
+        .route("/folders", get(folders).post(add_folder))
+        .route("/folders/remove", post(remove_folder))
+        .route("/private", get(private_list).post(add_private))
+        .route("/private/remove", post(remove_private))
         .route("/shares/rescan", post(rescan))
         .route("/config", get(get_config).post(set_config))
         .layer(middleware::from_fn_with_state(ctx.clone(), require_token));
@@ -142,6 +149,7 @@ struct SearchQuery {
 #[derive(Serialize)]
 struct HitView {
     hash: String,
+    kind: &'static str,
     name: String,
     size_mib: u64,
     sources: usize,
@@ -153,7 +161,10 @@ async fn search(State(ctx): State<Ctx>, Query(q): Query<SearchQuery>) -> Result<
     Ok(Json(
         hits.into_iter()
             .take(200)
-            .map(|h| HitView { hash: hex(&h.hash), name: h.name, size_mib: h.size_mib, sources: h.publishers })
+            .map(|h| HitView {
+                hash: hex(&h.hash),
+                kind: if h.kind == latens::catalog::ContentKind::Folder { "cartella" } else { "file" },
+                name: h.name, size_mib: h.size_mib, sources: h.publishers })
             .collect(),
     ))
 }
@@ -164,14 +175,109 @@ async fn downloads(State(ctx): State<Ctx>) -> Json<Vec<crate::app::DownloadView>
 
 #[derive(Deserialize)]
 struct NewDownload {
+    #[serde(default)]
     hash: String,
+    #[serde(default)]
     name: String,
+    /// "file" o "cartella", dai risultati di ricerca.
+    #[serde(default)]
+    kind: String,
+    /// Codice di una condivisione privata, in alternativa a hash e nome.
+    #[serde(default)]
+    code: String,
 }
 
 async fn add_download(State(ctx): State<Ctx>, Json(d): Json<NewDownload>) -> Result<StatusCode, (StatusCode, String)> {
+    if !d.code.trim().is_empty() {
+        ctx.app.enqueue_code(&d.code).map_err(err)?;
+        return Ok(StatusCode::ACCEPTED);
+    }
     let hash: Hash = d.hash.parse().map_err(err)?;
-    ctx.app.enqueue(hash, d.name);
+    let kind = if d.kind == "cartella" { crate::app::DlKind::Folder } else { crate::app::DlKind::File };
+    ctx.app.enqueue(hash, d.name, kind);
     Ok(StatusCode::ACCEPTED)
+}
+
+#[derive(Deserialize)]
+struct HashBody {
+    hash: String,
+}
+
+async fn remove_download(State(ctx): State<Ctx>, Json(b): Json<HashBody>) -> Result<StatusCode, (StatusCode, String)> {
+    ctx.app.remove_download(b.hash.parse().map_err(err)?).map_err(err)?;
+    Ok(StatusCode::OK)
+}
+
+async fn retry_download(State(ctx): State<Ctx>, Json(b): Json<HashBody>) -> Result<StatusCode, (StatusCode, String)> {
+    ctx.app.retry_download(b.hash.parse().map_err(err)?).map_err(err)?;
+    Ok(StatusCode::ACCEPTED)
+}
+
+async fn open_download(State(ctx): State<Ctx>, Json(b): Json<HashBody>) -> Result<StatusCode, (StatusCode, String)> {
+    ctx.app.open_download_folder(b.hash.parse().map_err(err)?).map_err(err)?;
+    Ok(StatusCode::OK)
+}
+
+#[derive(Deserialize)]
+struct PathBody {
+    path: String,
+}
+
+async fn folders(State(ctx): State<Ctx>) -> Json<Vec<crate::app::FolderInfo>> {
+    Json(ctx.app.folders.lock().unwrap().values().cloned().collect())
+}
+
+async fn add_folder(State(ctx): State<Ctx>, Json(b): Json<PathBody>) -> Result<StatusCode, (StatusCode, String)> {
+    ctx.app.publish_folder(b.path.trim().trim_matches('"').into()).map_err(err)?;
+    Ok(StatusCode::ACCEPTED)
+}
+
+async fn remove_folder(State(ctx): State<Ctx>, Json(b): Json<PathBody>) -> Result<StatusCode, (StatusCode, String)> {
+    ctx.app.unpublish_folder(std::path::Path::new(b.path.trim())).map_err(err)?;
+    Ok(StatusCode::OK)
+}
+
+#[derive(Serialize)]
+struct PrivateView {
+    name: String,
+    source: String,
+    size: u64,
+    code: String,
+    hash: String,
+}
+
+async fn private_list(State(ctx): State<Ctx>) -> Json<Vec<PrivateView>> {
+    Json(
+        ctx.app
+            .private
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|p| PrivateView {
+                name: p.name.clone(),
+                source: p.source.clone(),
+                size: p.size,
+                code: p.code.clone(),
+                hash: p.share_code().map(|c| hex(&c.hash)).unwrap_or_default(),
+            })
+            .collect(),
+    )
+}
+
+async fn add_private(State(ctx): State<Ctx>, Json(b): Json<PathBody>) -> Result<Json<PrivateView>, (StatusCode, String)> {
+    let p = ctx.app.share_private(b.path.trim().trim_matches('"').into()).await.map_err(err)?;
+    Ok(Json(PrivateView {
+        hash: p.share_code().map(|c| hex(&c.hash)).unwrap_or_default(),
+        name: p.name,
+        source: p.source,
+        size: p.size,
+        code: p.code,
+    }))
+}
+
+async fn remove_private(State(ctx): State<Ctx>, Json(b): Json<HashBody>) -> Result<StatusCode, (StatusCode, String)> {
+    ctx.app.stop_private(b.hash.parse().map_err(err)?).map_err(err)?;
+    Ok(StatusCode::OK)
 }
 
 async fn shares(State(ctx): State<Ctx>) -> Json<Vec<crate::app::ShareInfo>> {
@@ -188,6 +294,8 @@ async fn get_config(State(ctx): State<Ctx>) -> Json<Config> {
 }
 
 async fn set_config(State(ctx): State<Ctx>, Json(mut cfg): Json<Config>) -> Result<Json<Config>, (StatusCode, String)> {
+    // Le cartelle pubblicate si gestiscono dalla scheda Condivisi, non da qui.
+    cfg.published_folders = ctx.app.config.lock().unwrap().published_folders.clone();
     cfg.sanitize();
     cfg.save(&ctx.app.data_dir).map_err(err)?;
     ctx.app.relays.set_configured(&cfg.relays);

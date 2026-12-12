@@ -4,6 +4,7 @@
 pub mod app;
 pub mod catalog;
 pub mod config;
+pub mod content;
 pub mod control;
 pub mod data;
 pub mod load;

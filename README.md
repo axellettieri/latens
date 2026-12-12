@@ -42,6 +42,10 @@ latens relay --public-url http://IP:3340 --announce [--veilid-port 5150]
 latens share FILE [--relays http://IP:3340]      # prints the hash, announces it in the catalog, serves requests
 latens search "words to find"                    # catalog search: hash, size, number of sources, name
 latens get HASH --out FILE [--relays ...] [--max-sources 4]
+latens publish DIR                               # publishes a whole folder as one catalog entry
+latens get HASH --folder --out DIR               # downloads a published folder, subfolders included
+latens share-private FILE                        # encrypts FILE, prints latens:<hash>#<key>, not announced
+latens get-code CODE --out DIR                   # downloads and decrypts a private share
 ```
 
 Catalog entries live under each keyword in a shared DHT record whose location and encryption key
@@ -91,6 +95,21 @@ its choice. Slowness alone is handled by multi-source downloading, not by switch
 
 Every app node runs a full Veilid node on a fixed port (default 5150, UDP and TCP): open it on
 the router and the node accepts inbound connections, contributing to the message network.
+
+## Folders and private shares (Phase 6)
+
+A published folder is an iroh-blobs collection: an index blob (file hashes plus relative names)
+and the files themselves. It gets one catalog entry of kind "folder" (catalog v3 signs the kind).
+The requester fetches the index from the first provider that connects, asks each provider-side
+blob for its verified size, then downloads every piece of every file from all sources through the
+shared queue; interrupted downloads resume per piece. On export, every name is rebuilt as a safe
+relative path (no `..`, no absolute paths or drive letters). When a published folder changes it
+gets a new hash and the old version stops being served and announced.
+
+A private share is an encrypted copy of a file (BLAKE3 keyed stream, fresh random key), never
+announced. The code `latens:<hash>#<key>` carries where to find it and how to open it; the two
+halves can travel on different channels. The encrypted header holds the original file name and
+lets a wrong key be detected. Integrity comes from the content hash itself.
 
 ## License
 

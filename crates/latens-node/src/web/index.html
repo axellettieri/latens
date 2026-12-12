@@ -45,6 +45,10 @@
   .muted { color: var(--muted); }
   label { display: block; font-weight: 600; margin: 14px 0 6px; } label small { font-weight: 400; color: var(--muted); }
   .empty { color: var(--muted); padding: 18px 8px; text-align: center; }
+  .actions { display: flex; gap: 6px; justify-content: flex-end; flex-wrap: wrap; }
+  .tag.cartella { background: #e6e4f7; color: #5b4fa8; } .tag.privato { background: #f7ecd9; color: #8a5a12; }
+  .code { font-family: ui-monospace, Consolas, monospace; font-size: 12px; word-break: break-all; color: var(--muted); }
+  h2 { font-size: 15px; margin: 0 0 4px; } .hint { color: var(--muted); font-size: 12px; margin: 6px 0 0; }
   dl { display: grid; grid-template-columns: 220px 1fr; gap: 8px 16px; margin: 0; } dt { color: var(--muted); } dd { margin: 0; }
 </style>
 </head>
@@ -75,17 +79,46 @@
   </section>
 
   <section id="download">
-    <div class="panel"><table id="downloads"><thead><tr><th>Nome</th><th>Stato</th><th>Avanzamento</th><th class="num">Fonti</th></tr></thead><tbody></tbody></table></div>
+    <div class="panel">
+      <h2>Scarica con un codice</h2>
+      <form id="code-form" class="row">
+        <input type="text" id="code" placeholder="latens:…#…  (codice ricevuto per un file condiviso in privato)" style="flex:3">
+        <input type="text" id="code-key" placeholder="chiave, se ricevuta a parte" style="flex:1.4">
+        <button class="main" type="submit">Scarica</button>
+      </form>
+      <p class="hint" id="code-info"></p>
+    </div>
+    <div class="panel"><table id="downloads"><thead><tr><th>Nome</th><th>Stato</th><th>Avanzamento</th><th class="num">Fonti</th><th></th></tr></thead><tbody></tbody></table></div>
   </section>
 
   <section id="condivisi">
     <div class="panel">
+      <h2>Pubblica una cartella intera</h2>
+      <p class="hint" style="margin:0 0 8px">La cartella diventa una sola voce nel catalogo e si scarica tutta, con le sottocartelle. Se il contenuto cambia, viene ripubblicata come nuova versione.</p>
+      <form id="folder-form" class="row">
+        <input type="text" id="folder-path" placeholder="Percorso della cartella, es. D:\Documenti\Progetto">
+        <button class="main" type="submit">Pubblica</button>
+      </form>
+      <p class="hint" id="folder-info">Per copiare un percorso: in Esplora file, Maiusc + clic destro sulla cartella → «Copia come percorso».</p>
+      <table id="folders" style="margin-top:12px"><thead><tr><th>Cartella</th><th class="num">File</th><th class="num">Dimensione</th><th>Stato</th><th></th></tr></thead><tbody></tbody></table>
+    </div>
+    <div class="panel">
+      <h2>Condividi un file in privato</h2>
+      <p class="hint" style="margin:0 0 8px">Il file viene cifrato e non compare nelle ricerche. Chi riceve il codice può scaricarlo; la parte dopo <b>#</b> è la chiave e si può mandare su un canale diverso.</p>
+      <form id="private-form" class="row">
+        <input type="text" id="private-path" placeholder="Percorso del file, es. D:\Documenti\contratto.pdf">
+        <button class="main" type="submit">Condividi in privato</button>
+      </form>
+      <p class="hint" id="private-info"></p>
+      <table id="privates" style="margin-top:12px"><thead><tr><th>File</th><th class="num">Dimensione</th><th>Codice</th><th></th></tr></thead><tbody></tbody></table>
+    </div>
+    <div class="panel">
       <div class="row" style="justify-content:space-between;align-items:center">
-        <span class="muted" id="shares-info"></span>
+        <h2 id="shares-info" style="margin:0"></h2>
         <button class="small" id="rescan">Riscandisci ora</button>
       </div>
+      <table id="shares" style="margin-top:8px"><thead><tr><th>File nelle cartelle condivise</th><th class="num">Dimensione</th><th>Stato</th></tr></thead><tbody></tbody></table>
     </div>
-    <div class="panel"><table id="shares"><thead><tr><th>File</th><th class="num">Dimensione</th><th>Stato</th></tr></thead><tbody></tbody></table></div>
   </section>
 
   <section id="impostazioni">
@@ -96,7 +129,7 @@
       <input type="text" name="download_folder">
       <label>Relay di partenza <small>uno per riga, facoltativi: gli altri arrivano dalla directory della rete</small></label>
       <textarea name="relays" placeholder="http://relay.esempio.it:3340"></textarea>
-      <label>Chiave della rete Latens <small>vuota = rete Veilid pubblica, solo per prove</small></label>
+      <label>Chiave della rete Latens <small>vuota = rete Veilid pubblica (la scelta attuale, finché la rete Latens è piccola)</small></label>
       <input type="text" name="network_key">
       <label>Nodi di bootstrap <small>uno per riga, facoltativi</small></label>
       <textarea name="bootstrap"></textarea>
@@ -146,7 +179,7 @@ async function api(path, opts = {}) {
 }
 const $ = (s) => document.querySelector(s);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-const mib = (b) => b >= 1 << 30 ? (b / (1 << 30)).toFixed(2) + " GiB" : (b / (1 << 20)).toFixed(1) + " MiB";
+const mib = (b) => b >= 1 << 30 ? (b / (1 << 30)).toFixed(2) + " GiB" : b >= 1 << 20 ? (b / (1 << 20)).toFixed(1) + " MiB" : b ? Math.max(1, Math.round(b / 1024)) + " KiB" : "0";
 const STATI = { attesa: "in coda", cerca: "cerco fonti", scarica: "in download", completato: "completato", errore: "errore" };
 
 document.querySelectorAll("nav button").forEach((b) => b.onclick = () => {
@@ -167,9 +200,10 @@ $("#search-form").onsubmit = async (e) => {
     if (!hits.length) body.innerHTML = '<tr><td colspan="4" class="empty">Nessun risultato</td></tr>';
     for (const h of hits) {
       const tr = document.createElement("tr");
-      tr.innerHTML = `<td>${esc(h.name)}<div class="hash">${h.hash}</div></td><td class="num">${h.size_mib} MiB</td><td class="num">${h.sources}</td><td class="num"><button class="small">Scarica</button></td>`;
+      const kindTag = h.kind === "cartella" ? ' <span class="tag cartella">cartella</span>' : "";
+      tr.innerHTML = `<td>${esc(h.name)}${kindTag}<div class="hash">${h.hash}</div></td><td class="num">${h.size_mib} MiB</td><td class="num">${h.sources}</td><td class="num"><button class="small">Scarica</button></td>`;
       tr.querySelector("button").onclick = async (ev) => {
-        await api("/downloads", { method: "POST", body: JSON.stringify({ hash: h.hash, name: h.name }) });
+        await api("/downloads", { method: "POST", body: JSON.stringify({ hash: h.hash, name: h.name, kind: h.kind }) });
         ev.target.textContent = "In coda"; ev.target.disabled = true; refresh();
       };
       body.appendChild(tr);
@@ -178,6 +212,34 @@ $("#search-form").onsubmit = async (e) => {
 };
 
 $("#rescan").onclick = async () => { await api("/shares/rescan", { method: "POST" }); refresh(); };
+
+$("#code-form").onsubmit = async (e) => {
+  e.preventDefault();
+  let code = $("#code").value.trim(); if (!code) return;
+  const key = $("#code-key").value.trim();
+  if (!code.includes("#") && key) code += "#" + key;
+  if (!code.includes("#")) { $("#code-info").textContent = "Manca la chiave: incollala nel secondo campo."; return; }
+  try { await api("/downloads", { method: "POST", body: JSON.stringify({ code }) }); $("#code").value = ""; $("#code-key").value = ""; $("#code-info").textContent = "Aggiunto alla coda."; refresh(); }
+  catch (err) { $("#code-info").textContent = "Errore: " + err.message; }
+};
+$("#folder-form").onsubmit = async (e) => {
+  e.preventDefault();
+  const path = $("#folder-path").value.trim(); if (!path) return;
+  try { await api("/folders", { method: "POST", body: JSON.stringify({ path }) }); $("#folder-path").value = ""; $("#folder-info").textContent = "Cartella aggiunta: la preparo e la annuncio."; refresh(); }
+  catch (err) { $("#folder-info").textContent = "Errore: " + err.message; }
+};
+$("#private-form").onsubmit = async (e) => {
+  e.preventDefault();
+  const path = $("#private-path").value.trim(); if (!path) return;
+  $("#private-info").textContent = "Cifratura in corso...";
+  try { const p = await api("/private", { method: "POST", body: JSON.stringify({ path }) }); $("#private-path").value = ""; $("#private-info").textContent = "Pronto: copia il codice di " + p.name + " dalla tabella."; refresh(); }
+  catch (err) { $("#private-info").textContent = "Errore: " + err.message; }
+};
+async function copy(text, btn) {
+  try { await navigator.clipboard.writeText(text); const t = btn.textContent; btn.textContent = "Copiato"; setTimeout(() => btn.textContent = t, 1200); }
+  catch { prompt("Copia il testo:", text); }
+}
+const post = (path, body) => api(path, { method: "POST", body: JSON.stringify(body) });
 
 const lines = (v) => (v || []).join("\n");
 const unlines = (s) => s.split("\n").map((x) => x.trim()).filter(Boolean);
@@ -203,7 +265,7 @@ $("#cfg").onsubmit = async (e) => {
 
 async function refresh() {
   try {
-    const [st, dls, shares] = await Promise.all([api("/status"), api("/downloads"), api("/shares")]);
+    const [st, dls, shares, folders, privates] = await Promise.all([api("/status"), api("/downloads"), api("/shares"), api("/folders"), api("/private")]);
     $("#ver").textContent = "v" + st.version;
     const color = { verde: "var(--ok)", giallo: "var(--warn)", rosso: "var(--bad)" }[st.reach?.status] || "var(--muted)";
     $("#dot i").style.background = color;
@@ -223,20 +285,48 @@ async function refresh() {
     ].map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join("");
 
     const db = $("#downloads tbody");
-    db.innerHTML = dls.length ? "" : '<tr><td colspan="4" class="empty">Nessun download</td></tr>';
+    db.innerHTML = dls.length ? "" : '<tr><td colspan="5" class="empty">Nessun download</td></tr>';
     for (const d of dls) {
       const pct = d.pieces_total ? Math.round(100 * d.pieces_done / d.pieces_total) : 0;
       const detail = d.state === "completato" ? esc(d.path || "") : d.state === "errore" ? esc(d.error) : `${pct}% · ${mib(d.bytes)}`;
-      const retry = d.state === "errore" ? ` <button class="small" data-retry="${d.hash}" data-name="${esc(d.name)}">Riprova</button>` : "";
-      db.insertAdjacentHTML("beforeend", `<tr><td>${esc(d.name)}<div class="hash">${d.hash}</div></td><td><span class="tag ${d.state}">${STATI[d.state]}</span>${retry}</td><td><div class="bar"><b style="width:${d.state === "completato" ? 100 : pct}%"></b></div><div class="muted" style="font-size:12px;margin-top:4px">${detail}</div></td><td class="num">${d.sources}</td></tr>`);
+      const active = d.state !== "completato" && d.state !== "errore";
+      const kindTag = d.kind !== "file" ? ` <span class="tag ${d.kind}">${d.kind}</span>` : "";
+      let acts = "";
+      if (d.state === "completato" && d.path) acts += `<button class="small" data-open="${d.hash}">Apri cartella</button>`;
+      if (d.state === "errore") acts += `<button class="small" data-retry="${d.hash}">Riprova</button>`;
+      acts += `<button class="small" data-remove="${d.hash}" data-active="${active ? 1 : 0}">${active ? "Annulla" : "Rimuovi"}</button>`;
+      db.insertAdjacentHTML("beforeend", `<tr><td>${esc(d.name)}${kindTag}<div class="hash">${d.hash}</div></td><td><span class="tag ${d.state}">${STATI[d.state]}</span></td><td><div class="bar"><b style="width:${d.state === "completato" ? 100 : pct}%"></b></div><div class="muted" style="font-size:12px;margin-top:4px">${detail}</div></td><td class="num">${d.sources}</td><td><div class="actions">${acts}</div></td></tr>`);
     }
-    db.querySelectorAll("[data-retry]").forEach((b) => b.onclick = async () => {
-      b.disabled = true;
-      await api("/downloads", { method: "POST", body: JSON.stringify({ hash: b.dataset.retry, name: b.dataset.name }) });
-      refresh();
+    db.querySelectorAll("[data-retry]").forEach((b) => b.onclick = async () => { b.disabled = true; await post("/downloads/retry", { hash: b.dataset.retry }); refresh(); });
+    db.querySelectorAll("[data-open]").forEach((b) => b.onclick = async () => {
+      try { await post("/downloads/open", { hash: b.dataset.open }); } catch (err) { alert(err.message); }
+    });
+    db.querySelectorAll("[data-remove]").forEach((b) => b.onclick = async () => {
+      if (b.dataset.active === "1" && !confirm("Interrompere il download? I pezzi già scaricati restano: riaggiungendolo riparte da lì.")) return;
+      await post("/downloads/remove", { hash: b.dataset.remove }); refresh();
     });
 
-    $("#shares-info").textContent = `${shares.length} file nelle cartelle condivise`;
+    const fb = $("#folders tbody");
+    fb.innerHTML = folders.length ? "" : '<tr><td colspan="5" class="empty">Nessuna cartella pubblicata</td></tr>';
+    for (const f of folders) fb.insertAdjacentHTML("beforeend", `<tr><td>${esc(f.name)}<div class="hash">${esc(f.path)}</div></td><td class="num">${f.files}</td><td class="num">${mib(f.size)}</td><td>${esc(f.state)}</td><td><div class="actions"><button class="small" data-unpub="${esc(f.path)}">Smetti</button></div></td></tr>`);
+    fb.querySelectorAll("[data-unpub]").forEach((b) => b.onclick = async () => {
+      if (!confirm("Smettere di pubblicare questa cartella? I file restano dove sono.")) return;
+      await post("/folders/remove", { path: b.dataset.unpub }); refresh();
+    });
+
+    const pb = $("#privates tbody");
+    pb.innerHTML = privates.length ? "" : '<tr><td colspan="4" class="empty">Nessuna condivisione privata</td></tr>';
+    for (const p of privates) {
+      const [where, key] = p.code.split("#");
+      pb.insertAdjacentHTML("beforeend", `<tr><td>${esc(p.name)}<div class="hash">${esc(p.source)}</div></td><td class="num">${mib(p.size)}</td><td><div class="code">${esc(p.code)}</div></td><td><div class="actions"><button class="small" data-copy="${esc(p.code)}">Copia codice</button><button class="small" data-copy="${esc(where)}">Solo indirizzo</button><button class="small" data-copy="${esc(key)}">Solo chiave</button><button class="small" data-unpriv="${p.hash}">Chiudi</button></div></td></tr>`);
+    }
+    pb.querySelectorAll("[data-copy]").forEach((b) => b.onclick = () => copy(b.dataset.copy, b));
+    pb.querySelectorAll("[data-unpriv]").forEach((b) => b.onclick = async () => {
+      if (!confirm("Chiudere la condivisione? Il codice smetterà di funzionare e la copia cifrata verrà cancellata (il file originale resta).")) return;
+      await post("/private/remove", { hash: b.dataset.unpriv }); refresh();
+    });
+
+    $("#shares-info").textContent = `${shares.length} file nelle cartelle condivise (impostazioni)`;
     const sb = $("#shares tbody");
     sb.innerHTML = shares.length ? "" : '<tr><td colspan="3" class="empty">Nessun file: aggiungi una cartella nelle impostazioni</td></tr>';
     for (const s of shares) sb.insertAdjacentHTML("beforeend", `<tr><td>${esc(s.name)}<div class="hash">${esc(s.path)}</div></td><td class="num">${mib(s.size)}</td><td>${esc(s.state)}</td></tr>`);

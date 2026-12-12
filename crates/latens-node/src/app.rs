@@ -2,7 +2,7 @@
 //! fa da relay se può, e si comanda dall'interfaccia web su localhost.
 
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
     sync::{atomic::Ordering, Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -17,12 +17,15 @@ use iroh_blobs::{
     store::fs::FsStore,
     BlobFormat, Hash,
 };
+use latens::{catalog::ContentKind, private::ShareCode};
+
 use serde::{Deserialize, Serialize};
-use tokio::sync::OnceCell;
+use tokio::{sync::OnceCell, task::AbortHandle};
 
 use crate::{
     catalog::{self, Identity},
     config::Config,
+    content::{self, PrivateShare},
     control::{Control, VeilidControl, VeilidSettings},
     data,
     relays::{self, PowIdentity, RelayBook},
@@ -66,19 +69,49 @@ pub enum DlState {
     Errore,
 }
 
+/// Cosa si sta scaricando.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum DlKind {
+    #[default]
+    File,
+    Folder,
+    /// File privato: la chiave (esadecimale) per decifrarlo.
+    Private(String),
+}
+
+impl DlKind {
+    fn content(&self) -> ContentKind {
+        match self {
+            DlKind::Folder => ContentKind::Folder,
+            _ => ContentKind::File,
+        }
+    }
+    fn label(&self) -> &'static str {
+        match self {
+            DlKind::File => "file",
+            DlKind::Folder => "cartella",
+            DlKind::Private(_) => "privato",
+        }
+    }
+}
+
 pub struct Download {
     pub hash: Hash,
+    pub kind: DlKind,
     pub name: String,
     pub state: DlState,
     pub progress: Arc<Progress>,
     pub error: Option<String>,
     pub path: Option<PathBuf>,
     pub added: u64,
+    task: Option<AbortHandle>,
 }
 
 #[derive(Serialize)]
 pub struct DownloadView {
     pub hash: String,
+    pub kind: &'static str,
     pub name: String,
     pub state: DlState,
     pub pieces_done: usize,
@@ -95,6 +128,32 @@ struct SavedDownload {
     hash: String,
     name: String,
     done: bool,
+    #[serde(default)]
+    kind: DlKind,
+    #[serde(default)]
+    path: Option<PathBuf>,
+}
+
+/// Un contenuto servito: il compito principale (annunci) e quello che risponde alle richieste.
+struct Provided {
+    main: AbortHandle,
+    serve: Arc<Mutex<Option<AbortHandle>>>,
+}
+
+/// Una cartella pubblicata come collezione.
+#[derive(Debug, Clone, Serialize)]
+pub struct FolderInfo {
+    pub path: String,
+    pub name: String,
+    pub files: usize,
+    pub size: u64,
+    pub hash: Option<String>,
+    pub state: String,
+    /// Impronta di elenco, dimensioni e date dei file: se cambia, nuova versione.
+    #[serde(skip)]
+    fingerprint: [u8; 32],
+    #[serde(skip)]
+    _tag: Option<Arc<iroh_blobs::api::TempTag>>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -113,7 +172,10 @@ pub struct App {
     pub net_status: Mutex<String>,
     identity: Arc<Identity>,
     pub shares: Mutex<BTreeMap<PathBuf, ShareInfo>>,
-    provided: Mutex<HashSet<Hash>>,
+    pub folders: Mutex<BTreeMap<PathBuf, FolderInfo>>,
+    pub private: Mutex<Vec<PrivateShare>>,
+    /// Contenuti che stiamo servendo: i compiti da fermare se smettiamo.
+    provided: Mutex<HashMap<Hash, Provided>>,
     pub downloads: Mutex<Vec<Download>>,
     pub reach: Mutex<Option<Reachability>>,
     pub relay: Mutex<RelayState>,
@@ -131,6 +193,7 @@ impl App {
         let data_dir2 = data_dir.clone();
         let identity = Arc::new(tokio::task::spawn_blocking(move || Identity::load_or_create(&data_dir2)).await??);
         let relays = RelayBook::new(config.relays.clone());
+        let data_dir_for_private = data_dir.clone();
         let app = Arc::new(App {
             data_dir,
             config: Mutex::new(config),
@@ -140,7 +203,9 @@ impl App {
             net_status: Mutex::new("collegamento alla rete dei messaggi...".into()),
             identity,
             shares: Mutex::new(BTreeMap::new()),
-            provided: Mutex::new(HashSet::new()),
+            folders: Mutex::new(BTreeMap::new()),
+            private: Mutex::new(content::load_private(&data_dir_for_private)),
+            provided: Mutex::new(HashMap::new()),
             downloads: Mutex::new(Vec::new()),
             reach: Mutex::new(None),
             relay: Mutex::new(RelayState { note: "verifica della raggiungibilità...".into(), ..Default::default() }),
@@ -148,6 +213,13 @@ impl App {
             relays,
         });
 
+        for p in app.private.lock().unwrap().clone() {
+            if let Some(code) = p.share_code() {
+                app.provide(Hash::from_bytes(code.hash), p.size, p.name.clone(), ContentKind::File, false);
+            }
+        }
+        // I download in sospeso ripartono da soli appena la rete dei messaggi è pronta.
+        app.resume_downloads();
         tokio::spawn(app.clone().connect());
         tokio::spawn(app.clone().share_loop());
         tokio::spawn(app.clone().reachability_loop());
@@ -190,7 +262,6 @@ impl App {
                 } else {
                     "pronta (rete privata Latens)".into()
                 };
-                self.resume_downloads();
             }
             Err(e) => *self.net_status.lock().unwrap() = format!("errore: {e:#}"),
         }
@@ -328,6 +399,7 @@ impl App {
     async fn share_loop(self: Arc<Self>) {
         loop {
             self.scan_shares().await;
+            self.scan_folders().await;
             tokio::time::sleep(RESCAN_EVERY).await;
         }
     }
@@ -335,7 +407,142 @@ impl App {
     /// Avvia una riscansione subito (dall'interfaccia).
     pub fn rescan_now(self: &Arc<Self>) {
         let me = self.clone();
-        tokio::spawn(async move { me.scan_shares().await });
+        tokio::spawn(async move {
+            me.scan_shares().await;
+            me.scan_folders().await;
+        });
+    }
+
+    /// Pubblica una cartella intera come collezione (una voce nel catalogo, un hash).
+    pub fn publish_folder(self: &Arc<Self>, path: PathBuf) -> Result<()> {
+        anyhow::ensure!(path.is_dir(), "{} non è una cartella", path.display());
+        {
+            let mut c = self.config.lock().unwrap();
+            if !c.published_folders.contains(&path) {
+                c.published_folders.push(path);
+                c.save(&self.data_dir)?;
+            }
+        }
+        self.rescan_now();
+        Ok(())
+    }
+
+    /// Smette di pubblicare una cartella.
+    pub fn unpublish_folder(&self, path: &Path) -> Result<()> {
+        {
+            let mut c = self.config.lock().unwrap();
+            c.published_folders.retain(|p| p != path);
+            c.save(&self.data_dir)?;
+        }
+        if let Some(info) = self.folders.lock().unwrap().remove(path) {
+            if let Some(h) = info.hash.and_then(|h| h.parse::<Hash>().ok()) {
+                self.stop_providing(h);
+            }
+        }
+        Ok(())
+    }
+
+    /// Ricostruisce le cartelle pubblicate cambiate: nuovo contenuto = nuova versione con un
+    /// hash nuovo; la versione precedente smette di essere servita e annunciata.
+    async fn scan_folders(self: &Arc<Self>) {
+        let published = self.config.lock().unwrap().published_folders.clone();
+        for path in published {
+            let mut files = Vec::new();
+            collect_files(&path, &mut files, 0);
+            files.sort();
+            let mut fp = blake3::Hasher::new();
+            for (p, size, modified) in &files {
+                fp.update(p.to_string_lossy().as_bytes());
+                fp.update(&size.to_le_bytes());
+                fp.update(&modified.to_le_bytes());
+            }
+            let fingerprint = *fp.finalize().as_bytes();
+            let previous = self.folders.lock().unwrap().get(&path).map(|f| (f.fingerprint, f.hash.clone()));
+            if previous.as_ref().is_some_and(|(f, h)| *f == fingerprint && h.is_some()) {
+                continue;
+            }
+            let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "cartella".into());
+            self.folders.lock().unwrap().insert(
+                path.clone(),
+                FolderInfo {
+                    path: path.display().to_string(),
+                    name: name.clone(),
+                    files: files.len(),
+                    size: files.iter().map(|f| f.1).sum(),
+                    hash: None,
+                    state: "preparazione".into(),
+                    fingerprint,
+                    _tag: None,
+                },
+            );
+            let built = content::build_folder(&self.store, &path).await;
+            let mut folders = self.folders.lock().unwrap();
+            let Some(info) = folders.get_mut(&path) else { continue };
+            match built {
+                Ok(b) => {
+                    info.hash = Some(b.root.to_hex().to_string());
+                    info.files = b.files;
+                    info.size = b.size;
+                    info.state = "pubblicata".into();
+                    info._tag = Some(Arc::new(b.tag));
+                    drop(folders);
+                    if let Some(old) = previous.and_then(|(_, h)| h).and_then(|h| h.parse::<Hash>().ok()) {
+                        if old != b.root {
+                            self.stop_providing(old);
+                        }
+                    }
+                    self.provide(b.root, b.size, name, ContentKind::Folder, true);
+                }
+                Err(e) => info.state = format!("errore: {e:#}"),
+            }
+        }
+    }
+
+    /// Condivide un file in privato: copia cifrata, nessun annuncio, codice da passare.
+    pub async fn share_private(self: &Arc<Self>, path: PathBuf) -> Result<PrivateShare> {
+        let share = content::create_private(&self.store, &self.data_dir, &path).await?;
+        let code = share.share_code().context("codice appena creato non valido")?;
+        {
+            let mut list = self.private.lock().unwrap();
+            list.push(share.clone());
+            content::save_private(&self.data_dir, &list)?;
+        }
+        self.provide(Hash::from_bytes(code.hash), share.size, share.name.clone(), ContentKind::File, false);
+        Ok(share)
+    }
+
+    /// Chiude una condivisione privata e cancella la sua copia cifrata.
+    pub fn stop_private(&self, hash: Hash) -> Result<()> {
+        let removed = {
+            let mut list = self.private.lock().unwrap();
+            let before = list.len();
+            let mut removed = Vec::new();
+            list.retain(|p| {
+                let keep = p.share_code().map(|c| c.hash) != Some(*hash.as_bytes());
+                if !keep {
+                    removed.push(p.file.clone());
+                }
+                keep
+            });
+            anyhow::ensure!(list.len() < before, "condivisione privata non trovata");
+            content::save_private(&self.data_dir, &list)?;
+            removed
+        };
+        self.stop_providing(hash);
+        for f in removed {
+            // La copia cifrata è nostra, nella cartella dati: si può togliere.
+            let _ = std::fs::remove_file(f);
+        }
+        Ok(())
+    }
+
+    fn stop_providing(&self, hash: Hash) {
+        if let Some(p) = self.provided.lock().unwrap().remove(&hash) {
+            p.main.abort();
+            if let Some(s) = p.serve.lock().unwrap().take() {
+                s.abort();
+            }
+        }
     }
 
     async fn scan_shares(self: &Arc<Self>) {
@@ -367,20 +574,24 @@ impl App {
                     info.hash = Some(tag.hash.to_hex().to_string());
                     info.state = "condiviso".into();
                     drop(shares);
-                    self.provide(tag.hash, size, name);
+                    self.provide(tag.hash, size, name, ContentKind::File, true);
                 }
                 Err(e) => info.state = format!("errore: {e}"),
             }
         }
     }
 
-    /// Annuncia il file nel catalogo e risponde alle richieste, una volta per hash.
-    fn provide(self: &Arc<Self>, hash: Hash, size: u64, name: String) {
-        if !self.provided.lock().unwrap().insert(hash) {
+    /// Risponde alle richieste per un contenuto e, se `announce`, lo annuncia nel catalogo.
+    /// Una volta per hash.
+    fn provide(self: &Arc<Self>, hash: Hash, size: u64, name: String, kind: ContentKind, announce: bool) {
+        let mut provided = self.provided.lock().unwrap();
+        if provided.contains_key(&hash) {
             return;
         }
         let me = self.clone();
-        tokio::spawn(async move {
+        let serve_slot: Arc<Mutex<Option<AbortHandle>>> = Arc::default();
+        let slot = serve_slot.clone();
+        let task = tokio::spawn(async move {
             // L'hash si calcola subito; l'annuncio parte quando la rete dei messaggi è pronta.
             let control = loop {
                 if let Some(c) = me.control.get() {
@@ -390,10 +601,15 @@ impl App {
             };
             let relays = me.relays.clone();
             let provider = Arc::new(Provider { control: control.clone(), store: me.store.clone(), relays, hash, size });
-            tokio::spawn(provider.serve());
+            let serve = tokio::spawn(provider.serve());
+            *slot.lock().unwrap() = Some(serve.abort_handle());
+            if !announce {
+                let _ = serve.await;
+                return;
+            }
             let identity = me.identity.clone();
             loop {
-                let (state, ok) = match catalog::publish(&control, &identity, *hash.as_bytes(), size, &name, &[]).await {
+                let (state, ok) = match catalog::publish_kind(&control, &identity, *hash.as_bytes(), kind, size, &name, &[]).await {
                     Ok(0) => ("condiviso, annuncio nel catalogo non riuscito: riprovo tra 2 minuti".to_string(), false),
                     Ok(n) => (format!("condiviso e annunciato sotto {n} parole chiave"), true),
                     Err(e) => (format!("condiviso, annuncio fallito ({e:#}): riprovo tra 2 minuti"), false),
@@ -404,16 +620,22 @@ impl App {
                         info.state = state.clone();
                     }
                 }
+                for info in me.folders.lock().unwrap().values_mut() {
+                    if info.hash.as_deref() == Some(hex_hash.as_str()) {
+                        info.state = state.replace("condiviso", "pubblicata").replace("annunciato", "annunciata");
+                    }
+                }
                 tokio::time::sleep(if ok { REANNOUNCE_EVERY } else { Duration::from_secs(120) }).await;
             }
         });
+        provided.insert(hash, Provided { main: task.abort_handle(), serve: serve_slot });
     }
 
     // -----------------------------------------------------------------------
     // Download
     // -----------------------------------------------------------------------
 
-    pub fn enqueue(self: &Arc<Self>, hash: Hash, name: String) {
+    pub fn enqueue(self: &Arc<Self>, hash: Hash, name: String, kind: DlKind) {
         {
             let mut dl = self.downloads.lock().unwrap();
             if dl.iter().any(|d| d.hash == hash && d.state != DlState::Errore) {
@@ -422,20 +644,74 @@ impl App {
             dl.retain(|d| d.hash != hash);
             dl.push(Download {
                 hash,
+                kind: kind.clone(),
                 name: name.clone(),
                 state: DlState::Attesa,
                 progress: Arc::new(Progress::default()),
                 error: None,
                 path: None,
                 added: now(),
+                task: None,
             });
         }
         self.save_downloads();
         let me = self.clone();
-        tokio::spawn(async move { me.run_download(hash, name).await });
+        let task = tokio::spawn(async move { me.run_download(hash, name, kind).await });
+        if let Some(d) = self.downloads.lock().unwrap().iter_mut().find(|d| d.hash == hash) {
+            d.task = Some(task.abort_handle());
+        }
     }
 
-    async fn run_download(self: Arc<Self>, hash: Hash, name: String) {
+    /// Scarica un file condiviso in privato, dal suo codice.
+    pub fn enqueue_code(self: &Arc<Self>, code: &str) -> Result<()> {
+        let c = ShareCode::parse(code).context("codice non valido: deve essere latens:<hash>#<chiave>")?;
+        let key = hex(&c.key);
+        self.enqueue(Hash::from_bytes(c.hash), "file privato".into(), DlKind::Private(key));
+        Ok(())
+    }
+
+    /// Riprova un download finito in errore, con lo stesso tipo (e chiave, se privato).
+    pub fn retry_download(self: &Arc<Self>, hash: Hash) -> Result<()> {
+        let (name, kind) = {
+            let dl = self.downloads.lock().unwrap();
+            let d = dl.iter().find(|d| d.hash == hash).context("download non trovato")?;
+            (d.name.clone(), d.kind.clone())
+        };
+        self.downloads.lock().unwrap().retain(|d| d.hash != hash);
+        self.enqueue(hash, name, kind);
+        Ok(())
+    }
+
+    /// Toglie un download dalla lista; se è in corso lo interrompe (i pezzi presi restano
+    /// nello store, un nuovo download dello stesso file riparte da lì).
+    pub fn remove_download(&self, hash: Hash) -> Result<()> {
+        let removed = {
+            let mut dl = self.downloads.lock().unwrap();
+            let pos = dl.iter().position(|d| d.hash == hash).context("download non trovato")?;
+            dl.remove(pos)
+        };
+        if let Some(t) = removed.task {
+            t.abort();
+        }
+        self.save_downloads();
+        Ok(())
+    }
+
+    /// Apre la cartella che contiene un download completato, con il file selezionato.
+    pub fn open_download_folder(&self, hash: Hash) -> Result<()> {
+        let path = self
+            .downloads
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|d| d.hash == hash)
+            .and_then(|d| d.path.clone())
+            .context("percorso del download non disponibile")?;
+        anyhow::ensure!(path.exists(), "{} non esiste più", path.display());
+        reveal_in_file_manager(&path)
+    }
+
+    async fn run_download(self: Arc<Self>, hash: Hash, name: String, kind: DlKind) {
         // Aspetta che la rete dei messaggi sia pronta.
         let control = loop {
             if let Some(c) = self.control.get() {
@@ -467,7 +743,7 @@ impl App {
                 }
             });
             let p = self.progress_of(hash);
-            let res = fetch(&control, &self.store, &relays, hash, &opts, p).await;
+            let res = fetch(&control, &self.store, &relays, hash, kind.content(), &opts, p).await;
             watcher.abort();
             res?;
             if folder.is_file() {
@@ -477,15 +753,30 @@ impl App {
                 );
             }
             std::fs::create_dir_all(&folder).with_context(|| format!("creazione {}", folder.display()))?;
-            let out = unique_path(&folder, &sanitize_name(&name));
-            self.store.blobs().export(hash, &out).await?;
-            Ok(out)
+            match &kind {
+                DlKind::File => {
+                    let out = unique_path(&folder, &sanitize_name(&name));
+                    self.store.blobs().export(hash, &out).await?;
+                    Ok(out)
+                }
+                DlKind::Folder => content::export_folder(&self.store, hash, &folder, &name).await,
+                DlKind::Private(key) => {
+                    let code = ShareCode::parse(&format!("{}#{key}", hash.to_hex())).context("chiave non valida")?;
+                    content::open_private(&self.store, &code, &folder).await
+                }
+            }
         }
         .await;
         match result {
             Ok(out) => {
                 if let Some(d) = self.downloads.lock().unwrap().iter_mut().find(|d| d.hash == hash) {
                     d.state = DlState::Completato;
+                    // Un file privato si chiama come l'originale solo dopo averlo aperto.
+                    if matches!(d.kind, DlKind::Private(_)) {
+                        if let Some(n) = out.file_name() {
+                            d.name = n.to_string_lossy().to_string();
+                        }
+                    }
                     d.path = Some(out);
                 }
             }
@@ -516,6 +807,7 @@ impl App {
             .iter()
             .map(|d| DownloadView {
                 hash: d.hash.to_hex().to_string(),
+                kind: d.kind.label(),
                 name: d.name.clone(),
                 state: d.state.clone(),
                 pieces_done: d.progress.pieces_done.load(Ordering::Relaxed),
@@ -536,7 +828,13 @@ impl App {
             .lock()
             .unwrap()
             .iter()
-            .map(|d| SavedDownload { hash: d.hash.to_hex().to_string(), name: d.name.clone(), done: d.state == DlState::Completato })
+            .map(|d| SavedDownload {
+                hash: d.hash.to_hex().to_string(),
+                name: d.name.clone(),
+                done: d.state == DlState::Completato,
+                kind: d.kind.clone(),
+                path: d.path.clone(),
+            })
             .collect();
         if let Ok(json) = serde_json::to_vec_pretty(&saved) {
             let _ = std::fs::write(self.data_dir.join("downloads.json"), json);
@@ -552,22 +850,42 @@ impl App {
             if s.done {
                 self.downloads.lock().unwrap().push(Download {
                     hash,
+                    kind: s.kind,
                     name: s.name,
                     state: DlState::Completato,
                     progress: Arc::new(Progress::default()),
                     error: None,
-                    path: None,
+                    path: s.path,
                     added: 0,
+                    task: None,
                 });
             } else {
-                self.enqueue(hash, s.name);
+                self.enqueue(hash, s.name, s.kind);
             }
         }
     }
 }
 
+/// Apre il gestore dei file sulla cartella che contiene `path`, con il file selezionato
+/// dove il sistema lo permette.
+fn reveal_in_file_manager(path: &Path) -> Result<()> {
+    #[cfg(windows)]
+    {
+        // explorer vuole "/select," attaccato al percorso, come argomento unico.
+        let mut arg = std::ffi::OsString::from("/select,");
+        arg.push(path.as_os_str());
+        std::process::Command::new("explorer.exe").arg(arg).spawn().context("apertura di Esplora file")?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let dir = if path.is_dir() { path } else { path.parent().unwrap_or(path) };
+        open::that(dir).context("apertura della cartella")
+    }
+}
+
 /// Raccoglie i file di una cartella (e sottocartelle, fino a 16 livelli), saltando i nascosti.
-fn collect_files(dir: &Path, out: &mut Vec<(PathBuf, u64, u64)>, depth: usize) {
+pub fn collect_files(dir: &Path, out: &mut Vec<(PathBuf, u64, u64)>, depth: usize) {
     if depth > 16 {
         return;
     }
@@ -608,7 +926,7 @@ pub fn sanitize_name(name: &str) -> String {
 }
 
 /// `nome.ext`, poi `nome (2).ext`, `nome (3).ext`... se esiste già.
-fn unique_path(folder: &Path, name: &str) -> PathBuf {
+pub fn unique_path(folder: &Path, name: &str) -> PathBuf {
     let first = folder.join(name);
     if !first.exists() {
         return first;
