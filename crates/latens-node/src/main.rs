@@ -58,9 +58,12 @@ enum Cmd {
         /// Annuncia il relay nella directory della rete
         #[arg(long)]
         announce: bool,
-        /// Porta fissa UDP/TCP del nodo Veilid (per fare da bootstrap)
+        /// Porta fissa UDP/TCP del nodo Veilid (da aprire sul firewall: nodo completo)
         #[arg(long)]
         veilid_port: Option<u16>,
+        /// Fa da bootstrap della rete privata (richiede --veilid-port e --network-key)
+        #[arg(long)]
+        bootstrap_server: bool,
         #[command(flatten)]
         net: NetOpts,
     },
@@ -117,16 +120,20 @@ enum Cmd {
         /// Tetto di banda totale di ciascun relay locale, in Mbit/s
         #[arg(long)]
         relay_total_mbit: Option<u32>,
+        /// Quanti relay simulare come saturi (rifiutano le connessioni nuove)
+        #[arg(long, default_value_t = 0)]
+        saturated_relays: usize,
     },
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     match Cli::parse().cmd {
-        Cmd::Relay { bind, public_url, limit_mbit, total_mbit, announce, veilid_port, net } => {
+        Cmd::Relay { bind, public_url, limit_mbit, total_mbit, announce, veilid_port, bootstrap_server, net } => {
             let limits = data::RelayLimits {
                 per_client: limit_mbit.map(|m| m.max(latens_node::config::MIN_RELAY_MBIT).saturating_mul(1_000_000 / 8)),
                 total: total_mbit.map(|m| m.max(latens_node::config::MIN_RELAY_MBIT) as u64 * 1_000_000 / 8),
+                load: None,
             };
             let (_server, url) = data::spawn_relay(bind, public_url.clone(), limits).await?;
             println!("relay attivo: {url}");
@@ -138,7 +145,10 @@ async fn main() -> Result<()> {
             relays::public_socket(&public).context("--public-url dev'essere http://IP-pubblico:porta")?;
             let dir = net.data.clone();
             let id = tokio::task::spawn_blocking(move || PowIdentity::load_or_create(&dir, "relay")).await??;
-            let control = start_control_on(&net, veilid_port).await?;
+            if bootstrap_server && (veilid_port.is_none() || net.network_key.is_none()) {
+                bail!("--bootstrap-server richiede --veilid-port e --network-key");
+            }
+            let control = start_control_on(&net, veilid_port, bootstrap_server).await?;
             let every = std::time::Duration::from_secs(latens::directory::ANNOUNCE_EVERY_SECS);
             let mut route: Option<Vec<u8>> = None;
             loop {
@@ -243,8 +253,8 @@ async fn main() -> Result<()> {
             println!("salvato in {}", out.display());
         }
         Cmd::App { data, headless } => latens_node::app::run_blocking_web(data, headless).await?,
-        Cmd::Demo { size_mb, relays, providers, interrupt_ms, kill_provider_ms, relay_total_mbit } => {
-            demo(size_mb, relays, providers, interrupt_ms, kill_provider_ms, relay_total_mbit).await?
+        Cmd::Demo { size_mb, relays, providers, interrupt_ms, kill_provider_ms, relay_total_mbit, saturated_relays } => {
+            demo(size_mb, relays, providers, interrupt_ms, kill_provider_ms, relay_total_mbit, saturated_relays).await?
         }
     }
     Ok(())
@@ -266,18 +276,18 @@ async fn relay_book(net: &NetOpts, control: &Control) -> Result<Arc<RelayBook>> 
 }
 
 async fn start_control(net: &NetOpts) -> Result<Control> {
-    start_control_on(net, None).await
+    start_control_on(net, None, false).await
 }
 
-async fn start_control_on(net: &NetOpts, listen_port: Option<u16>) -> Result<Control> {
-    if net.network_key.is_none() {
-        println!("attenzione: nessuna --network-key, uso la rete Veilid pubblica (solo per prove)");
+async fn start_control_on(net: &NetOpts, listen_port: Option<u16>, bootstrap_server: bool) -> Result<Control> {
+    match &net.network_key {
+        None => println!("collegamento alla rete dei messaggi (Veilid pubblica)..."),
+        Some(_) => println!("collegamento alla rete dei messaggi (rete privata Latens)..."),
     }
-    println!("collegamento alla rete dei messaggi...");
     let t = Instant::now();
     let c = VeilidControl::start(
         &latens_node::control::veilid_dir(&net.data, net.network_key.as_deref()),
-        VeilidSettings { network_key: net.network_key.clone(), bootstrap: net.bootstrap.clone(), listen_port },
+        VeilidSettings { network_key: net.network_key.clone(), bootstrap: net.bootstrap.clone(), listen_port, bootstrap_server },
     )
     .await?;
     println!("rete dei messaggi pronta in {:.1} s", t.elapsed().as_secs_f64());
@@ -314,6 +324,7 @@ async fn demo(
     interrupt_ms: Option<u64>,
     kill_provider_ms: Option<u64>,
     relay_total_mbit: Option<u32>,
+    saturated_relays: usize,
 ) -> Result<()> {
     if n_relays == 0 || n_providers == 0 {
         bail!("servono almeno un relay e un fornitore");
@@ -323,13 +334,19 @@ async fn demo(
 
     let mut servers = Vec::new();
     let mut relays = Vec::new();
-    for _ in 0..n_relays {
-        let (s, url) = data::spawn_relay(
-            ([127, 0, 0, 1], 0).into(),
-            None,
-            data::RelayLimits { per_client: None, total: relay_total_mbit.map(|m| m as u64 * 1_000_000 / 8) },
-        )
-        .await?;
+    for i in 0..n_relays {
+        let limits = if i < saturated_relays {
+            // Relay saturo: tetto di 10 Mbit/s e una linea che risulta sempre piena.
+            let load = Arc::new(latens_node::load::NetLoad::default());
+            load.set(u64::MAX / 4);
+            data::RelayLimits { per_client: None, total: Some(10_000_000 / 8), load: Some(load) }
+        } else {
+            data::RelayLimits { per_client: None, total: relay_total_mbit.map(|m| m as u64 * 1_000_000 / 8), load: None }
+        };
+        let (s, url) = data::spawn_relay(([127, 0, 0, 1], 0).into(), None, limits).await?;
+        if i < saturated_relays {
+            println!("relay {url} simulato saturo");
+        }
         relays.push(url.to_string());
         servers.push(s);
     }

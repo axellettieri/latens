@@ -22,6 +22,9 @@ pub struct Config {
     pub bootstrap: Vec<String>,
     /// Porta TCP del relay integrato.
     pub relay_port: u16,
+    /// Porta UDP/TCP del nodo Veilid (0 = casuale). Aperta sul router, rende il nodo
+    /// raggiungibile in entrata: un nodo completo della rete dei messaggi.
+    pub veilid_port: u16,
     /// Banda massima che il relay integrato accetta da ciascun client, in Mbit/s (minimo 2).
     pub relay_limit_mbit: u32,
     /// Banda massima totale del relay integrato, in Mbit/s per direzione (vuoto = nessun tetto).
@@ -43,6 +46,7 @@ impl Default for Config {
             network_key: None,
             bootstrap: Vec::new(),
             relay_port: 3340,
+            veilid_port: 5150,
             relay_limit_mbit: 50,
             relay_total_mbit: None,
             relay_public_url: None,

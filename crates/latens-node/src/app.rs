@@ -164,13 +164,29 @@ impl App {
             (c.network_key.clone(), c.bootstrap.clone())
         };
         let public = network_key.is_none();
-        match VeilidControl::start(&crate::control::veilid_dir(&self.data_dir, network_key.as_deref()), VeilidSettings { network_key, bootstrap, listen_port: None }).await {
+        let port = self.config.lock().unwrap().veilid_port;
+        let dir = crate::control::veilid_dir(&self.data_dir, network_key.as_deref());
+        let settings = |listen_port| VeilidSettings {
+            network_key: network_key.clone(),
+            bootstrap: bootstrap.clone(),
+            listen_port,
+            bootstrap_server: false,
+        };
+        let started = match VeilidControl::start(&dir, settings((port != 0).then_some(port))).await {
+            // Porta occupata (un'altra istanza?): meglio un nodo con porta casuale che nessun nodo.
+            Err(e) if port != 0 && !format!("{e:#}").contains("non pronta") => {
+                println!("porta Veilid {port} non utilizzabile ({e:#}), riprovo con una porta casuale");
+                VeilidControl::start(&dir, settings(None)).await
+            }
+            r => r,
+        };
+        match started {
             Ok(c) => {
                 let control = Control::Veilid(c);
                 self.relays.spawn_refresh(control.clone(), DIRECTORY_REFRESH_EVERY);
                 let _ = self.control.set(control);
                 *self.net_status.lock().unwrap() = if public {
-                    "pronta (rete Veilid pubblica: solo per prove)".into()
+                    "pronta (rete Veilid pubblica)".into()
                 } else {
                     "pronta (rete privata Latens)".into()
                 };
@@ -298,6 +314,7 @@ impl App {
         let limits = data::RelayLimits {
             per_client: Some(limit_mbit.saturating_mul(1_000_000 / 8)),
             total: total_mbit.map(|m| m as u64 * 1_000_000 / 8),
+            load: None,
         };
         let (server, _) = data::spawn_relay(([0, 0, 0, 0], port).into(), Some(url.to_string()), limits).await?;
         *self.relay_server.lock().unwrap() = Some((server, url.to_string()));
