@@ -622,7 +622,7 @@ impl App {
                 }
                 for info in me.folders.lock().unwrap().values_mut() {
                     if info.hash.as_deref() == Some(hex_hash.as_str()) {
-                        info.state = state.replace("condiviso", "pubblicata");
+                        info.state = state.replace("condiviso", "pubblicata").replace("annunciato", "annunciata");
                     }
                 }
                 tokio::time::sleep(if ok { REANNOUNCE_EVERY } else { Duration::from_secs(120) }).await;

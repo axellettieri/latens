@@ -100,7 +100,9 @@ enum Cmd {
     },
     /// Cerca nel catalogo i file che contengono tutte le parole indicate
     Search {
-        query: String,
+        /// Parole da cercare (anche senza virgolette)
+        #[arg(required = true, num_args = 1..)]
+        query: Vec<String>,
         #[command(flatten)]
         net: NetOpts,
     },
@@ -341,7 +343,7 @@ async fn main() -> Result<()> {
         Cmd::Search { query, net } => {
             let control = start_control(&net).await?;
             let t = Instant::now();
-            let res = catalog::search(&control, &query).await;
+            let res = catalog::search(&control, &query.join(" ")).await;
             control.shutdown().await;
             let hits = res?;
             println!("{} risultati in {:.1} s", hits.len(), t.elapsed().as_secs_f64());
