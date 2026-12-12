@@ -163,6 +163,19 @@ async fn main() -> Result<()> {
                         Err(e) => println!("verifiche non ancora disponibili: {e:#}"),
                     }
                 }
+                if let Some(t) = control.traffic().filter(|t| t.seconds > 0) {
+                    let day = 86_400.0 / t.seconds as f64;
+                    println!(
+                        "traffico Veilid: {:.1}/{:.1} KB/s adesso, {:.1} MB scaricati / {:.1} MB inviati in {} min (≈ {:.0} MB al giorno), {} nodi",
+                        t.bps_down as f64 / 1e3,
+                        t.bps_up as f64 / 1e3,
+                        t.total_down as f64 / 1e6,
+                        t.total_up as f64 / 1e6,
+                        t.seconds / 60,
+                        (t.total_down + t.total_up) as f64 / 1e6 * day,
+                        t.peers
+                    );
+                }
                 let wait = match relays::announce(&control, &id, &public, limit_mbit.unwrap_or(0), route.clone().unwrap_or_default()).await {
                     Ok(()) => {
                         match relays::read_directory(&control).await {

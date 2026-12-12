@@ -123,6 +123,18 @@
 </main>
 
 <script>
+function byteStr(b) {
+  const u = ["B", "KB", "MB", "GB", "TB"]; let i = 0;
+  while (b >= 1000 && i < u.length - 1) { b /= 1000; i++; }
+  return (i ? b.toFixed(1) : Math.round(b)) + " " + u[i];
+}
+function traffico(t) {
+  const now = "adesso ↓ " + byteStr(t.bps_down) + "/s ↑ " + byteStr(t.bps_up) + "/s, " + t.peers + " nodi";
+  if (t.seconds < 60) return now;
+  const day = 86400 / t.seconds;
+  return now + "; dall'avvio ↓ " + byteStr(t.total_down) + " ↑ " + byteStr(t.total_up) +
+    " (≈ " + byteStr((t.total_down + t.total_up) * day) + " al giorno)";
+}
 const token = new URLSearchParams(location.hash.slice(1)).get("t") || sessionStorage.getItem("latens-token");
 if (token) { sessionStorage.setItem("latens-token", token); history.replaceState(null, "", "/"); }
 
@@ -205,6 +217,7 @@ async function refresh() {
       ["IPv4 pubblico (router)", r.external_ipv4 || "—"], ["Porta aperta via UPnP", r.upnp_mapped ? "sì" : "no"],
       ["IPv6 globale", r.ipv6 || "—"], ["Relay integrato", st.relay.note + (st.relay.url ? " — " + st.relay.url : "")],
       ["Relay noti", st.relays_known + " (" + st.relays_directory + " dalla directory)"],
+      ["Traffico rete dei messaggi", st.veilid_traffic ? traffico(st.veilid_traffic) : "—"],
       ["Porta della rete dei messaggi", st.veilid_port ? st.veilid_port + " UDP/TCP: aprila sul router per essere un nodo completo" : "casuale"],
       ["File condivisi", st.shares], ["Download attivi", st.downloads_active],
     ].map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join("");

@@ -105,6 +105,14 @@ impl Control {
         }
     }
 
+    /// Traffico della rete dei messaggi (solo Veilid).
+    pub fn traffic(&self) -> Option<VeilidTraffic> {
+        match self {
+            Control::Mem(_) => None,
+            Control::Veilid(c) => Some(c.state.lock().unwrap().traffic),
+        }
+    }
+
     pub async fn shutdown(self) {
         if let Control::Veilid(c) = self {
             c.api.shutdown().await;
@@ -222,6 +230,24 @@ struct VeilidState {
     routes: HashMap<String, mpsc::Sender<IncomingCall>>,
     /// Record osservati -> canale delle notifiche di cambiamento.
     watches: HashMap<String, mpsc::Sender<Vec<u32>>>,
+    traffic: VeilidTraffic,
+}
+
+/// Traffico della rete dei messaggi misurato da Veilid stesso.
+#[derive(Debug, Clone, Copy, Default, serde::Serialize)]
+pub struct VeilidTraffic {
+    /// Byte al secondo adesso.
+    pub bps_down: u64,
+    pub bps_up: u64,
+    /// Byte totali dall'avvio (somma delle misure).
+    pub total_down: u64,
+    pub total_up: u64,
+    /// Secondi coperti dai totali.
+    pub seconds: u64,
+    /// Nodi con cui si è parlato di recente.
+    pub peers: usize,
+    #[serde(skip)]
+    last: Option<std::time::Instant>,
 }
 
 /// Cartella dello stato Veilid per una rete: ogni chiave di rete ha la sua, così i nodi
@@ -334,6 +360,21 @@ impl VeilidControl {
                                 .collect();
                             let _ = tx.try_send(subkeys);
                         }
+                    }
+                    VeilidUpdate::Network(n) => {
+                        let mut st = state2.lock().unwrap();
+                        let t = &mut st.traffic;
+                        let (down, up) = (n.bps_down.as_u64(), n.bps_up.as_u64());
+                        if let Some(last) = t.last {
+                            let dt = last.elapsed().as_secs_f64();
+                            t.total_down += (down as f64 * dt) as u64;
+                            t.total_up += (up as f64 * dt) as u64;
+                            t.seconds += dt as u64;
+                        }
+                        t.last = Some(std::time::Instant::now());
+                        t.bps_down = down;
+                        t.bps_up = up;
+                        t.peers = n.peers.len();
                     }
                     VeilidUpdate::Shutdown => break,
                     _ => {}
