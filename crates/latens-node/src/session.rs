@@ -21,19 +21,27 @@ use iroh_blobs::{
     protocol::{ChunkRanges, GetRequest},
     BlobsProtocol, Hash,
 };
-use latens::proto::{
-    commit, decode, encode, open, pair_context, relays_digest, seal, select_relay, table_keys, Bytes32,
-    Call, OfferId, Reply, Request, Role, SessionId, VERSION,
+use latens::{
+    directory::{acceptable, intersect},
+    proto::{
+        commit, decode, encode, open, pair_context, seal, select_relay, table_keys, Bytes32, Call, OfferId, Reply,
+        Request, Role, SessionId, VERSION,
+    },
 };
 use tokio::task::JoinSet;
 
 use crate::{
     control::{Control, IncomingCall},
     data::{new_secret, random32, relay_only_endpoint, GatedBlobs},
+    relays::RelayBook,
 };
 
 /// Quanto il richiedente aspetta un'offerta prima di ripubblicare la richiesta.
-const OFFER_TIMEOUT: Duration = Duration::from_secs(90);
+/// I primi giri sono corti: una richiesta nuova in un'altra casella si propaga prima di una
+/// vecchia che i fornitori non hanno ancora visto.
+fn offer_timeout(round: usize) -> Duration {
+    Duration::from_secs(if round <= 2 { 30 } else { 90 })
+}
 /// Una richiesta vale finché il richiedente può aspettarla: dopo viene ignorata.
 const REQUEST_MAX_AGE: Duration = Duration::from_secs(180);
 /// Durata massima di un trasferimento lato fornitore.
@@ -73,7 +81,7 @@ pub fn hex(b: &[u8]) -> String {
 pub struct Provider {
     pub control: Control,
     pub store: Store,
-    pub relays: Vec<String>,
+    pub relays: Arc<RelayBook>,
     pub hash: Hash,
     pub size: u64,
 }
@@ -115,22 +123,36 @@ impl Provider {
         let secret = new_secret();
         let endpoint_b = *secret.public().as_bytes();
 
-        // 1. Offerta con il nostro impegno; A risponde con il suo.
-        let msg = Call::Offer {
+        // 1. Offerta con il nostro impegno e i relay che conosciamo; A risponde con il suo
+        //    impegno e la lista comune.
+        let my_relays = self.relays.current();
+        let msg = encode(&Call::Offer {
             session,
             offer,
             commit_b: commit(&reveal_b, Role::Provider, &ctx),
             size: self.size,
-            relays_digest: relays_digest(&self.relays),
+            relays: my_relays.clone(),
+        });
+        // La route del richiedente può non essersi ancora propagata: un secondo tentativo.
+        let raw = match self.control.call(&req.route, msg.clone()).await {
+            Ok(r) => r,
+            Err(e) => {
+                println!("[{tag}] offerta senza risposta ({e:#}), riprovo tra 5 s");
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                self.control.call(&req.route, msg).await?
+            }
         };
-        let reply: Reply = decode(&self.control.call(&req.route, encode(&msg)).await?)
-            .ok_or_else(|| anyhow!("risposta all'offerta illeggibile"))?;
-        let (commit_a, endpoint_a) = match reply {
-            Reply::Accept { commit_a, endpoint_a } => (commit_a, endpoint_a),
+        let reply: Reply = decode(&raw).ok_or_else(|| anyhow!("risposta all'offerta illeggibile"))?;
+        let (commit_a, endpoint_a, common) = match reply {
+            Reply::Accept { commit_a, endpoint_a, relays } => (commit_a, endpoint_a, relays),
             Reply::Busy => return Ok(None),
             Reply::Error(e) => bail!("offerta rifiutata: {e}"),
             other => bail!("risposta inattesa: {other:?}"),
         };
+
+        if !acceptable(&my_relays, &common) {
+            bail!("lista comune dei relay non accettabile ({} su {} nostri)", common.len(), my_relays.len());
+        }
 
         // 2. Entrambi impegnati: riveliamo, A rivela a sua volta.
         let msg = Call::Reveal { session, offer, reveal_b, endpoint_b };
@@ -146,7 +168,7 @@ impl Provider {
         }
 
         // 3. Relay estratto: ci colleghiamo e serviamo solo l'endpoint di A.
-        let relay = parse_relay(&self.relays, select_relay(&self.relays, &reveal_a, &reveal_b, &ctx))?;
+        let relay = parse_relay(&common, select_relay(&common, &reveal_a, &reveal_b, &ctx))?;
         println!("[{tag}] relay estratto: {relay} (trattativa {:.1} s)", t.elapsed().as_secs_f64());
         let expected = EndpointId::from_bytes(&endpoint_a).context("endpoint del richiedente non valido")?;
         let ep = relay_only_endpoint(secret, relay, vec![iroh_blobs::ALPN.to_vec()]).await?;
@@ -259,12 +281,13 @@ struct Pending {
     commit_b: Bytes32,
     reveal_a: Bytes32,
     secret: SecretKey,
+    relays: Vec<String>,
 }
 
 pub async fn fetch(
     control: &Control,
     store: &Store,
-    relays: &[String],
+    relays: &RelayBook,
     hash: Hash,
     opts: &FetchOptions,
     progress: Option<Arc<Progress>>,
@@ -273,7 +296,6 @@ pub async fn fetch(
     let t0 = Instant::now();
     let file_hash: Bytes32 = *hash.as_bytes();
     let keys = table_keys(&file_hash);
-    let my_digest = relays_digest(relays);
 
     let mut pieces: Option<Arc<Mutex<Pieces>>> = None;
     let mut resumed = 0usize;
@@ -285,7 +307,8 @@ pub async fn fetch(
         let session: SessionId = random16();
         let mut listener = control.listen().await?;
         let req = Request { version: VERSION, session, route: listener.route.clone(), created: now() };
-        control.publish_request(&file_hash, seal(&keys.seal_key, &encode(&req), random24())).await?;
+        let slot = control.publish_request(&file_hash, seal(&keys.seal_key, &encode(&req), random24())).await?;
+        let round_timeout = offer_timeout(round);
         println!(
             "richiesta pubblicata (giro {round}) a {:.1} s, attendo fornitori...",
             t0.elapsed().as_secs_f64()
@@ -302,7 +325,7 @@ pub async fn fetch(
             // Offerte rimaste a metà (fornitore sparito prima di rivelare) scadono dopo 60 s.
             pending.retain(|_, p| p.since.elapsed() < Duration::from_secs(60));
             let active = workers.len() + pending.len();
-            let wait = OFFER_TIMEOUT.saturating_sub(idle_since.elapsed());
+            let wait = round_timeout.saturating_sub(idle_since.elapsed());
             if active == 0 && wait.is_zero() {
                 break; // nessun fornitore da troppo: si ripubblica
             }
@@ -310,9 +333,11 @@ pub async fn fetch(
                 call = listener.calls.recv() => {
                     let Some(IncomingCall { msg, reply }) = call else { break };
                     let answer = match decode::<Call>(&msg) {
-                        Some(Call::Offer { session: s, offer, commit_b, size, relays_digest: d }) if s == session => {
-                            if d != my_digest {
-                                Reply::Error("lista dei relay diversa".into())
+                        Some(Call::Offer { session: s, offer, commit_b, size, relays: theirs }) if s == session => {
+                            let mine = relays.current();
+                            let common = intersect(&mine, &theirs);
+                            if !acceptable(&theirs, &common) || common.len() * 2 < mine.len() {
+                                Reply::Error(format!("troppo pochi relay in comune ({} su {}/{})", common.len(), mine.len(), theirs.len()))
                             } else if active >= opts.max_sources {
                                 Reply::Busy
                             } else {
@@ -330,8 +355,8 @@ pub async fn fetch(
                                 let secret = new_secret();
                                 let endpoint_a = *secret.public().as_bytes();
                                 let commit_a = commit(&reveal_a, Role::Requester, &pair_context(&session, &offer));
-                                pending.insert(offer, Pending { since: Instant::now(), commit_b, reveal_a, secret });
-                                Reply::Accept { commit_a, endpoint_a }
+                                pending.insert(offer, Pending { since: Instant::now(), commit_b, reveal_a, secret, relays: common.clone() });
+                                Reply::Accept { commit_a, endpoint_a, relays: common }
                             }
                         }
                         Some(Call::Reveal { session: s, offer, reveal_b, endpoint_b }) if s == session => {
@@ -342,7 +367,7 @@ pub async fn fetch(
                                     if commit(&reveal_b, Role::Provider, &ctx) != p.commit_b {
                                         Reply::Error("impegno non rispettato".into())
                                     } else {
-                                        let relay = parse_relay(relays, select_relay(relays, &p.reveal_a, &reveal_b, &ctx))?;
+                                        let relay = parse_relay(&p.relays, select_relay(&p.relays, &p.reveal_a, &reveal_b, &ctx))?;
                                         first_negotiation.get_or_insert(t0.elapsed());
                                         transfer_start.get_or_insert_with(Instant::now);
                                         println!("fornitore {} su {relay} ({:.1} s)", hex(&offer[..3]), t0.elapsed().as_secs_f64());
@@ -370,6 +395,11 @@ pub async fn fetch(
                 }
                 _ = tokio::time::sleep(wait.clamp(Duration::from_millis(100), Duration::from_secs(5))) => {}
             }
+        }
+
+        // La richiesta di questo giro non serve più: la togliamo dalla tabella.
+        if let Some(slot) = slot {
+            control.clear_request(&file_hash, slot).await.ok();
         }
 
         // Fine giro: chi lavora ancora finisce i suoi pezzi.
@@ -420,7 +450,7 @@ async fn source_worker(
     let res: Result<()> = async {
         let ep = relay_only_endpoint(secret, relay.clone(), vec![]).await?;
         let peer = EndpointId::from_bytes(&endpoint_b).context("endpoint del fornitore non valido")?;
-        let addr = EndpointAddr::from_parts(peer, [TransportAddr::Relay(relay.clone())]);
+        let addr = EndpointAddr::from_parts(peer, [TransportAddr::Relay(crate::data::dial_url(&relay))]);
         let mut conn = None;
         for _ in 0..20 {
             match ep.connect(addr.clone(), iroh_blobs::ALPN).await {

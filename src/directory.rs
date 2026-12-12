@@ -1,0 +1,158 @@
+//! Directory dei relay.
+//!
+//! Ogni nodo raggiungibile dall'esterno fa da relay e si annuncia in un record condiviso
+//! della DHT (stesso schema delle tabelle: proprietario derivato da un seme noto, 64 caselle).
+//! Un annuncio dice: a questo URL c'è un relay, con questo limite di banda, e questa è la
+//! private route a cui chiedere una verifica di raggiungibilità. È firmato dall'identità del
+//! nodo (con proof-of-work) e scade presto: chi ha l'IP dinamico si riannuncia a ogni cambio.
+//!
+//! Gli indirizzi dei relay sono pubblici per natura; quello che resta nascosto è *chi
+//! trasferisce cosa*, perché il relay di ogni trasferimento lo estraggono le due parti.
+
+use serde::{Deserialize, Serialize};
+
+use crate::proto::Bytes32;
+
+pub const DIRECTORY_VERSION: u8 = 1;
+
+/// Caselle del record della directory.
+pub const DIRECTORY_SLOTS: u16 = 64;
+
+/// Un annuncio più vecchio di così è scaduto.
+pub const ANNOUNCE_MAX_AGE_SECS: u64 = 30 * 60;
+
+/// Ogni quanto un relay ripubblica il proprio annuncio (e subito, se cambia indirizzo).
+pub const ANNOUNCE_EVERY_SECS: u64 = 10 * 60;
+
+/// Relay al massimo in una lista scambiata durante la trattativa.
+pub const MAX_RELAYS: usize = 64;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayAnnounce {
+    pub version: u8,
+    /// URL pubblico del relay, es. `http://94.165.167.39:3340`.
+    pub url: String,
+    /// Banda massima per client in Mbit/s.
+    pub limit_mbit: u32,
+    /// Private route Veilid a cui chiedere verifiche di raggiungibilità (vuota = non le offre).
+    pub probe_route: Vec<u8>,
+    /// Secondi Unix della pubblicazione.
+    pub created: u64,
+    /// Chiave pubblica Ed25519 dell'identità del nodo.
+    pub node: Bytes32,
+    /// Proof-of-work dell'identità (vedi [`crate::pow`]).
+    pub id_pow: u64,
+    /// Firma Ed25519 di [`RelayAnnounce::signing_bytes`].
+    pub signature: Vec<u8>,
+}
+
+impl RelayAnnounce {
+    pub fn signing_bytes(&self) -> Vec<u8> {
+        let unsigned =
+            (self.version, &self.url, self.limit_mbit, &self.probe_route, self.created, &self.node, self.id_pow);
+        let mut out = b"latens v1 relay announce".to_vec();
+        out.extend(postcard::to_allocvec(&unsigned).expect("serializzazione in memoria"));
+        out
+    }
+}
+
+/// Chiavi del record della directory: uguali per tutti i nodi della rete.
+pub struct DirectoryKeys {
+    pub owner_seed: Bytes32,
+    pub seal_key: Bytes32,
+}
+
+pub fn directory_keys() -> DirectoryKeys {
+    DirectoryKeys {
+        owner_seed: blake3::derive_key("latens v1 relay directory owner", b"directory"),
+        seal_key: blake3::derive_key("latens v1 relay directory seal", b"directory"),
+    }
+}
+
+/// Richiesta di verifica: "prova a collegarti a questo URL".
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProbeCall {
+    pub url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProbeReply {
+    Reachable,
+    Unreachable(String),
+}
+
+/// Forma canonica di un URL di relay: senza barra finale.
+pub fn canonical(url: &str) -> String {
+    url.trim().trim_end_matches('/').to_string()
+}
+
+/// Lista canonica: URL canonici, ordinati, senza duplicati, al massimo [`MAX_RELAYS`].
+pub fn normalize_relays(list: &[String]) -> Vec<String> {
+    let mut v: Vec<String> = list.iter().map(|s| canonical(s)).filter(|s| !s.is_empty()).collect();
+    v.sort_unstable();
+    v.dedup();
+    v.truncate(MAX_RELAYS);
+    v
+}
+
+/// Relay in comune tra la propria lista e quella dell'altro, in forma canonica.
+pub fn intersect(mine: &[String], theirs: &[String]) -> Vec<String> {
+    let mine = normalize_relays(mine);
+    let theirs = normalize_relays(theirs);
+    mine.into_iter().filter(|r| theirs.binary_search(r).is_ok()).collect()
+}
+
+/// Regola di accettazione di una lista comune proposta dall'altra parte: dev'essere
+/// contenuta nella nostra e coprirne almeno metà. Così nessuno dei due può restringere
+/// la scelta a pochi relay suoi: al massimo raddoppia le proprie probabilità.
+pub fn acceptable(mine: &[String], common: &[String]) -> bool {
+    let mine = normalize_relays(mine);
+    let common = normalize_relays(common);
+    !common.is_empty()
+        && common.iter().all(|r| mine.binary_search(r).is_ok())
+        && common.len() * 2 >= mine.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn l(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn intersezione_canonica() {
+        let a = l(&["http://b:1/", "http://a:1", "http://c:1"]);
+        let b = l(&["http://a:1/", "http://c:1", "http://d:1"]);
+        assert_eq!(intersect(&a, &b), l(&["http://a:1", "http://c:1"]));
+    }
+
+    #[test]
+    fn lista_comune_troppo_ristretta_rifiutata() {
+        let mine = l(&["http://a:1", "http://b:1", "http://c:1", "http://d:1"]);
+        assert!(acceptable(&mine, &l(&["http://a:1", "http://b:1"])));
+        assert!(!acceptable(&mine, &l(&["http://a:1"])));
+        assert!(!acceptable(&mine, &l(&["http://a:1", "http://x:1"])));
+        assert!(!acceptable(&mine, &[]));
+        assert!(acceptable(&l(&["http://a:1"]), &l(&["http://a:1/"])));
+    }
+
+    #[test]
+    fn annuncio_firmabile_e_codificabile() {
+        let a = RelayAnnounce {
+            version: DIRECTORY_VERSION,
+            url: "http://1.2.3.4:3340".into(),
+            limit_mbit: 50,
+            probe_route: vec![1, 2, 3],
+            created: 10,
+            node: [7; 32],
+            id_pow: 99,
+            signature: vec![],
+        };
+        let mut b = a.clone();
+        b.url = "http://1.2.3.5:3340".into();
+        assert_ne!(a.signing_bytes(), b.signing_bytes());
+        assert_eq!(crate::proto::decode::<RelayAnnounce>(&crate::proto::encode(&a)), Some(a));
+    }
+}

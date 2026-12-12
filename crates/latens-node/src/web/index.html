@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" type="image/png" href="/favicon.png">
 <title>Latens</title>
 <style>
   :root {
@@ -93,7 +94,7 @@
       <textarea name="shared_folders"></textarea>
       <label>Cartella dei download</label>
       <input type="text" name="download_folder">
-      <label>Relay dati <small>uno per riga; deve essere la stessa lista per tutti i nodi</small></label>
+      <label>Relay di partenza <small>uno per riga, facoltativi: gli altri arrivano dalla directory della rete</small></label>
       <textarea name="relays" placeholder="http://relay.esempio.it:3340"></textarea>
       <label>Chiave della rete Latens <small>vuota = rete Veilid pubblica, solo per prove</small></label>
       <input type="text" name="network_key">
@@ -103,7 +104,7 @@
       <input type="number" name="relay_port" min="1" max="65535">
       <label>Banda massima del relay per client, in Mbit/s <small>minimo 2: fare da relay è obbligatorio</small></label>
       <input type="number" name="relay_limit_mbit" min="2">
-      <label>URL pubblico del relay <small>solo se hai aperto la porta a mano sul router, es. http://tuo-ip:3340</small></label>
+      <label>URL pubblico fisso del relay <small>di solito vuoto: l'indirizzo attuale viene rilevato e riverificato da solo, anche con IP dinamico</small></label>
       <input type="text" name="relay_public_url">
       <label>Fornitori in parallelo per download</label>
       <input type="number" name="max_sources" min="1" max="16">
@@ -199,6 +200,7 @@ async function refresh() {
       ["Raggiungibilità", r.summary || "verifica in corso..."], ["IPv4 locale", r.local_ipv4 || "—"],
       ["IPv4 pubblico (router)", r.external_ipv4 || "—"], ["Porta aperta via UPnP", r.upnp_mapped ? "sì" : "no"],
       ["IPv6 globale", r.ipv6 || "—"], ["Relay integrato", st.relay.note + (st.relay.url ? " — " + st.relay.url : "")],
+      ["Relay noti", st.relays_known + " (" + st.relays_directory + " dalla directory)"],
       ["File condivisi", st.shares], ["Download attivi", st.downloads_active],
     ].map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join("");
 

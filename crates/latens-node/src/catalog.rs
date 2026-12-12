@@ -6,17 +6,20 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use anyhow::{anyhow, Context, Result};
-use ed25519_dalek::{Signer, SigningKey, Verifier, VerifyingKey};
+use anyhow::Result;
 use latens::{
     catalog::{
         keyword_keys, normalize_keywords, size_mib, CatalogEntry, CATALOG_SLOTS, CATALOG_VERSION,
-        ENTRY_MAX_AGE_SECS, MAX_KEYWORDS,
+        ENTRY_MAX_AGE_SECS, MAX_KEYWORDS, MAX_PER_PUBLISHER,
     },
+    pow::{id_pow_ok, ID_POW_BITS},
     proto::{decode, encode, open, seal, Bytes32},
 };
 
-use crate::control::Control;
+use crate::{
+    control::Control,
+    relays::{verify, PowIdentity},
+};
 
 fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
@@ -24,27 +27,16 @@ fn now() -> u64 {
 
 /// Pseudonimo con cui il nodo firma le voci che pubblica. Resta uguale tra un avvio e l'altro
 /// (serve alla reputazione), ma non è legato all'IP né all'identità del nodo sulle reti.
-pub struct Identity {
-    key: SigningKey,
-}
+/// Vale solo con il suo proof-of-work: identità usa e getta costano tempo a chi fa spam.
+pub struct Identity(PowIdentity);
 
 impl Identity {
     pub fn load_or_create(data_dir: &Path) -> Result<Self> {
-        std::fs::create_dir_all(data_dir)?;
-        let path = data_dir.join("pseudonimo.key");
-        let seed: [u8; 32] = match std::fs::read(&path) {
-            Ok(b) => b.try_into().map_err(|_| anyhow!("{} danneggiato", path.display()))?,
-            Err(_) => {
-                let seed = crate::data::random32();
-                std::fs::write(&path, seed).with_context(|| format!("scrittura {}", path.display()))?;
-                seed
-            }
-        };
-        Ok(Self { key: SigningKey::from_bytes(&seed) })
+        Ok(Self(PowIdentity::load_or_create(data_dir, "pseudonimo")?))
     }
 
     pub fn public(&self) -> Bytes32 {
-        self.key.verifying_key().to_bytes()
+        self.0.public()
     }
 }
 
@@ -60,9 +52,9 @@ fn read_entry(seal_key: &Bytes32, data: &[u8], now: u64) -> Option<CatalogEntry>
     if entry.version != CATALOG_VERSION || now.saturating_sub(entry.created) > ENTRY_MAX_AGE_SECS {
         return None;
     }
-    let vk = VerifyingKey::from_bytes(&entry.publisher).ok()?;
-    let sig = ed25519_dalek::Signature::from_slice(&entry.signature).ok()?;
-    vk.verify(&entry.signing_bytes(), &sig).ok()?;
+    if !id_pow_ok(&entry.publisher, entry.id_pow, ID_POW_BITS) || !verify(&entry.publisher, &entry.signing_bytes(), &entry.signature) {
+        return None;
+    }
     Some(entry)
 }
 
@@ -97,9 +89,10 @@ pub async fn publish(
         keywords: keywords.clone(),
         created: now(),
         publisher: identity.public(),
+        id_pow: identity.0.pow,
         signature: Vec::new(),
     };
-    entry.signature = identity.key.sign(&entry.signing_bytes()).to_bytes().to_vec();
+    entry.signature = identity.0.sign(&entry.signing_bytes());
     let plain = encode(&entry);
 
     let mut jobs = tokio::task::JoinSet::new();
@@ -140,12 +133,18 @@ pub async fn publish(
         });
     }
     let mut ok = 0;
+    let mut last_err = None;
     while let Some(res) = jobs.join_next().await {
-        if matches!(res, Ok(Ok(()))) {
-            ok += 1;
+        match res {
+            Ok(Ok(())) => ok += 1,
+            Ok(Err(e)) => last_err = Some(e),
+            Err(e) => last_err = Some(anyhow::anyhow!("{e}")),
         }
     }
-    Ok(ok)
+    match (ok, last_err) {
+        (0, Some(e)) => Err(e),
+        (n, _) => Ok(n),
+    }
 }
 
 /// Un risultato di ricerca: un file, con quanti pseudonimi diversi lo hanno annunciato.
@@ -170,7 +169,15 @@ pub async fn search(control: &Control, query: &str) -> Result<Vec<SearchHit>> {
             let keys = keyword_keys(&kw);
             let slots = control.read_slots(&keys.owner_seed, CATALOG_SLOTS).await?;
             let t = now();
-            anyhow::Ok(slots.into_iter().flatten().filter_map(|d| read_entry(&keys.seal_key, &d, t)).collect::<Vec<_>>())
+            let entries: Vec<CatalogEntry> =
+                slots.into_iter().flatten().filter_map(|d| read_entry(&keys.seal_key, &d, t)).collect();
+            // Uno pseudonimo che occupa troppe caselle della stessa parola sta facendo spam:
+            // le sue voci in questo record non contano.
+            let mut per_pub: HashMap<Bytes32, usize> = HashMap::new();
+            for e in &entries {
+                *per_pub.entry(e.publisher).or_default() += 1;
+            }
+            anyhow::Ok(entries.into_iter().filter(|e| per_pub[&e.publisher] <= MAX_PER_PUBLISHER).collect::<Vec<_>>())
         });
     }
 
@@ -218,7 +225,8 @@ mod tests {
     use crate::control::MemControl;
 
     fn ident() -> Identity {
-        Identity { key: SigningKey::from_bytes(&crate::data::random32()) }
+        let dir = tempfile::tempdir().unwrap();
+        Identity::load_or_create(dir.path()).unwrap()
     }
 
     #[tokio::test]
@@ -252,5 +260,18 @@ mod tests {
         // Spazzatura scritta da qualcuno nella stessa tabella: ignorata dalla ricerca.
         c.write_slot(&keys.owner_seed, CATALOG_SLOTS, 5, vec![0xAB; 200]).await.unwrap();
         assert_eq!(search(&c, "prova").await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn pseudonimo_che_riempie_un_record_viene_ignorato() {
+        let c = Control::Mem(MemControl::default());
+        let (onesto, spammer) = (ident(), ident());
+        publish(&c, &onesto, [9; 32], 1, "spamtest buono.bin", &[]).await.unwrap();
+        for i in 0..(MAX_PER_PUBLISHER as u8 + 1) {
+            publish(&c, &spammer, [100 + i; 32], 1, &format!("spamtest falso {i}.bin"), &[]).await.unwrap();
+        }
+        let hits = search(&c, "spamtest").await.unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].hash, [9; 32]);
     }
 }

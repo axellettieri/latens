@@ -1,4 +1,4 @@
-//! `latens` — nodo della rete Latens (Fase 1: un trasferimento completo da una fonte).
+//! `latens` — nodo della rete Latens da riga di comando.
 
 
 use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Instant};
@@ -11,6 +11,7 @@ use latens_node::{
     catalog,
     control::{Control, MemControl, VeilidControl, VeilidSettings},
     data,
+    relays::{self, PowIdentity, RelayBook},
     session::{self, fetch, FetchOptions, Provider},
 };
 
@@ -26,7 +27,7 @@ struct NetOpts {
     /// Cartella dei dati del nodo (store dei blob e stato Veilid)
     #[arg(long, default_value = "./latens-data")]
     data: PathBuf,
-    /// URL dei relay dati, separati da virgola. Deve essere la stessa lista su tutti i nodi.
+    /// Relay dati di partenza, separati da virgola. Gli altri arrivano dalla directory della rete.
     #[arg(long, value_delimiter = ',')]
     relays: Vec<String>,
     /// Chiave della rete Veilid privata di Latens. Senza, si usa la rete Veilid pubblica (solo prove).
@@ -39,13 +40,26 @@ struct NetOpts {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Avvia un relay dati
+    /// Avvia un relay dati. Con --announce entra anche nella rete dei messaggi, si annuncia
+    /// nella directory e verifica la raggiungibilità degli altri relay (con --veilid-port fa
+    /// anche da bootstrap della rete privata).
     Relay {
         #[arg(long, default_value = "0.0.0.0:3340")]
         bind: SocketAddr,
-        /// URL con cui gli altri nodi raggiungono questo relay, es. http://relay.example:3340
+        /// URL con cui gli altri nodi raggiungono questo relay, es. http://203.0.113.7:3340
         #[arg(long)]
         public_url: Option<String>,
+        /// Banda massima per client in Mbit/s
+        #[arg(long)]
+        limit_mbit: Option<u32>,
+        /// Annuncia il relay nella directory della rete
+        #[arg(long)]
+        announce: bool,
+        /// Porta fissa UDP/TCP del nodo Veilid (per fare da bootstrap)
+        #[arg(long)]
+        veilid_port: Option<u16>,
+        #[command(flatten)]
+        net: NetOpts,
     },
     /// Condivide un file, lo annuncia nel catalogo e serve le richieste finché non si preme Ctrl+C
     Share {
@@ -103,13 +117,38 @@ enum Cmd {
 #[tokio::main]
 async fn main() -> Result<()> {
     match Cli::parse().cmd {
-        Cmd::Relay { bind, public_url } => {
-            let (_server, url) = data::spawn_relay(bind, public_url, None).await?;
+        Cmd::Relay { bind, public_url, limit_mbit, announce, veilid_port, net } => {
+            let bps = limit_mbit.map(|m| m.max(latens_node::config::MIN_RELAY_MBIT).saturating_mul(1_000_000 / 8));
+            let (_server, url) = data::spawn_relay(bind, public_url.clone(), bps).await?;
             println!("relay attivo: {url}");
-            tokio::signal::ctrl_c().await?;
+            if !announce {
+                tokio::signal::ctrl_c().await?;
+                return Ok(());
+            }
+            let public = public_url.context("--announce richiede --public-url")?;
+            relays::public_socket(&public).context("--public-url dev'essere http://IP-pubblico:porta")?;
+            let dir = net.data.clone();
+            let id = tokio::task::spawn_blocking(move || PowIdentity::load_or_create(&dir, "relay")).await??;
+            let control = start_control_on(&net, veilid_port).await?;
+            let route = relays::serve_probes(&control).await?;
+            println!("verifiche di raggiungibilità attive per gli altri relay");
+            let every = std::time::Duration::from_secs(latens::directory::ANNOUNCE_EVERY_SECS);
+            loop {
+                match relays::announce(&control, &id, &public, limit_mbit.unwrap_or(0), route.clone()).await {
+                    Ok(()) => match relays::read_directory(&control).await {
+                        Ok(d) => println!("annunciato; relay nella directory: {}", d.len()),
+                        Err(_) => println!("annunciato"),
+                    },
+                    Err(e) => println!("annuncio fallito: {e:#}"),
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(every) => {}
+                    _ = tokio::signal::ctrl_c() => break,
+                }
+            }
+            control.shutdown().await;
         }
         Cmd::Share { file, keywords, net } => {
-            need_relays(&net)?;
             let store = FsStore::load(net.data.join("blobs")).await?;
             println!("calcolo l'hash di {}...", file.display());
             let path = std::path::absolute(&file)?;
@@ -133,11 +172,12 @@ async fn main() -> Result<()> {
                     }
                 });
             }
+            let book = relay_book(&net, &control).await?;
             println!("in ascolto delle richieste (Ctrl+C per uscire)");
             let provider = Arc::new(Provider {
                 control: control.clone(),
                 store: (*store).clone(),
-                relays: net.relays.clone(),
+                relays: book,
                 hash: tag.hash,
                 size,
             });
@@ -165,12 +205,12 @@ async fn main() -> Result<()> {
             }
         }
         Cmd::Get { hash, out, max_sources, net } => {
-            need_relays(&net)?;
             let hash: Hash = hash.parse().context("hash non valido")?;
             let store = FsStore::load(net.data.join("blobs")).await?;
             let control = start_control(&net).await?;
+            let book = relay_book(&net, &control).await?;
             let opts = FetchOptions { max_sources, max_rounds: 5 };
-            let res = fetch(&control, &store, &net.relays, hash, &opts, None).await;
+            let res = fetch(&control, &store, &book, hash, &opts, None).await;
             control.shutdown().await;
             let report = res?;
             store.blobs().export(hash, std::path::absolute(&out)?).await?;
@@ -185,14 +225,26 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-fn need_relays(net: &NetOpts) -> Result<()> {
-    if net.relays.is_empty() {
-        bail!("serve --relays con almeno un relay");
+/// Relay da usare: quelli passati con --relays più quelli vivi della directory.
+async fn relay_book(net: &NetOpts, control: &Control) -> Result<Arc<RelayBook>> {
+    let book = RelayBook::new(net.relays.clone());
+    if let Err(e) = book.refresh(control).await {
+        println!("directory dei relay non leggibile: {e:#}");
     }
-    Ok(())
+    let list = book.current();
+    if list.is_empty() {
+        bail!("nessun relay noto: passa --relays o attendi che qualcuno si annunci nella directory");
+    }
+    println!("relay noti: {} ({} dalla directory)", list.len(), book.directory_len());
+    book.spawn_refresh(control.clone(), std::time::Duration::from_secs(300));
+    Ok(book)
 }
 
 async fn start_control(net: &NetOpts) -> Result<Control> {
+    start_control_on(net, None).await
+}
+
+async fn start_control_on(net: &NetOpts, listen_port: Option<u16>) -> Result<Control> {
     if net.network_key.is_none() {
         println!("attenzione: nessuna --network-key, uso la rete Veilid pubblica (solo per prove)");
     }
@@ -200,7 +252,7 @@ async fn start_control(net: &NetOpts) -> Result<Control> {
     let t = Instant::now();
     let c = VeilidControl::start(
         &net.data.join("veilid"),
-        VeilidSettings { network_key: net.network_key.clone(), bootstrap: net.bootstrap.clone() },
+        VeilidSettings { network_key: net.network_key.clone(), bootstrap: net.bootstrap.clone(), listen_port },
     )
     .await?;
     println!("rete dei messaggi pronta in {:.1} s", t.elapsed().as_secs_f64());
@@ -281,7 +333,7 @@ async fn demo(
         let provider = Arc::new(Provider {
             control: control.clone(),
             store: (*store).clone(),
-            relays: relays.clone(),
+            relays: RelayBook::new(relays.clone()),
             hash: tag.hash,
             size: size_mb << 20,
         });
@@ -304,6 +356,7 @@ async fn demo(
     }
 
     let store_a = FsStore::load(tmp.join("a")).await?;
+    let book_a = RelayBook::new(relays.clone());
     let opts = FetchOptions { max_sources: 4, max_rounds: 3 };
     if let (Some(ms), Some(victim)) = (kill_provider_ms, first_store) {
         tokio::spawn(async move {
@@ -315,12 +368,12 @@ async fn demo(
     if let Some(ms) = interrupt_ms {
         let first = tokio::time::timeout(
             std::time::Duration::from_millis(ms),
-            fetch(&control, &store_a, &relays, hash, &opts, None),
+            fetch(&control, &store_a, &book_a, hash, &opts, None),
         )
         .await;
         println!("primo download interrotto dopo {ms} ms ({})", if first.is_err() { "a metà" } else { "già finito" });
     }
-    let report = fetch(&control, &store_a, &relays, hash, &opts, None).await?;
+    let report = fetch(&control, &store_a, &book_a, hash, &opts, None).await?;
     let out = tmp.join("ricevuto.bin");
     store_a.blobs().export(hash, &out).await?;
     print_report(&report);

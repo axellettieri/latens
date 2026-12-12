@@ -5,8 +5,10 @@
 //! 1. A pubblica nella Tabella 2 una [`Request`] cifrata con una chiave derivata dall'hash
 //!    del file: contiene la sua private route.
 //! 2. Ogni fornitore B che possiede il file chiama A con [`Call::Offer`], un proprio
-//!    identificativo d'offerta e l'impegno `H(rB)`. A risponde [`Reply::Accept`] con il
-//!    proprio impegno `H(rA)` (un segreto nuovo per ogni offerta) e l'endpoint dati effimero.
+//!    identificativo d'offerta, l'impegno `H(rB)` e la lista dei relay che conosce.
+//!    A risponde [`Reply::Accept`] con il proprio impegno `H(rA)` (un segreto nuovo per ogni
+//!    offerta), l'endpoint dati effimero e la lista comune: i relay noti a entrambi
+//!    (vedi [`crate::directory::acceptable`]).
 //! 3. B rivela `rB` e il proprio endpoint con [`Call::Reveal`]. A verifica e rivela `rA`
 //!    con [`Reply::Revealed`].
 //! 4. Entrambi calcolano lo stesso relay con [`select_relay`] e si collegano lì.
@@ -18,7 +20,7 @@
 use serde::{Deserialize, Serialize};
 
 /// Versione del protocollo di trattativa.
-pub const VERSION: u8 = 2;
+pub const VERSION: u8 = 3;
 
 /// Numero di sottochiavi del record DHT che fa da Tabella 2 per un file:
 /// ogni richiesta finisce in una sottochiave a caso.
@@ -47,8 +49,8 @@ pub enum Call {
         offer: OfferId,
         commit_b: Bytes32,
         size: u64,
-        /// Impronta della lista dei relay usata da B: deve coincidere con quella di A.
-        relays_digest: Bytes32,
+        /// Relay che B conosce (directory più configurazione), in forma canonica.
+        relays: Vec<String>,
     },
     Reveal {
         session: SessionId,
@@ -66,6 +68,8 @@ pub enum Reply {
         commit_a: Bytes32,
         /// Chiave pubblica effimera dell'endpoint dati di A (una per fornitore).
         endpoint_a: Bytes32,
+        /// Relay noti a entrambi: tra questi viene estratto quello del trasferimento.
+        relays: Vec<String>,
     },
     Revealed {
         reveal_a: Bytes32,
@@ -97,19 +101,6 @@ pub fn commit(secret: &Bytes32, role: Role, ctx: &[u8]) -> Bytes32 {
     h.update(&(ctx.len() as u32).to_le_bytes());
     h.update(ctx);
     h.update(secret);
-    *h.finalize().as_bytes()
-}
-
-/// Impronta canonica di una lista di relay (ordine e duplicati irrilevanti).
-pub fn relays_digest(relays: &[String]) -> Bytes32 {
-    let mut list: Vec<&str> = relays.iter().map(|s| s.trim_end_matches('/')).collect();
-    list.sort_unstable();
-    list.dedup();
-    let mut h = blake3::Hasher::new_derive_key("latens v1 relay list");
-    for r in list {
-        h.update(&(r.len() as u32).to_le_bytes());
-        h.update(r.as_bytes());
-    }
     *h.finalize().as_bytes()
 }
 
@@ -258,13 +249,6 @@ mod tests {
             seen.insert(select_relay(&r, &[k; 32], &[2; 32], &[3; 16]));
         }
         assert!(seen.len() >= 8, "solo {} relay su 10 scelti", seen.len());
-    }
-
-    #[test]
-    fn digest_ignora_ordine_e_barra_finale() {
-        let a = vec!["http://a:1/".to_string(), "http://b:2".to_string()];
-        let b = vec!["http://b:2/".to_string(), "http://a:1".to_string()];
-        assert_eq!(relays_digest(&a), relays_digest(&b));
     }
 
     #[test]
