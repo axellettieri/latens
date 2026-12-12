@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use crate::{app::App, catalog, config::Config, session::hex};
 
 const INDEX: &str = include_str!("web/index.html");
+const FAVICON: &[u8] = include_bytes!("web/favicon.png");
 
 #[derive(Clone)]
 struct Ctx {
@@ -47,6 +48,7 @@ pub async fn serve(app: Arc<App>) -> Result<String> {
 
     let router = Router::new()
         .route("/", get(|| async { Html(INDEX) }))
+        .route("/favicon.png", get(|| async { ([(axum::http::header::CONTENT_TYPE, "image/png")], FAVICON) }))
         .nest("/api", api)
         .layer(middleware::from_fn(local_host_only))
         .with_state(ctx);

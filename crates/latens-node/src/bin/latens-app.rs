@@ -118,25 +118,9 @@ mod tray {
         })
     }
 
-    /// Icona provvisoria: un cerchio verde petrolio con un anello chiaro (32×32).
+    /// Icona di Latens, 32×32 RGBA già decodificata (assets/tray32.rgba).
     fn icon() -> Icon {
-        const N: u32 = 32;
-        let mut rgba = Vec::with_capacity((N * N * 4) as usize);
-        for y in 0..N {
-            for x in 0..N {
-                let dx = x as f32 - 15.5;
-                let dy = y as f32 - 15.5;
-                let d = (dx * dx + dy * dy).sqrt();
-                let px: [u8; 4] = if d > 15.5 {
-                    [0, 0, 0, 0]
-                } else if d > 11.0 && d < 13.0 {
-                    [226, 239, 237, 255]
-                } else {
-                    [47, 111, 106, 255]
-                };
-                rgba.extend_from_slice(&px);
-            }
-        }
-        Icon::from_rgba(rgba, N, N).expect("icona valida")
+        const RGBA: &[u8] = include_bytes!("../../assets/tray32.rgba");
+        Icon::from_rgba(RGBA.to_vec(), 32, 32).expect("icona valida")
     }
 }
