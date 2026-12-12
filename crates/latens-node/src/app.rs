@@ -373,8 +373,18 @@ impl App {
             tokio::spawn(provider.serve());
             let identity = me.identity.clone();
             loop {
-                let _ = catalog::publish(&control, &identity, *hash.as_bytes(), size, &name, &[]).await;
-                tokio::time::sleep(REANNOUNCE_EVERY).await;
+                let (state, ok) = match catalog::publish(&control, &identity, *hash.as_bytes(), size, &name, &[]).await {
+                    Ok(0) => ("condiviso, annuncio nel catalogo non riuscito: riprovo tra 2 minuti".to_string(), false),
+                    Ok(n) => (format!("condiviso e annunciato sotto {n} parole chiave"), true),
+                    Err(e) => (format!("condiviso, annuncio fallito ({e:#}): riprovo tra 2 minuti"), false),
+                };
+                let hex_hash = hash.to_hex().to_string();
+                for info in me.shares.lock().unwrap().values_mut() {
+                    if info.hash.as_deref() == Some(hex_hash.as_str()) {
+                        info.state = state.clone();
+                    }
+                }
+                tokio::time::sleep(if ok { REANNOUNCE_EVERY } else { Duration::from_secs(120) }).await;
             }
         });
     }

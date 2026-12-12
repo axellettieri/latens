@@ -133,12 +133,18 @@ pub async fn publish(
         });
     }
     let mut ok = 0;
+    let mut last_err = None;
     while let Some(res) = jobs.join_next().await {
-        if matches!(res, Ok(Ok(()))) {
-            ok += 1;
+        match res {
+            Ok(Ok(())) => ok += 1,
+            Ok(Err(e)) => last_err = Some(e),
+            Err(e) => last_err = Some(anyhow::anyhow!("{e}")),
         }
     }
-    Ok(ok)
+    match (ok, last_err) {
+        (0, Some(e)) => Err(e),
+        (n, _) => Ok(n),
+    }
 }
 
 /// Un risultato di ricerca: un file, con quanti pseudonimi diversi lo hanno annunciato.
