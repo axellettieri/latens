@@ -9,7 +9,7 @@ use std::{
 use anyhow::Result;
 use latens::{
     catalog::{
-        keyword_keys, normalize_keywords, size_mib, CatalogEntry, CATALOG_SLOTS, CATALOG_VERSION,
+        keyword_keys, normalize_keywords, size_mib, CatalogEntry, ContentKind, CATALOG_SLOTS, CATALOG_VERSION,
         ENTRY_MAX_AGE_SECS, MAX_KEYWORDS, MAX_PER_PUBLISHER,
     },
     pow::{id_pow_ok, ID_POW_BITS},
@@ -68,6 +68,19 @@ pub async fn publish(
     name: &str,
     extra_keywords: &[String],
 ) -> Result<usize> {
+    publish_kind(control, identity, hash, ContentKind::File, size, name, extra_keywords).await
+}
+
+/// Come [`publish`], per un file o una cartella pubblicata.
+pub async fn publish_kind(
+    control: &Control,
+    identity: &Identity,
+    hash: Bytes32,
+    kind: ContentKind,
+    size: u64,
+    name: &str,
+    extra_keywords: &[String],
+) -> Result<usize> {
     let mut keywords = normalize_keywords(name);
     for k in extra_keywords {
         for w in normalize_keywords(k) {
@@ -84,6 +97,7 @@ pub async fn publish(
     let mut entry = CatalogEntry {
         version: CATALOG_VERSION,
         hash,
+        kind,
         size_mib: size_mib(size),
         name: name.to_string(),
         keywords: keywords.clone(),
@@ -150,6 +164,7 @@ pub async fn publish(
 /// Un risultato di ricerca: un file, con quanti pseudonimi diversi lo hanno annunciato.
 pub struct SearchHit {
     pub hash: Bytes32,
+    pub kind: ContentKind,
     pub name: String,
     pub size_mib: u64,
     pub publishers: usize,
@@ -187,14 +202,14 @@ pub async fn search(control: &Control, query: &str) -> Result<Vec<SearchHit>> {
         publishers: HashSet<Bytes32>,
         newest: u64,
     }
-    let mut by_hash: HashMap<Bytes32, Acc> = HashMap::new();
+    let mut by_hash: HashMap<(Bytes32, ContentKind), Acc> = HashMap::new();
     while let Some(res) = jobs.join_next().await {
         let Ok(Ok(entries)) = res else { continue };
         for e in entries {
             if !tokens.iter().all(|t| e.keywords.contains(t)) {
                 continue;
             }
-            let acc = by_hash.entry(e.hash).or_insert_with(|| Acc {
+            let acc = by_hash.entry((e.hash, e.kind)).or_insert_with(|| Acc {
                 names: HashMap::new(),
                 size_mib: e.size_mib,
                 publishers: HashSet::new(),
@@ -210,9 +225,9 @@ pub async fn search(control: &Control, query: &str) -> Result<Vec<SearchHit>> {
 
     let mut hits: Vec<SearchHit> = by_hash
         .into_iter()
-        .map(|(hash, a)| {
+        .map(|((hash, kind), a)| {
             let name = a.names.into_iter().max_by_key(|(_, n)| *n).map(|(n, _)| n).unwrap_or_default();
-            SearchHit { hash, name, size_mib: a.size_mib, publishers: a.publishers.len(), newest: a.newest }
+            SearchHit { hash, kind, name, size_mib: a.size_mib, publishers: a.publishers.len(), newest: a.newest }
         })
         .collect();
     hits.sort_by(|a, b| b.publishers.cmp(&a.publishers).then(b.newest.cmp(&a.newest)));

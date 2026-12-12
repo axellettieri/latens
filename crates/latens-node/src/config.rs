@@ -13,6 +13,8 @@ pub const MIN_RELAY_MBIT: u32 = 2;
 pub struct Config {
     /// Cartelle i cui file vengono condivisi (anche le sottocartelle).
     pub shared_folders: Vec<PathBuf>,
+    /// Cartelle pubblicate intere, come collezioni (una voce nel catalogo ciascuna).
+    pub published_folders: Vec<PathBuf>,
     /// Dove finiscono i file scaricati.
     pub download_folder: PathBuf,
     /// Relay dati noti. Tutti i nodi devono usare la stessa lista (finché non arriva l'elenco nella rete).
@@ -41,6 +43,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             shared_folders: Vec::new(),
+            published_folders: Vec::new(),
             download_folder: default_download_folder(),
             relays: Vec::new(),
             network_key: None,

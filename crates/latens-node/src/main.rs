@@ -6,6 +6,7 @@ use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Instant};
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use iroh_blobs::{store::fs::FsStore, Hash};
+use latens::catalog::ContentKind;
 
 use latens_node::{
     catalog,
@@ -76,23 +77,57 @@ enum Cmd {
         #[command(flatten)]
         net: NetOpts,
     },
+    /// Pubblica una cartella intera (una voce nel catalogo, un hash) e la serve fino a Ctrl+C
+    Publish {
+        dir: PathBuf,
+        #[command(flatten)]
+        net: NetOpts,
+    },
+    /// Condivide un file in privato: stampa il codice da passare, non lo annuncia, lo serve fino a Ctrl+C
+    SharePrivate {
+        file: PathBuf,
+        #[command(flatten)]
+        net: NetOpts,
+    },
+    /// Scarica un file condiviso in privato dal suo codice latens:<hash>#<chiave>
+    GetCode {
+        code: String,
+        /// Cartella in cui salvarlo (il nome è quello originale)
+        #[arg(long)]
+        out: PathBuf,
+        #[command(flatten)]
+        net: NetOpts,
+    },
     /// Cerca nel catalogo i file che contengono tutte le parole indicate
     Search {
         query: String,
         #[command(flatten)]
         net: NetOpts,
     },
-    /// Scarica un file dato il suo hash
+    /// Scarica un file (o con --folder una cartella pubblicata) dato il suo hash
     Get {
         hash: String,
-        /// File di destinazione
+        /// File di destinazione (con --folder: cartella in cui ricrearla)
         #[arg(long)]
         out: PathBuf,
+        /// L'hash è quello di una cartella pubblicata
+        #[arg(long)]
+        folder: bool,
         /// Fornitori in parallelo al massimo
         #[arg(long, default_value_t = 4)]
         max_sources: usize,
         #[command(flatten)]
         net: NetOpts,
+    },
+    /// Prova in locale cartella pubblicata e condivisione privata (tutto in memoria)
+    DemoContent {
+        #[arg(long, default_value_t = 2)]
+        providers: usize,
+        #[arg(long, default_value_t = 1)]
+        saturated_relays: usize,
+        /// Interrompe il primo download della cartella dopo questi millisecondi, poi riprende
+        #[arg(long)]
+        interrupt_ms: Option<u64>,
     },
     /// Avvia il nodo completo con interfaccia web (sui VPS: --headless)
     App {
@@ -235,6 +270,74 @@ async fn main() -> Result<()> {
             }
             control.shutdown().await;
         }
+        Cmd::Publish { dir, net } => {
+            let dir = std::path::absolute(&dir)?;
+            let store = FsStore::load(net.data.join("blobs")).await?;
+            println!("preparo la cartella {}...", dir.display());
+            let built = latens_node::content::build_folder(&store, &dir).await?;
+            println!("hash: {}", built.root.to_hex());
+            println!("{} file, {:.1} MiB", built.files, built.size as f64 / 1048576.0);
+            let control = start_control(&net).await?;
+            let identity = catalog::Identity::load_or_create(&net.data)?;
+            let name = dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "cartella".into());
+            {
+                let (control, hash, size) = (control.clone(), *built.root.as_bytes(), built.size);
+                tokio::spawn(async move {
+                    loop {
+                        match catalog::publish_kind(&control, &identity, hash, ContentKind::Folder, size, &name, &[]).await {
+                            Ok(n) => println!("annunciata nel catalogo sotto {n} parole chiave"),
+                            Err(e) => println!("annuncio nel catalogo fallito: {e:#}"),
+                        }
+                        tokio::time::sleep(std::time::Duration::from_secs(6 * 3600)).await;
+                    }
+                });
+            }
+            let book = relay_book(&net, &control).await?;
+            println!("in ascolto delle richieste (Ctrl+C per uscire)");
+            let provider = Arc::new(Provider { control: control.clone(), store: (*store).clone(), relays: book, hash: built.root, size: built.size });
+            tokio::select! {
+                r = provider.serve() => r?,
+                _ = tokio::signal::ctrl_c() => {}
+            }
+            drop(built.tag);
+            control.shutdown().await;
+        }
+        Cmd::SharePrivate { file, net } => {
+            let store = FsStore::load(net.data.join("blobs")).await?;
+            let share = latens_node::content::create_private(&store, &net.data, &std::path::absolute(&file)?).await?;
+            let code = share.share_code().context("codice non valido")?;
+            println!("codice da passare al destinatario:\n\n  {}\n", share.code);
+            println!("(la parte dopo # è la chiave: puoi mandarla su un canale diverso)");
+            let control = start_control(&net).await?;
+            let book = relay_book(&net, &control).await?;
+            println!("in ascolto delle richieste (Ctrl+C per uscire)");
+            let provider = Arc::new(Provider {
+                control: control.clone(),
+                store: (*store).clone(),
+                relays: book,
+                hash: Hash::from_bytes(code.hash),
+                size: share.size,
+            });
+            tokio::select! {
+                r = provider.serve() => r?,
+                _ = tokio::signal::ctrl_c() => {}
+            }
+            control.shutdown().await;
+        }
+        Cmd::GetCode { code, out, net } => {
+            let code = latens::private::ShareCode::parse(&code).context("codice non valido: latens:<hash>#<chiave>")?;
+            let hash = Hash::from_bytes(code.hash);
+            let store = FsStore::load(net.data.join("blobs")).await?;
+            let control = start_control(&net).await?;
+            let book = relay_book(&net, &control).await?;
+            let opts = FetchOptions { max_sources: 4, max_rounds: 5 };
+            let res = fetch(&control, &store, &book, hash, ContentKind::File, &opts, None).await;
+            control.shutdown().await;
+            let report = res?;
+            let saved = latens_node::content::open_private(&store, &code, &std::path::absolute(&out)?).await?;
+            print_report(&report);
+            println!("decifrato e salvato in {}", saved.display());
+        }
         Cmd::Search { query, net } => {
             let control = start_control(&net).await?;
             let t = Instant::now();
@@ -244,28 +347,40 @@ async fn main() -> Result<()> {
             println!("{} risultati in {:.1} s", hits.len(), t.elapsed().as_secs_f64());
             for h in hits.iter().take(50) {
                 println!(
-                    "{}  {:>7} MiB  {:>2} fonti  {}",
+                    "{}  {:>7} MiB  {:>2} fonti  {}{}",
                     session::hex(&h.hash),
                     h.size_mib,
                     h.publishers,
+                    if h.kind == ContentKind::Folder { "[cartella] " } else { "" },
                     h.name
                 );
             }
         }
-        Cmd::Get { hash, out, max_sources, net } => {
+        Cmd::Get { hash, out, folder, max_sources, net } => {
             let hash: Hash = hash.parse().context("hash non valido")?;
             let store = FsStore::load(net.data.join("blobs")).await?;
             let control = start_control(&net).await?;
             let book = relay_book(&net, &control).await?;
             let opts = FetchOptions { max_sources, max_rounds: 5 };
-            let res = fetch(&control, &store, &book, hash, &opts, None).await;
+            let kind = if folder { ContentKind::Folder } else { ContentKind::File };
+            let res = fetch(&control, &store, &book, hash, kind, &opts, None).await;
             control.shutdown().await;
             let report = res?;
-            store.blobs().export(hash, std::path::absolute(&out)?).await?;
+            let saved = if folder {
+                let out = std::path::absolute(&out)?;
+                let name = out.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "cartella".into());
+                let parent = out.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| out.clone());
+                latens_node::content::export_folder(&store, hash, &parent, &name).await?
+            } else {
+                let out = std::path::absolute(&out)?;
+                store.blobs().export(hash, &out).await?;
+                out
+            };
             print_report(&report);
-            println!("salvato in {}", out.display());
+            println!("salvato in {}", saved.display());
         }
         Cmd::App { data, headless } => latens_node::app::run_blocking_web(data, headless).await?,
+        Cmd::DemoContent { providers, saturated_relays, interrupt_ms } => demo_content(providers, saturated_relays, interrupt_ms).await?,
         Cmd::Demo { size_mb, relays, providers, interrupt_ms, kill_provider_ms, relay_total_mbit, saturated_relays } => {
             demo(size_mb, relays, providers, interrupt_ms, kill_provider_ms, relay_total_mbit, saturated_relays).await?
         }
@@ -429,12 +544,12 @@ async fn demo(
     if let Some(ms) = interrupt_ms {
         let first = tokio::time::timeout(
             std::time::Duration::from_millis(ms),
-            fetch(&control, &store_a, &book_a, hash, &opts, None),
+            fetch(&control, &store_a, &book_a, hash, ContentKind::File, &opts, None),
         )
         .await;
         println!("primo download interrotto dopo {ms} ms ({})", if first.is_err() { "a metà" } else { "già finito" });
     }
-    let report = fetch(&control, &store_a, &book_a, hash, &opts, None).await?;
+    let report = fetch(&control, &store_a, &book_a, hash, ContentKind::File, &opts, None).await?;
     let out = tmp.join("ricevuto.bin");
     store_a.blobs().export(hash, &out).await?;
     print_report(&report);
@@ -445,5 +560,109 @@ async fn demo(
     if !same {
         bail!("il file ricevuto è diverso");
     }
+    Ok(())
+}
+
+/// Cartella con sottocartelle e file di misure diverse, pubblicata da più fornitori e
+/// scaricata come collezione; poi un file condiviso in privato e scaricato dal codice.
+async fn demo_content(n_providers: usize, saturated: usize, interrupt_ms: Option<u64>) -> Result<()> {
+    use latens_node::content;
+    let tmp = std::env::temp_dir().join(format!("latens-demo-content-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp)?;
+    let mut servers = Vec::new();
+    let mut relays = Vec::new();
+    for i in 0..3 {
+        let limits = if i < saturated {
+            let load = Arc::new(latens_node::load::NetLoad::default());
+            load.set(u64::MAX / 4);
+            data::RelayLimits { per_client: None, total: Some(10_000_000 / 8), load: Some(load) }
+        } else {
+            data::RelayLimits::default()
+        };
+        let (s, url) = data::spawn_relay(([127, 0, 0, 1], 0).into(), None, limits).await?;
+        relays.push(url.to_string());
+        servers.push(s);
+    }
+
+    // Cartella di prova: 3 file in 2 livelli, uno grande (più pezzi), uno piccolo, uno vuoto-ish.
+    let src = tmp.join("Vacanze Città 2026");
+    std::fs::create_dir_all(src.join("foto").join("mare"))?;
+    let write_random = |path: std::path::PathBuf, len: usize| -> Result<()> {
+        let mut buf = vec![0u8; len];
+        blake3::Hasher::new_keyed(&data::random32()).finalize_xof().fill(&mut buf);
+        std::fs::write(path, buf)?;
+        Ok(())
+    };
+    write_random(src.join("video.bin"), 22 << 20)?;
+    write_random(src.join("foto").join("mare").join("spiaggia.jpg"), 3 << 20)?;
+    write_random(src.join("foto").join("note.txt"), 1234)?;
+
+    let control = Control::Mem(MemControl::default());
+    let mut root = None;
+    let mut tags = Vec::new();
+    for i in 0..n_providers {
+        let store = FsStore::load(tmp.join(format!("b{i}"))).await?;
+        let built = content::build_folder(&store, &src).await?;
+        root = Some((built.root, built.size));
+        let ident = catalog::Identity::load_or_create(&tmp.join(format!("id{i}")))?;
+        catalog::publish_kind(&control, &ident, *built.root.as_bytes(), ContentKind::Folder, built.size, "Vacanze Città 2026", &[]).await?;
+        let provider = Arc::new(Provider {
+            control: control.clone(),
+            store: (*store).clone(),
+            relays: RelayBook::new(relays.clone()),
+            hash: built.root,
+            size: built.size,
+        });
+        tokio::spawn(provider.serve());
+        tags.push((built.tag, store));
+    }
+    let (root, size) = root.expect("almeno un fornitore");
+    let hits = catalog::search(&control, "vacanze citta").await?;
+    let hit = hits.first().ok_or_else(|| anyhow::anyhow!("la ricerca non trova la cartella"))?;
+    println!("ricerca: \"{}\" tipo {:?}, {} fonti, {:.1} MiB", hit.name, hit.kind, hit.publishers, size as f64 / 1048576.0);
+    anyhow::ensure!(hit.kind == ContentKind::Folder && hit.hash == *root.as_bytes(), "risultato sbagliato");
+
+    let store_a = FsStore::load(tmp.join("a")).await?;
+    let book = RelayBook::new(relays.clone());
+    let opts = FetchOptions { max_sources: 4, max_rounds: 3 };
+    if let Some(ms) = interrupt_ms {
+        let first = tokio::time::timeout(
+            std::time::Duration::from_millis(ms),
+            fetch(&control, &store_a, &book, root, ContentKind::Folder, &opts, None),
+        )
+        .await;
+        println!("primo download interrotto dopo {ms} ms ({})", if first.is_err() { "a metà" } else { "già finito" });
+    }
+    let report = fetch(&control, &store_a, &book, root, ContentKind::Folder, &opts, None).await?;
+    print_report(&report);
+    let out = content::export_folder(&store_a, root, &tmp.join("scaricati"), &hit.name).await?;
+    let mut same = true;
+    for rel in ["video.bin", "foto/mare/spiaggia.jpg", "foto/note.txt"] {
+        let a = std::fs::read(src.join(rel))?;
+        let b = std::fs::read(out.join(rel))?;
+        same &= a == b;
+    }
+    println!("cartella ricevuta in {}: identica all'originale: {}", out.display(), if same { "sì" } else { "NO" });
+
+    // Condivisione privata dal primo fornitore.
+    let (_, store_b) = &tags[0];
+    let share = content::create_private(store_b, &tmp.join("id0"), &src.join("foto").join("mare").join("spiaggia.jpg")).await?;
+    let code = share.share_code().context("codice")?;
+    println!("codice privato: {}", share.code);
+    let provider = Arc::new(Provider {
+        control: control.clone(),
+        store: (**store_b).clone(),
+        relays: RelayBook::new(relays.clone()),
+        hash: Hash::from_bytes(code.hash),
+        size: share.size,
+    });
+    tokio::spawn(provider.serve());
+    let private_hits = catalog::search(&control, "spiaggia").await?;
+    println!("il file privato è nel catalogo? {}", if private_hits.is_empty() { "no" } else { "SÌ (errore)" });
+    fetch(&control, &store_a, &book, Hash::from_bytes(code.hash), ContentKind::File, &opts, None).await?;
+    let opened = content::open_private(&store_a, &code, &tmp.join("privati")).await?;
+    let same = std::fs::read(&opened)? == std::fs::read(src.join("foto").join("mare").join("spiaggia.jpg"))?;
+    println!("file privato aperto come {}: identico: {}", opened.display(), if same { "sì" } else { "NO" });
+    drop(servers);
     Ok(())
 }

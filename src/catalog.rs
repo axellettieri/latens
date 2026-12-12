@@ -11,7 +11,17 @@ use serde::{Deserialize, Serialize};
 
 use crate::proto::Bytes32;
 
-pub const CATALOG_VERSION: u8 = 2;
+pub const CATALOG_VERSION: u8 = 3;
+
+/// Cosa indica una voce del catalogo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum ContentKind {
+    /// Un file: l'hash è quello del suo contenuto.
+    #[default]
+    File,
+    /// Una cartella pubblicata: l'hash è quello della collezione (indice con nomi e file).
+    Folder,
+}
 
 /// Voci dello stesso pseudonimo considerate al massimo in un record: oltre è spam.
 pub const MAX_PER_PUBLISHER: usize = 4;
@@ -30,6 +40,7 @@ pub const MAX_KEYWORDS: usize = 12;
 pub struct CatalogEntry {
     pub version: u8,
     pub hash: Bytes32,
+    pub kind: ContentKind,
     /// Dimensione arrotondata al MiB superiore (indicativa: quella vera arriva con l'offerta).
     pub size_mib: u64,
     pub name: String,
@@ -50,6 +61,7 @@ impl CatalogEntry {
         let unsigned = (
             self.version,
             &self.hash,
+            self.kind,
             self.size_mib,
             &self.name,
             &self.keywords,
@@ -57,7 +69,7 @@ impl CatalogEntry {
             &self.publisher,
             self.id_pow,
         );
-        let mut out = b"latens v2 catalog entry".to_vec();
+        let mut out = b"latens v3 catalog entry".to_vec();
         out.extend(postcard::to_allocvec(&unsigned).expect("serializzazione in memoria"));
         out
     }
@@ -146,6 +158,7 @@ mod tests {
         let e = CatalogEntry {
             version: CATALOG_VERSION,
             hash: [1; 32],
+            kind: ContentKind::File,
             size_mib: 200,
             name: "prova.bin".into(),
             keywords: vec!["prova".into()],
