@@ -552,29 +552,51 @@ impl VeilidControl {
         data: Vec<u8>,
     ) -> Result<()> {
         let key = self.open_shared(owner_seed, slots).await?;
-        self.rc
-            .set_dht_value(key, idx as u32, data, None)
+        self.set_checked(&key, idx as u32, data)
             .await
-            .map_err(|e| anyhow!("scrittura record: {e}"))?;
-        Ok(())
+            .context("scrittura record")
+    }
+
+    /// Scrive una casella e verifica che la scrittura sia passata davvero. Veilid risponde
+    /// `Some(valore)` se nella rete c'è già un valore più recente per quella casella: in quel
+    /// caso la nostra scrittura è stata scartata. Ora conosciamo il numero di versione
+    /// aggiornato, quindi riscrivendo la versione nuova supera quella in rete.
+    async fn set_checked(&self, key: &RecordKey, subkey: u32, data: Vec<u8>) -> Result<()> {
+        for attempt in 0..4 {
+            match self
+                .rc
+                .set_dht_value(key.clone(), subkey, data.clone(), None)
+                .await
+            {
+                Ok(None) => return Ok(()),
+                Ok(Some(newer)) if newer.data() == data.as_slice() => return Ok(()),
+                Ok(Some(newer)) => {
+                    println!(
+                        "casella {subkey} già occupata da una versione più recente (seq {:?}), riscrivo (tentativo {})",
+                        newer.seq(),
+                        attempt + 2
+                    );
+                }
+                Err(e) => bail!("{e}"),
+            }
+        }
+        bail!("la casella {subkey} non accetta la scrittura dopo 4 tentativi")
     }
 
     async fn publish_request(&self, file_hash: &Bytes32, sealed: Vec<u8>) -> Result<u16> {
         let key = self.open_table(file_hash).await?;
         let slot = u16::from_le_bytes(random::<2>()) % REQUEST_SLOTS;
-        self.rc
-            .set_dht_value(key, slot as u32, sealed, None)
+        self.set_checked(&key, slot as u32, sealed)
             .await
-            .map_err(|e| anyhow!("pubblicazione richiesta: {e}"))?;
+            .context("pubblicazione richiesta")?;
         Ok(slot)
     }
 
     async fn clear_request(&self, file_hash: &Bytes32, slot: u16) -> Result<()> {
         let key = self.open_table(file_hash).await?;
-        self.rc
-            .set_dht_value(key, slot as u32, random::<16>().to_vec(), None)
+        self.set_checked(&key, slot as u32, random::<16>().to_vec())
             .await
-            .map_err(|e| anyhow!("rimozione richiesta: {e}"))?;
+            .context("rimozione richiesta")?;
         Ok(())
     }
 

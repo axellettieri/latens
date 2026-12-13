@@ -572,13 +572,16 @@ pub async fn fetch(
             route: listener.route.clone(),
             created: now(),
         };
+        let t_pub = Instant::now();
         let slot = control
             .publish_request(&file_hash, seal(&keys.seal_key, &encode(&req), random24()))
             .await?;
         let round_timeout = offer_timeout(round);
         println!(
-            "richiesta pubblicata (giro {round}) a {:.1} s, attendo fornitori...",
-            t0.elapsed().as_secs_f64()
+            "richiesta pubblicata (giro {round}) a {:.1} s, scrittura nella tabella {:.1} s, casella {}; attendo fornitori...",
+            t0.elapsed().as_secs_f64(),
+            t_pub.elapsed().as_secs_f64(),
+            slot.map(|s| s.to_string()).unwrap_or_else(|| "-".into())
         );
 
         let mut pending: HashMap<OfferId, Pending> = HashMap::new();
