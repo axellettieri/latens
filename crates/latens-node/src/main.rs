@@ -38,6 +38,9 @@ struct NetOpts {
     /// Chiave della rete Veilid privata di Latens. Senza, si usa la rete Veilid pubblica (solo prove).
     #[arg(long)]
     network_key: Option<String>,
+    /// Indirizzo IP su cui ascolta il nodo Veilid (per più nodi sulla stessa macchina)
+    #[arg(long)]
+    veilid_ip: Option<std::net::IpAddr>,
     /// Nodi di bootstrap Veilid, separati da virgola
     #[arg(long, value_delimiter = ',')]
     bootstrap: Vec<String>,
@@ -635,6 +638,7 @@ async fn start_control_on(
             network_key: net.network_key.clone(),
             bootstrap: net.bootstrap.clone(),
             listen_port,
+            listen_ip: net.veilid_ip,
             bootstrap_server,
         },
     )

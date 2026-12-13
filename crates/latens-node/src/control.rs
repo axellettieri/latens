@@ -263,6 +263,9 @@ pub struct VeilidSettings {
     /// Porta fissa UDP/TCP del nodo Veilid, da aprire sul router o sul firewall perché il
     /// nodo sia raggiungibile anche in entrata (nodo completo); `None` = scelta automatica.
     pub listen_port: Option<u16>,
+    /// Indirizzo IP su cui ascoltare (più nodi sulla stessa macchina, uno per indirizzo);
+    /// `None` = tutti gli indirizzi.
+    pub listen_ip: Option<std::net::IpAddr>,
     /// Il nodo fa da bootstrap della rete privata: risponde ai nodi nuovi e parte anche se
     /// è il primo della rete.
     pub bootstrap_server: bool,
@@ -342,9 +345,21 @@ impl VeilidControl {
                 config.network.routing_table.bootstrap_keys = Vec::new();
             }
         }
-        if let Some(port) = settings.listen_port {
-            config.network.protocol.udp.listen_address = format!(":{port}");
-            config.network.protocol.tcp.listen_address = format!(":{port}");
+        let port = settings.listen_port.unwrap_or(5150);
+        match settings.listen_ip {
+            Some(ip) => {
+                let addr = std::net::SocketAddr::new(ip, port).to_string();
+                config.network.protocol.udp.listen_address = addr.clone();
+                config.network.protocol.tcp.listen_address = addr;
+                // Più nodi sulla stessa macchina: niente WebSocket, che ascolterebbero tutti
+                // sulla porta predefinita.
+                config.network.protocol.ws.listen = false;
+            }
+            None if settings.listen_port.is_some() => {
+                config.network.protocol.udp.listen_address = format!(":{port}");
+                config.network.protocol.tcp.listen_address = format!(":{port}");
+            }
+            None => {}
         }
         if settings.bootstrap_server {
             config.network.routing_table.serve_direct_bootstrap = true;

@@ -280,6 +280,7 @@ impl App {
             network_key: network_key.clone(),
             bootstrap: bootstrap.clone(),
             listen_port,
+            listen_ip: None,
             bootstrap_server: false,
         };
         let started = match VeilidControl::start(&dir, settings((port != 0).then_some(port))).await
