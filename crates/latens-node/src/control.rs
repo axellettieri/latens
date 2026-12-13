@@ -198,14 +198,14 @@ impl MemControl {
             .routes
             .get(route)
             .cloned()
-            .ok_or_else(|| anyhow!("route sconosciuta"))?;
+            .ok_or_else(|| anyhow!(crate::tr!("cli.control.route_sconosciuta")))?;
         let (reply_tx, reply_rx) = oneshot::channel();
         tx.send(IncomingCall {
             msg,
             reply: reply_tx,
         })
         .await
-        .map_err(|_| anyhow!("destinatario non in ascolto"))?;
+        .map_err(|_| anyhow!(crate::tr!("cli.control.destinatario_non_in_ascolto")))?;
         Ok(tokio::time::timeout(CALL_TIMEOUT, reply_rx).await??)
     }
 
@@ -310,6 +310,16 @@ pub struct VeilidTraffic {
     last: Option<std::time::Instant>,
 }
 
+/// La rete Veilid non è diventata pronta in tempo (riconosciuto per tipo, non dal testo).
+#[derive(Debug)]
+pub struct NotReady(pub String);
+impl std::fmt::Display for NotReady {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&crate::tr!("cli.err.not_ready", &self.0))
+    }
+}
+impl std::error::Error for NotReady {}
+
 /// Seme dell'identità del nodo di bootstrap, creato una volta e tenuto su file.
 fn bootstrap_seed(path: &Path) -> Result<[u8; 32]> {
     if let Ok(b) = std::fs::read(path) {
@@ -347,7 +357,11 @@ impl VeilidControl {
             "latens",
             "latens",
             "net",
-            Some(data_dir.to_str().context("percorso dati non UTF-8")?),
+            Some(
+                data_dir
+                    .to_str()
+                    .with_context(|| crate::tr!("cli.control.percorso_dati_non_utf"))?,
+            ),
             None,
         );
         // Chiavi del nodo su file nella cartella dati (funziona anche su VPS senza portachiavi).
@@ -431,17 +445,17 @@ impl VeilidControl {
                 let port = settings.listen_port.unwrap_or(5150);
                 let record = format!("0|0|{public}|{host}|T{port},U{port}");
                 std::fs::write(data_dir.join("record-bootstrap.txt"), &record)?;
-                println!("record di bootstrap: {record}");
+                println!("{}", crate::tr!("cli.control.record_di_bootstrap", record));
                 config.network.routing_table.bootstrap_records.push(record);
             }
         }
 
         let api = api_startup(callback, config)
             .await
-            .map_err(|e| anyhow!("avvio Veilid: {e}"))?;
+            .map_err(|e| anyhow!(crate::tr!("cli.control.avvio_veilid", e)))?;
         if let Err(e) = api.attach().await {
             api.shutdown().await;
-            bail!("attach Veilid: {e}");
+            bail!("{}", crate::tr!("cli.control.attach_veilid", e));
         }
         let ready = VeilidStateAttachmentCondition {
             opt_min_state: Some(AttachmentState::AttachedWeak),
@@ -463,18 +477,19 @@ impl VeilidControl {
                 // Rete privata appena nata: i nodi arrivano insieme e si convalidano a
                 // vicenda; ci vuole più di due minuti. Si resta accesi, si completerà.
                 println!(
-                    "rete privata non ancora pronta dopo 120 s: resto acceso, le operazioni ritentano"
+                    "{}",
+                    crate::tr!("cli.control.rete_privata_non_ancora_pronta")
                 );
             } else {
                 api.shutdown().await;
-                bail!("rete Veilid non pronta entro 120 s: {e}");
+                return Err(anyhow::Error::new(NotReady(e.to_string())));
             }
         }
 
         let rc = api
             .routing_context()
             .and_then(|rc| rc.with_default_safety())
-            .map_err(|e| anyhow!("routing context: {e}"))?;
+            .map_err(|e| anyhow!(crate::tr!("cli.control.routing_context", e)))?;
         let state = Arc::new(Mutex::new(VeilidState::default()));
 
         // Smista gli aggiornamenti di Veilid: chiamate in arrivo e cambi nei record osservati.
@@ -541,7 +556,7 @@ impl VeilidControl {
     async fn listen(&self) -> Result<Listener> {
         let blob = retry(|| self.api.new_private_route())
             .await
-            .context("creazione private route")?;
+            .with_context(|| crate::tr!("cli.control.creazione_private_route"))?;
         let (tx, rx) = mpsc::channel(16);
         self.state
             .lock()
@@ -558,7 +573,7 @@ impl VeilidControl {
         let route_id: RouteId = self
             .api
             .import_remote_private_route(route.to_vec())
-            .map_err(|e| anyhow!("route non valida: {e}"))?;
+            .map_err(|e| anyhow!(crate::tr!("cli.control.route_non_valida", e)))?;
         let res = tokio::time::timeout(
             CALL_TIMEOUT,
             self.rc.app_call(Target::RouteId(route_id.clone()), msg),
@@ -566,10 +581,18 @@ impl VeilidControl {
         .await;
         let _ = self.api.release_private_route(route_id);
         let reply = res
-            .map_err(|_| anyhow!("nessuna risposta entro {} s", CALL_TIMEOUT.as_secs()))?
-            .map_err(|e| anyhow!("chiamata fallita: {e}"))?;
+            .map_err(|_| {
+                anyhow!(crate::tr!(
+                    "cli.control.nessuna_risposta_entro_s",
+                    CALL_TIMEOUT.as_secs()
+                ))
+            })?
+            .map_err(|e| anyhow!(crate::tr!("cli.control.chiamata_fallita", e)))?;
         if reply.is_empty() {
-            bail!("il destinatario non conosce più questa route");
+            bail!(
+                "{}",
+                crate::tr!("cli.control.il_destinatario_non_conosce_piu")
+            );
         }
         Ok(reply)
     }
@@ -599,7 +622,7 @@ impl VeilidControl {
                 None,
             )
             .await
-            .map_err(|e| anyhow!("chiave record: {e}"))?;
+            .map_err(|e| anyhow!(crate::tr!("cli.control.chiave_record", e)))?;
 
         for _ in 0..30 {
             match self
@@ -618,16 +641,19 @@ impl VeilidControl {
                         Ok(desc) => {
                             let _ = self.rc.close_dht_record(desc.key()).await;
                         }
-                        Err(e) => tracing_note(&format!("creazione record: {e}")),
+                        Err(e) => tracing_note(&crate::tr!("cli.control.creazione_record", e)),
                     }
                 }
                 Err(VeilidAPIError::TryAgain { .. }) => {
                     tokio::time::sleep(Duration::from_secs(2)).await
                 }
-                Err(e) => bail!("apertura record: {e}"),
+                Err(e) => bail!("{}", crate::tr!("cli.control.apertura_record", e)),
             }
         }
-        bail!("record non disponibile dopo 60 s")
+        bail!(
+            "{}",
+            crate::tr!("cli.control.record_non_disponibile_dopo_s")
+        )
     }
 
     async fn read_slots(&self, owner_seed: &Bytes32, slots: u16) -> Result<Vec<Option<Vec<u8>>>> {
@@ -671,7 +697,7 @@ impl VeilidControl {
         let key = self.open_shared(owner_seed, slots).await?;
         self.set_checked(&key, idx as u32, data)
             .await
-            .context("scrittura record")
+            .with_context(|| crate::tr!("cli.control.scrittura_record"))
     }
 
     /// Scrive una casella e verifica che la scrittura sia passata davvero. Veilid risponde
@@ -689,15 +715,22 @@ impl VeilidControl {
                 Ok(Some(newer)) if newer.data() == data.as_slice() => return Ok(()),
                 Ok(Some(newer)) => {
                     println!(
-                        "casella {subkey} già occupata da una versione più recente (seq {:?}), riscrivo (tentativo {})",
-                        newer.seq(),
-                        attempt + 2
+                        "{}",
+                        crate::tr!(
+                            "cli.control.casella_gia_occupata_da_una",
+                            subkey,
+                            format!("{:?}", newer.seq()),
+                            attempt + 2
+                        )
                     );
                 }
                 Err(e) => bail!("{e}"),
             }
         }
-        bail!("la casella {subkey} non accetta la scrittura dopo 4 tentativi")
+        bail!(
+            "{}",
+            crate::tr!("cli.control.la_casella_non_accetta_la", subkey)
+        )
     }
 
     async fn publish_request(&self, file_hash: &Bytes32, sealed: Vec<u8>) -> Result<u16> {
@@ -705,7 +738,7 @@ impl VeilidControl {
         let slot = u16::from_le_bytes(random::<2>()) % REQUEST_SLOTS;
         self.set_checked(&key, slot as u32, sealed)
             .await
-            .context("pubblicazione richiesta")?;
+            .with_context(|| crate::tr!("cli.control.pubblicazione_richiesta"))?;
         Ok(slot)
     }
 
@@ -713,7 +746,7 @@ impl VeilidControl {
         let key = self.open_table(file_hash).await?;
         self.set_checked(&key, slot as u32, random::<16>().to_vec())
             .await
-            .context("rimozione richiesta")?;
+            .with_context(|| crate::tr!("cli.control.rimozione_richiesta"))?;
         Ok(())
     }
 
@@ -730,9 +763,7 @@ impl VeilidControl {
             .watch_dht_values(key.clone(), None, None, None)
             .await
         {
-            tracing_note(&format!(
-                "watch non attivo ({e}), uso solo la scansione periodica"
-            ));
+            tracing_note(&crate::tr!("cli.control.watch_non_attivo_uso_solo", e));
         }
 
         let (out_tx, out_rx) = mpsc::channel(64);
@@ -783,7 +814,7 @@ impl VeilidControl {
 }
 
 fn tracing_note(msg: &str) {
-    eprintln!("[veilid] {msg}");
+    eprintln!("{}", crate::tr!("cli.control.veilid", msg));
 }
 
 /// Ritenta le operazioni Veilid che rispondono TryAgain, per circa 60 s.
@@ -803,7 +834,10 @@ where
             Err(e) => return Err(anyhow!("{e}")),
         }
     }
-    Err(anyhow!("ancora TryAgain dopo 60 s: {last}"))
+    Err(anyhow!(crate::tr!(
+        "cli.control.ancora_tryagain_dopo_s",
+        last
+    )))
 }
 
 #[cfg(test)]

@@ -65,12 +65,13 @@ impl Issuer {
         let dir = self.dir.clone();
         let sk = tokio::task::spawn_blocking(move || -> Result<SecretKey> {
             if let Ok(der) = std::fs::read(&path) {
-                return SecretKey::from_der(&der)
-                    .map_err(|e| anyhow!("chiave di emissione illeggibile: {e}"));
+                return SecretKey::from_der(&der).map_err(|e| {
+                    anyhow!(crate::tr!("cli.credits.chiave_di_emissione_illeggibile", e))
+                });
             }
             std::fs::create_dir_all(&dir)?;
             let kp = KeyPair::generate(&mut DefaultRng, 2048)
-                .map_err(|e| anyhow!("generazione chiave: {e}"))?;
+                .map_err(|e| anyhow!(crate::tr!("cli.credits.generazione_chiave", e)))?;
             let der = kp.sk.to_der().map_err(|e| anyhow!("{e}"))?;
             std::fs::write(&path, der)?;
             Ok(kp.sk)
@@ -183,8 +184,8 @@ impl PendingTokens {
         let key = issuer.issuer_keys.iter().find(|k| k.period == period)?;
         if !wallet.pin_key(&issuer.node, period, &key.der) {
             println!(
-                "l'emittente {} ha cambiato chiave in questa settimana: niente gettoni da lui",
-                issuer.url
+                "{}",
+                crate::tr!("cli.credits.l_emittente_ha_cambiato_chiave", issuer.url)
             );
             return None;
         }
@@ -393,7 +394,10 @@ impl Verifier {
                 let id = (a.node, k.period);
                 let fp = key_fingerprint(&k.der);
                 if *seen.entry(id).or_insert(fp) != fp && bad.insert(id) {
-                    println!("l'emittente {} ha due chiavi nella stessa settimana: i suoi gettoni non valgono", a.url);
+                    println!(
+                        "{}",
+                        crate::tr!("cli.credits.l_emittente_ha_due_chiavi", a.url)
+                    );
                 }
                 if bad.contains(&id) {
                     continue;
@@ -413,7 +417,7 @@ impl Verifier {
     /// Controlla il gettone e lo segna come speso. `Ok` = vale la precedenza.
     pub async fn spend(&self, control: &Control, token: &Token) -> Result<()> {
         if !period_valid(token.period, period_of(now())) {
-            bail!("gettone scaduto");
+            bail!("{}", crate::tr!("cli.credits.gettone_scaduto"));
         }
         let pk = self
             .keys
@@ -421,13 +425,13 @@ impl Verifier {
             .unwrap()
             .get(&(token.issuer, token.period))
             .cloned()
-            .context("emittente sconosciuto")?;
+            .with_context(|| crate::tr!("cli.credits.emittente_sconosciuto"))?;
         pk.verify(
             &Signature(token.signature.clone()),
             Some(MessageRandomizer(token.randomizer)),
             token.msg,
         )
-        .map_err(|_| anyhow!("firma del gettone non valida"))?;
+        .map_err(|_| anyhow!(crate::tr!("cli.credits.firma_del_gettone_non_valida")))?;
         {
             let hour = now() / 3600;
             let mut per = self.per_issuer.lock().unwrap();
@@ -436,14 +440,17 @@ impl Verifier {
                 *e = (hour, 0);
             }
             if e.1 >= MAX_PER_ISSUER_PER_HOUR {
-                bail!("troppi gettoni dello stesso emittente in quest'ora");
+                bail!(
+                    "{}",
+                    crate::tr!("cli.credits.troppi_gettoni_dello_stesso_emittente")
+                );
             }
             e.1 += 1;
         }
         let seed = token.spent_owner_seed();
         let slots = control.read_slots(&seed, 1).await?;
         if slots.first().is_some_and(|s| s.is_some()) {
-            bail!("gettone già speso");
+            bail!("{}", crate::tr!("cli.credits.gettone_gia_speso"));
         }
         control.write_slot(&seed, 1, 0, vec![1]).await?;
         Ok(())

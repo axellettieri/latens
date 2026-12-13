@@ -23,8 +23,70 @@ use latens_node::{
     about = "Latens: file sharing P2P difficile da monitorare"
 )]
 struct Cli {
+    /// Lingua dei messaggi (it, en, es, fr, de, pt, nl, pl, ru, uk, ja, zh); predefinita: quella del sistema
+    #[arg(long, global = true)]
+    lingua: Option<String>,
     #[command(subcommand)]
     cmd: Cmd,
+}
+
+/// Lingua scelta prima di leggere gli argomenti (serve anche per tradurre l'aiuto).
+fn early_language() -> &'static str {
+    let args: Vec<String> = std::env::args().collect();
+    let requested = args.iter().enumerate().find_map(|(i, a)| {
+        a.strip_prefix("--lingua=").map(str::to_string).or_else(|| {
+            (a == "--lingua")
+                .then(|| args.get(i + 1).cloned())
+                .flatten()
+        })
+    });
+    latens_node::i18n::set_language(requested.as_deref())
+}
+
+/// Testi di aiuto: chiave per il comando principale, i sottocomandi e le opzioni.
+fn help_key(sub: Option<&str>, arg: Option<&str>) -> String {
+    match (sub, arg) {
+        (None, None) => "help.about".into(),
+        (None, Some(a)) => format!("help.arg.{a}"),
+        (Some(s), None) => format!("help.cmd.{s}"),
+        (Some(s), Some(a)) => format!("help.cmd.{s}.{a}"),
+    }
+}
+
+/// Sostituisce i testi di aiuto (scritti in italiano nel codice) con quelli della lingua.
+/// Per un'opzione si cerca prima la chiave del sottocomando, poi quella generica.
+fn translate_help(mut cmd: clap::Command) -> clap::Command {
+    use latens_node::i18n::t_opt;
+    if let Some(t) = t_opt(&help_key(None, None)) {
+        cmd = cmd.about(t);
+    }
+    cmd = cmd.mut_args(
+        |a| match t_opt(&help_key(None, Some(a.get_id().as_str()))) {
+            Some(t) => a.help(t),
+            None => a,
+        },
+    );
+    let subs: Vec<String> = cmd
+        .get_subcommands()
+        .map(|s| s.get_name().to_string())
+        .collect();
+    for name in subs {
+        cmd = cmd.mut_subcommand(&name, |mut sc| {
+            if let Some(t) = t_opt(&help_key(Some(&name), None)) {
+                sc = sc.about(t);
+            }
+            sc.mut_args(|a| {
+                let id = a.get_id().as_str().to_string();
+                match t_opt(&help_key(Some(&name), Some(&id)))
+                    .or_else(|| t_opt(&help_key(None, Some(&id))))
+                {
+                    Some(t) => a.help(t),
+                    None => a,
+                }
+            })
+        });
+    }
+    cmd
 }
 
 #[derive(Args, Clone)]
@@ -203,7 +265,11 @@ enum Cmd {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    match Cli::parse().cmd {
+    early_language();
+    let matches = translate_help(<Cli as clap::CommandFactory>::command()).get_matches();
+    let cli = <Cli as clap::FromArgMatches>::from_arg_matches(&matches)?;
+    latens_node::i18n::set_language(cli.lingua.as_deref());
+    match cli.cmd {
         Cmd::Relay {
             bind,
             public_url,
@@ -224,23 +290,29 @@ async fn main() -> Result<()> {
                 load: None,
             };
             let (_server, url) = data::spawn_relay(bind, public_url.clone(), limits).await?;
-            println!("relay attivo: {url}");
+            println!("{}", latens_node::tr!("cli.main.relay_attivo", url));
             if !announce {
                 tokio::signal::ctrl_c().await?;
                 return Ok(());
             }
-            anyhow::ensure!(!public_url.is_empty(), "--announce richiede --public-url");
+            anyhow::ensure!(
+                !public_url.is_empty(),
+                "{}",
+                latens_node::tr!("cli.main.announce_richiede_public_url")
+            );
             for u in &public_url {
-                relays::public_socket(u).with_context(|| {
-                    format!("--public-url {u}: dev'essere http://IP-pubblico:porta")
-                })?;
+                relays::public_socket(u)
+                    .with_context(|| latens_node::tr!("cli.main.public_url_dev_essere_http", u))?;
             }
             let dir = net.data.clone();
             let id =
                 tokio::task::spawn_blocking(move || PowIdentity::load_or_create(&dir, "relay"))
                     .await??;
             if bootstrap_server && (veilid_port.is_none() || net.network_key.is_none()) {
-                bail!("--bootstrap-server richiede --veilid-port e --network-key");
+                bail!(
+                    "{}",
+                    latens_node::tr!("cli.main.bootstrap_server_richiede_veilid_port")
+                );
             }
             // Per il record di bootstrap: l'IP pubblico, IPv4 se c'è.
             let host = public_url
@@ -258,10 +330,21 @@ async fn main() -> Result<()> {
                 if route.is_none() {
                     match relays::serve_probes(&control, issuer.clone()).await {
                         Ok(r) => {
-                            println!("verifiche di raggiungibilità attive per gli altri relay");
+                            println!(
+                                "{}",
+                                latens_node::tr!(
+                                    "cli.main.verifiche_di_raggiungibilita_attive_per"
+                                )
+                            );
                             route = Some(r);
                         }
-                        Err(e) => println!("verifiche non ancora disponibili: {e:#}"),
+                        Err(e) => println!(
+                            "{}",
+                            latens_node::tr!(
+                                "cli.main.verifiche_non_ancora_disponibili",
+                                format!("{e:#}")
+                            )
+                        ),
                     }
                 }
                 if let Some(t) = control.traffic().filter(|t| t.seconds > 0) {
@@ -270,21 +353,25 @@ async fn main() -> Result<()> {
                     // darebbe numeri senza senso.
                     let stima = if t.seconds >= 600 {
                         let day = 86_400.0 / t.seconds as f64;
-                        format!(
-                            " (≈ {:.0} MB al giorno)",
-                            (t.total_down + t.total_up) as f64 / 1e6 * day
+                        latens_node::tr!(
+                            "cli.main.mb_al_giorno",
+                            format!("{:.0}", (t.total_down + t.total_up) as f64 / 1e6 * day)
                         )
                     } else {
                         String::new()
                     };
                     println!(
-                        "traffico Veilid: {:.1}/{:.1} KB/s adesso, {:.1} MB scaricati / {:.1} MB inviati in {} min{stima}, {} nodi",
-                        t.bps_down as f64 / 1e3,
-                        t.bps_up as f64 / 1e3,
-                        t.total_down as f64 / 1e6,
-                        t.total_up as f64 / 1e6,
-                        t.seconds / 60,
-                        t.peers
+                        "{}",
+                        latens_node::tr!(
+                            "cli.main.traffico_veilid_kb_s_adesso",
+                            format!("{:.1}", t.bps_down as f64 / 1e3),
+                            format!("{:.1}", t.bps_up as f64 / 1e3),
+                            format!("{:.1}", t.total_down as f64 / 1e6),
+                            format!("{:.1}", t.total_up as f64 / 1e6),
+                            t.seconds / 60,
+                            stima,
+                            t.peers
+                        )
                     );
                 }
                 // Un annuncio per URL (IPv4 e IPv6): stessa identità, caselle distinte.
@@ -300,14 +387,20 @@ async fn main() -> Result<()> {
                     )
                     .await
                     {
-                        failed = Some(format!("{public}: {e:#}"));
+                        failed = Some(latens_node::tr!("cli.main.msg", public, format!("{e:#}")));
                     }
                 }
                 let wait = match failed {
                     None => {
                         match relays::read_directory(&control).await {
-                            Ok(d) => println!("annunciato; relay nella directory: {}", d.len()),
-                            Err(_) => println!("annunciato"),
+                            Ok(d) => println!(
+                                "{}",
+                                latens_node::tr!(
+                                    "cli.main.annunciato_relay_nella_directory",
+                                    d.len()
+                                )
+                            ),
+                            Err(_) => println!("{}", latens_node::tr!("cli.main.annunciato")),
                         }
                         if route.is_some() {
                             every
@@ -316,7 +409,10 @@ async fn main() -> Result<()> {
                         }
                     }
                     Some(e) => {
-                        println!("annuncio fallito: {e} (riprovo tra 30 s)");
+                        println!(
+                            "{}",
+                            latens_node::tr!("cli.main.annuncio_fallito_riprovo_tra_s", e)
+                        );
                         std::time::Duration::from_secs(30)
                     }
                 };
@@ -333,12 +429,21 @@ async fn main() -> Result<()> {
             net,
         } => {
             let store = FsStore::load(net.data.join("blobs")).await?;
-            println!("calcolo l'hash di {}...", file.display());
+            println!(
+                "{}",
+                latens_node::tr!("cli.main.calcolo_l_hash_di", file.display())
+            );
             let path = std::path::absolute(&file)?;
             let size = std::fs::metadata(&path)?.len();
             let tag = store.blobs().add_path(path).await?;
-            println!("hash: {}", tag.hash.to_hex());
-            println!("dimensione: {:.1} MiB", size as f64 / 1048576.0);
+            println!("{}", latens_node::tr!("cli.main.hash", tag.hash.to_hex()));
+            println!(
+                "{}",
+                latens_node::tr!(
+                    "cli.main.dimensione_mib",
+                    format!("{:.1}", size as f64 / 1048576.0)
+                )
+            );
             let control = start_control(&net).await?;
             let identity = catalog::Identity::load_or_create(&net.data)?;
             let name = file
@@ -353,15 +458,30 @@ async fn main() -> Result<()> {
                         match catalog::publish(&control, &identity, hash, size, &name, &keywords)
                             .await
                         {
-                            Ok(n) => println!("annunciato nel catalogo sotto {n} parole chiave"),
-                            Err(e) => println!("annuncio nel catalogo fallito: {e:#}"),
+                            Ok(n) => println!(
+                                "{}",
+                                latens_node::tr!(
+                                    "cli.main.annunciato_nel_catalogo_sotto_parole",
+                                    n
+                                )
+                            ),
+                            Err(e) => println!(
+                                "{}",
+                                latens_node::tr!(
+                                    "cli.main.annuncio_nel_catalogo_fallito",
+                                    format!("{e:#}")
+                                )
+                            ),
                         }
                         tokio::time::sleep(std::time::Duration::from_secs(6 * 3600)).await;
                     }
                 });
             }
             let book = relay_book(&net, &control).await?;
-            println!("in ascolto delle richieste (Ctrl+C per uscire)");
+            println!(
+                "{}",
+                latens_node::tr!("cli.main.in_ascolto_delle_richieste_ctrl")
+            );
             let provider = Arc::new(Provider {
                 kind: ContentKind::File,
                 control: control.clone(),
@@ -380,13 +500,19 @@ async fn main() -> Result<()> {
         Cmd::Publish { dir, net } => {
             let dir = std::path::absolute(&dir)?;
             let store = FsStore::load(net.data.join("blobs")).await?;
-            println!("preparo la cartella {}...", dir.display());
-            let built = latens_node::content::build_folder(&store, &dir).await?;
-            println!("hash: {}", built.root.to_hex());
             println!(
-                "{} file, {:.1} MiB",
-                built.files,
-                built.size as f64 / 1048576.0
+                "{}",
+                latens_node::tr!("cli.main.preparo_la_cartella", dir.display())
+            );
+            let built = latens_node::content::build_folder(&store, &dir).await?;
+            println!("{}", latens_node::tr!("cli.main.hash", built.root.to_hex()));
+            println!(
+                "{}",
+                latens_node::tr!(
+                    "cli.main.file_mib",
+                    built.files,
+                    format!("{:.1}", built.size as f64 / 1048576.0)
+                )
             );
             let control = start_control(&net).await?;
             let identity = catalog::Identity::load_or_create(&net.data)?;
@@ -409,15 +535,30 @@ async fn main() -> Result<()> {
                         )
                         .await
                         {
-                            Ok(n) => println!("annunciata nel catalogo sotto {n} parole chiave"),
-                            Err(e) => println!("annuncio nel catalogo fallito: {e:#}"),
+                            Ok(n) => println!(
+                                "{}",
+                                latens_node::tr!(
+                                    "cli.main.annunciata_nel_catalogo_sotto_parole",
+                                    n
+                                )
+                            ),
+                            Err(e) => println!(
+                                "{}",
+                                latens_node::tr!(
+                                    "cli.main.annuncio_nel_catalogo_fallito",
+                                    format!("{e:#}")
+                                )
+                            ),
                         }
                         tokio::time::sleep(std::time::Duration::from_secs(6 * 3600)).await;
                     }
                 });
             }
             let book = relay_book(&net, &control).await?;
-            println!("in ascolto delle richieste (Ctrl+C per uscire)");
+            println!(
+                "{}",
+                latens_node::tr!("cli.main.in_ascolto_delle_richieste_ctrl")
+            );
             let provider = Arc::new(Provider {
                 kind: ContentKind::Folder,
                 control: control.clone(),
@@ -442,12 +583,20 @@ async fn main() -> Result<()> {
                 &std::path::absolute(&file)?,
             )
             .await?;
-            let code = share.share_code().context("codice non valido")?;
-            println!("codice da passare al destinatario:\n\n  {}\n", share.code);
-            println!("(la parte dopo # è la chiave: puoi mandarla su un canale diverso)");
+            let code = share
+                .share_code()
+                .with_context(|| latens_node::tr!("cli.main.codice_non_valido"))?;
+            println!(
+                "{}",
+                latens_node::tr!("cli.main.codice_da_passare_al_destinatario", share.code)
+            );
+            println!("{}", latens_node::tr!("cli.main.la_parte_dopo_e_la"));
             let control = start_control(&net).await?;
             let book = relay_book(&net, &control).await?;
-            println!("in ascolto delle richieste (Ctrl+C per uscire)");
+            println!(
+                "{}",
+                latens_node::tr!("cli.main.in_ascolto_delle_richieste_ctrl")
+            );
             let provider = Arc::new(Provider {
                 kind: ContentKind::File,
                 control: control.clone(),
@@ -465,7 +614,7 @@ async fn main() -> Result<()> {
         }
         Cmd::GetCode { code, out, net } => {
             let code = latens::private::ShareCode::parse(&code)
-                .context("codice non valido: latens:<hash>#<chiave>")?;
+                .with_context(|| latens_node::tr!("cli.main.codice_non_valido_latens_hash"))?;
             let hash = Hash::from_bytes(code.hash);
             let store = FsStore::load(net.data.join("blobs")).await?;
             let control = start_control(&net).await?;
@@ -493,7 +642,10 @@ async fn main() -> Result<()> {
                 latens_node::content::open_private(&store, &code, &std::path::absolute(&out)?)
                     .await?;
             print_report(&report);
-            println!("decifrato e salvato in {}", saved.display());
+            println!(
+                "{}",
+                latens_node::tr!("cli.main.decifrato_e_salvato_in", saved.display())
+            );
         }
         Cmd::Search { query, net } => {
             let control = start_control(&net).await?;
@@ -502,22 +654,28 @@ async fn main() -> Result<()> {
             control.shutdown().await;
             let hits = res?;
             println!(
-                "{} risultati in {:.1} s",
-                hits.len(),
-                t.elapsed().as_secs_f64()
+                "{}",
+                latens_node::tr!(
+                    "cli.main.risultati_in_s",
+                    hits.len(),
+                    format!("{:.1}", t.elapsed().as_secs_f64())
+                )
             );
             for h in hits.iter().take(50) {
                 println!(
-                    "{}  {:>7} MiB  {:>2} fonti  {}{}",
-                    session::hex(&h.hash),
-                    h.size_mib,
-                    h.publishers,
-                    if h.kind == ContentKind::Folder {
-                        "[cartella] "
-                    } else {
-                        ""
-                    },
-                    h.name
+                    "{}",
+                    latens_node::tr!(
+                        "cli.main.mib_fonti",
+                        session::hex(&h.hash),
+                        format!("{:>7}", h.size_mib),
+                        format!("{:>2}", h.publishers),
+                        if h.kind == ContentKind::Folder {
+                            latens_node::tr!("cli.main.folder_tag")
+                        } else {
+                            String::new()
+                        },
+                        h.name
+                    )
                 );
             }
         }
@@ -529,7 +687,9 @@ async fn main() -> Result<()> {
             hide_sizes,
             net,
         } => {
-            let hash: Hash = hash.parse().context("hash non valido")?;
+            let hash: Hash = hash
+                .parse()
+                .with_context(|| latens_node::tr!("cli.main.hash_non_valido"))?;
             let store = FsStore::load(net.data.join("blobs")).await?;
             let control = start_control(&net).await?;
             let book = relay_book(&net, &control).await?;
@@ -565,7 +725,10 @@ async fn main() -> Result<()> {
                 out
             };
             print_report(&report);
-            println!("salvato in {}", saved.display());
+            println!(
+                "{}",
+                latens_node::tr!("cli.main.salvato_in", saved.display())
+            );
         }
         Cmd::App { data, headless } => latens_node::app::run_blocking_web(data, headless).await?,
         Cmd::DemoCredits => demo_credits().await?,
@@ -624,18 +787,28 @@ async fn main() -> Result<()> {
 async fn relay_book(net: &NetOpts, control: &Control) -> Result<Arc<RelayBook>> {
     let book = RelayBook::new(net.relays.clone());
     if let Err(e) = book.refresh(control).await {
-        println!("directory dei relay non leggibile: {e:#}");
+        println!(
+            "{}",
+            latens_node::tr!(
+                "cli.main.directory_dei_relay_non_leggibile",
+                format!("{e:#}")
+            )
+        );
     }
     let list = book.current();
     if list.is_empty() {
         bail!(
-            "nessun relay noto: passa --relays o attendi che qualcuno si annunci nella directory"
+            "{}",
+            latens_node::tr!("cli.main.nessun_relay_noto_passa_relays")
         );
     }
     println!(
-        "relay noti: {} ({} dalla directory)",
-        list.len(),
-        book.directory_len()
+        "{}",
+        latens_node::tr!(
+            "cli.main.relay_noti_dalla_directory",
+            list.len(),
+            book.directory_len()
+        )
     );
     book.spawn_refresh(control.clone(), std::time::Duration::from_secs(300));
     Ok(book)
@@ -652,8 +825,14 @@ async fn start_control_on(
     public_host: Option<String>,
 ) -> Result<Control> {
     match &net.network_key {
-        None => println!("collegamento alla rete dei messaggi (Veilid pubblica)..."),
-        Some(_) => println!("collegamento alla rete dei messaggi (rete privata Latens)..."),
+        None => println!(
+            "{}",
+            latens_node::tr!("cli.main.collegamento_alla_rete_dei_messaggi")
+        ),
+        Some(_) => println!(
+            "{}",
+            latens_node::tr!("cli.main.collegamento_alla_rete_dei_messaggi_2")
+        ),
     }
     let t = Instant::now();
     let c = VeilidControl::start(
@@ -670,8 +849,11 @@ async fn start_control_on(
     )
     .await?;
     println!(
-        "rete dei messaggi pronta in {:.1} s",
-        t.elapsed().as_secs_f64()
+        "{}",
+        latens_node::tr!(
+            "cli.main.rete_dei_messaggi_pronta_in",
+            format!("{:.1}", t.elapsed().as_secs_f64())
+        )
     );
     Ok(Control::Veilid(c))
 }
@@ -680,31 +862,48 @@ fn print_report(r: &session::FetchReport) {
     let mib = r.bytes as f64 / 1048576.0;
     let secs = r.transfer.as_secs_f64().max(1e-3);
     if let Some(n) = r.first_negotiation {
-        println!("prima trattativa conclusa a {:.2} s", n.as_secs_f64());
+        println!(
+            "{}",
+            latens_node::tr!(
+                "cli.main.prima_trattativa_conclusa_a_s",
+                format!("{:.2}", n.as_secs_f64())
+            )
+        );
     }
     if r.resumed_pieces > 0 {
         println!(
-            "ripresi da locale {}/{} pezzi",
-            r.resumed_pieces, r.total_pieces
+            "{}",
+            latens_node::tr!(
+                "cli.main.ripresi_da_locale_pezzi",
+                r.resumed_pieces,
+                r.total_pieces
+            )
         );
     }
     println!(
-        "trasferiti {:.1} MiB in {:.2} s = {:.1} MiB/s ({:.0} Mbit/s), verificati BLAKE3",
-        mib,
-        secs,
-        mib / secs,
-        r.bytes as f64 * 8.0 / 1e6 / secs
+        "{}",
+        latens_node::tr!(
+            "cli.main.trasferiti_mib_in_s_mib",
+            format!("{:.1}", mib),
+            format!("{:.2}", secs),
+            format!("{:.1}", mib / secs),
+            format!("{:.0}", r.bytes as f64 * 8.0 / 1e6 / secs)
+        )
     );
     for s in &r.sources {
         let state = s
             .error
             .as_deref()
-            .map(|e| format!(" — interrotto: {e}"))
+            .map(|e| latens_node::tr!("cli.main.interrotto", e))
             .unwrap_or_default();
         println!(
-            "  {:>7.1} MiB da un fornitore via {}{state}",
-            s.bytes as f64 / 1048576.0,
-            s.relay
+            "{}",
+            latens_node::tr!(
+                "cli.main.mib_da_un_fornitore_via",
+                format!("{:>7.1}", s.bytes as f64 / 1048576.0),
+                s.relay,
+                state
+            )
         );
     }
 }
@@ -1201,4 +1400,50 @@ async fn demo_credits() -> Result<()> {
     );
     println!("gettoni rimasti a C: {}", wallet.count().0);
     Ok(())
+}
+
+#[cfg(test)]
+mod help_tests {
+    use super::*;
+
+    /// Con LATENS_DUMP_HELP=file scrive i testi di aiuto italiani (chiave → testo) da tradurre.
+    #[test]
+    fn testi_di_aiuto() {
+        let cmd = <Cli as clap::CommandFactory>::command();
+        let mut out = std::collections::BTreeMap::new();
+        let mut generic: std::collections::HashMap<String, String> = Default::default();
+        if let Some(a) = cmd.get_about() {
+            out.insert(help_key(None, None), a.to_string());
+        }
+        for sc in cmd.get_subcommands() {
+            let name = sc.get_name();
+            if let Some(a) = sc.get_about() {
+                out.insert(help_key(Some(name), None), a.to_string());
+            }
+            for a in sc.get_arguments() {
+                let Some(h) = a.get_help() else { continue };
+                let id = a.get_id().as_str();
+                let h = h.to_string();
+                match generic.get(id) {
+                    None => {
+                        generic.insert(id.to_string(), h.clone());
+                        out.insert(help_key(None, Some(id)), h);
+                    }
+                    Some(g) if *g == h => {}
+                    Some(_) => {
+                        out.insert(help_key(Some(name), Some(id)), h);
+                    }
+                }
+            }
+        }
+        for a in cmd.get_arguments() {
+            if let Some(h) = a.get_help() {
+                out.insert(help_key(None, Some(a.get_id().as_str())), h.to_string());
+            }
+        }
+        if let Ok(path) = std::env::var("LATENS_DUMP_HELP") {
+            std::fs::write(path, serde_json::to_string_pretty(&out).unwrap()).unwrap();
+        }
+        assert!(out.len() > 20);
+    }
 }

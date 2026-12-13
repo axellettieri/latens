@@ -31,7 +31,7 @@ use crate::{
     data,
     relays::{self, PowIdentity, RelayBook},
     reputation::{Reputation, Verdict},
-    session::{fetch, hex, FetchOptions, Progress, Provider, NO_PROVIDER},
+    session::{fetch, hex, is_error, FetchOptions, NoProvider, Progress, Provider},
     upnp::{self, Reachability},
 };
 
@@ -219,6 +219,7 @@ impl App {
     pub async fn start(data_dir: PathBuf) -> Result<Arc<App>> {
         std::fs::create_dir_all(&data_dir)?;
         let config = Config::load_or_default(&data_dir)?;
+        crate::i18n::set_language(config.language.as_deref());
         config.save(&data_dir)?;
         let fs = FsStore::load(data_dir.join("blobs")).await?;
         let data_dir2 = data_dir.clone();
@@ -236,7 +237,7 @@ impl App {
             store: (*fs).clone(),
             _fs: fs,
             control: OnceCell::new(),
-            net_status: Mutex::new("collegamento alla rete dei messaggi...".into()),
+            net_status: Mutex::new(crate::tr!("cli.app.connecting")),
             identity,
             shares: Mutex::new(BTreeMap::new()),
             folders: Mutex::new(BTreeMap::new()),
@@ -245,7 +246,7 @@ impl App {
             downloads: Mutex::new(Vec::new()),
             reach: Mutex::new(None),
             relay: Mutex::new(RelayState {
-                note: "verifica della raggiungibilità...".into(),
+                note: crate::tr!("cli.app.checking_reach"),
                 ..Default::default()
             }),
             relay_server: Mutex::new(None),
@@ -300,9 +301,14 @@ impl App {
         let started = match VeilidControl::start(&dir, settings((port != 0).then_some(port))).await
         {
             // Porta occupata (un'altra istanza?): meglio un nodo con porta casuale che nessun nodo.
-            Err(e) if port != 0 && !format!("{e:#}").contains("non pronta") => {
+            Err(e) if port != 0 && !is_error::<crate::control::NotReady>(&e) => {
                 println!(
-                    "porta Veilid {port} non utilizzabile ({e:#}), riprovo con una porta casuale"
+                    "{}",
+                    crate::tr!(
+                        "cli.app.porta_veilid_non_utilizzabile_riprovo",
+                        port,
+                        format!("{e:#}")
+                    )
                 );
                 VeilidControl::start(&dir, settings(None)).await
             }
@@ -315,12 +321,14 @@ impl App {
                     .spawn_refresh(control.clone(), DIRECTORY_REFRESH_EVERY);
                 let _ = self.control.set(control);
                 *self.net_status.lock().unwrap() = if public {
-                    "pronta (rete Veilid pubblica)".into()
+                    crate::tr!("cli.app.ready_public")
                 } else {
-                    "pronta (rete privata Latens)".into()
+                    crate::tr!("cli.app.ready_private")
                 };
             }
-            Err(e) => *self.net_status.lock().unwrap() = format!("errore: {e:#}"),
+            Err(e) => {
+                *self.net_status.lock().unwrap() = crate::tr!("cli.app.errore", format!("{e:#}"))
+            }
         }
     }
 
@@ -342,14 +350,17 @@ impl App {
                     return self.set_relay(
                         false,
                         None,
-                        format!("identità del relay non disponibile: {e:#}"),
+                        crate::tr!(
+                            "cli.app.identita_del_relay_non_disponibile",
+                            format!("{e:#}")
+                        ),
                     )
                 }
                 Err(e) => {
                     return self.set_relay(
                         false,
                         None,
-                        format!("identità del relay non disponibile: {e}"),
+                        crate::tr!("cli.app.identita_del_relay_non_disponibile", e),
                     )
                 }
             };
@@ -378,29 +389,24 @@ impl App {
 
             let Some(url) = candidate else {
                 self.stop_relay().await;
-                self.set_relay(
-                    false,
-                    None,
-                    "nessun indirizzo pubblico noto: il nodo partecipa solo alla rete dei messaggi"
-                        .into(),
-                );
+                self.set_relay(false, None, crate::tr!("cli.app.no_public_address").into());
                 tokio::time::sleep(REACH_EVERY).await;
                 continue;
             };
 
             // Relay integrato in ascolto con l'URL attuale (riparte se l'IP è cambiato).
             if let Err(e) = self.ensure_relay(port, limit, total, &url).await {
-                self.set_relay(false, None, format!("relay non avviato: {e:#}"));
+                self.set_relay(
+                    false,
+                    None,
+                    crate::tr!("cli.app.relay_non_avviato", format!("{e:#}")),
+                );
                 tokio::time::sleep(REACH_EVERY).await;
                 continue;
             }
 
             let Some(control) = self.control.get().cloned() else {
-                self.set_relay(
-                    true,
-                    Some(url),
-                    "relay in ascolto, in attesa della rete dei messaggi".into(),
-                );
+                self.set_relay(true, Some(url), crate::tr!("cli.app.relay_waiting_network"));
                 tokio::time::sleep(Duration::from_secs(10)).await;
                 continue;
             };
@@ -452,21 +458,22 @@ impl App {
                     .await
                     {
                         Ok(()) => announced = Some((url.clone(), std::time::Instant::now())),
-                        Err(e) => println!("annuncio del relay fallito: {e:#}"),
+                        Err(e) => println!(
+                            "{}",
+                            crate::tr!("cli.app.annuncio_del_relay_fallito", format!("{e:#}"))
+                        ),
                     }
                 }
                 let note = match &announced {
-                    Some((u, _)) if *u == url => format!("relay raggiungibile e annunciato nella rete, massimo {limit} Mbit/s per client"),
-                    _ => "relay raggiungibile, annuncio non ancora riuscito".into(),
+                    Some((u, _)) if *u == url => {
+                        crate::tr!("cli.app.relay_raggiungibile_e_annunciato_nella", limit)
+                    }
+                    _ => crate::tr!("cli.app.relay_reachable_not_announced"),
                 };
                 self.set_relay(true, Some(url), note);
             } else {
                 verified = None;
-                self.set_relay(
-                    true,
-                    Some(url),
-                    "relay in ascolto ma non raggiungibile dall'esterno: apri la porta sul router (vedi Stato)".into(),
-                );
+                self.set_relay(true, Some(url), crate::tr!("cli.app.relay_not_reachable"));
             }
             tokio::time::sleep(if reachable {
                 REACH_EVERY
@@ -540,7 +547,11 @@ impl App {
 
     /// Pubblica una cartella intera come collezione (una voce nel catalogo, un hash).
     pub fn publish_folder(self: &Arc<Self>, path: PathBuf) -> Result<()> {
-        anyhow::ensure!(path.is_dir(), "{} non è una cartella", path.display());
+        anyhow::ensure!(
+            path.is_dir(),
+            "{}",
+            crate::tr!("cli.app.non_e_una_cartella", path.display())
+        );
         {
             let mut c = self.config.lock().unwrap();
             if !c.published_folders.contains(&path) {
@@ -634,7 +645,7 @@ impl App {
                     }
                     self.provide(b.root, b.size, name, ContentKind::Folder, true);
                 }
-                Err(e) => info.state = format!("errore: {e:#}"),
+                Err(e) => info.state = crate::tr!("cli.app.errore", format!("{e:#}")),
             }
         }
     }
@@ -644,7 +655,7 @@ impl App {
         let share = content::create_private(&self.store, &self.data_dir, &path).await?;
         let code = share
             .share_code()
-            .context("codice appena creato non valido")?;
+            .with_context(|| crate::tr!("cli.app.codice_appena_creato_non_valido"))?;
         {
             let mut list = self.private.lock().unwrap();
             list.push(share.clone());
@@ -673,7 +684,11 @@ impl App {
                 }
                 keep
             });
-            anyhow::ensure!(list.len() < before, "condivisione privata non trovata");
+            anyhow::ensure!(
+                list.len() < before,
+                "{}",
+                crate::tr!("cli.app.condivisione_privata_non_trovata")
+            );
             content::save_private(&self.data_dir, &list)?;
             removed
         };
@@ -721,7 +736,7 @@ impl App {
                     name: name.clone(),
                     size,
                     hash: None,
-                    state: "calcolo hash".into(),
+                    state: crate::tr!("cli.app.hashing"),
                     modified,
                 },
             );
@@ -746,7 +761,7 @@ impl App {
                     drop(shares);
                     self.provide(tag.hash, size, name, ContentKind::File, true);
                 }
-                Err(e) => info.state = format!("errore: {e}"),
+                Err(e) => info.state = crate::tr!("cli.app.errore", e),
             }
         }
     }
@@ -806,16 +821,18 @@ impl App {
                 .await
                 {
                     Ok(0) => (
-                        "condiviso, annuncio nel catalogo non riuscito: riprovo tra 2 minuti"
-                            .to_string(),
+                        crate::tr!("cli.app.share_announce_failed").to_string(),
                         false,
                     ),
                     Ok(n) => (
-                        format!("condiviso e annunciato sotto {n} parole chiave"),
+                        crate::tr!("cli.app.condiviso_e_annunciato_sotto_parole", n),
                         true,
                     ),
                     Err(e) => (
-                        format!("condiviso, annuncio fallito ({e:#}): riprovo tra 2 minuti"),
+                        crate::tr!(
+                            "cli.app.condiviso_annuncio_fallito_riprovo_tra",
+                            format!("{e:#}")
+                        ),
                         false,
                     ),
                 };
@@ -894,11 +911,11 @@ impl App {
     /// Scarica un file condiviso in privato, dal suo codice.
     pub fn enqueue_code(self: &Arc<Self>, code: &str) -> Result<()> {
         let c = ShareCode::parse(code)
-            .context("codice non valido: deve essere latens:<hash>#<chiave>")?;
+            .with_context(|| crate::tr!("cli.app.codice_non_valido_deve_essere"))?;
         let key = hex(&c.key);
         self.enqueue(
             Hash::from_bytes(c.hash),
-            "file privato".into(),
+            crate::tr!("cli.app.private_file"),
             DlKind::Private(key),
         );
         Ok(())
@@ -912,7 +929,7 @@ impl App {
             let d = dl
                 .iter()
                 .find(|d| d.hash == hash)
-                .context("download non trovato")?;
+                .with_context(|| crate::tr!("cli.app.download_non_trovato"))?;
             (d.name.clone(), d.kind.clone())
         };
         // Un tentativo programmato (stato "fonti") va annullato, o partirebbe due volte.
@@ -938,7 +955,7 @@ impl App {
             let pos = dl
                 .iter()
                 .position(|d| d.hash == hash)
-                .context("download non trovato")?;
+                .with_context(|| crate::tr!("cli.app.download_non_trovato"))?;
             dl.remove(pos)
         };
         if let Some(t) = removed.task {
@@ -957,8 +974,12 @@ impl App {
             .iter()
             .find(|d| d.hash == hash)
             .and_then(|d| d.path.clone())
-            .context("percorso del download non disponibile")?;
-        anyhow::ensure!(path.exists(), "{} non esiste più", path.display());
+            .with_context(|| crate::tr!("cli.app.percorso_del_download_non_disponibile"))?;
+        anyhow::ensure!(
+            path.exists(),
+            "{}",
+            crate::tr!("cli.app.non_esiste_piu", path.display())
+        );
         reveal_in_file_manager(&path)
     }
 
@@ -989,7 +1010,8 @@ impl App {
         let result: Result<PathBuf> = async {
             anyhow::ensure!(
                 !relays.current().is_empty(),
-                "nessun relay noto: aggiungine uno nelle impostazioni o attendi la directory della rete"
+                "{}",
+                crate::tr!("cli.app.nessun_relay_noto_aggiungine_uno")
             );
             let me = self.clone();
             let watcher = tokio::spawn(async move {
@@ -1003,17 +1025,27 @@ impl App {
                 }
             });
             let p = self.progress_of(hash);
-            let res = fetch(&control, &self.store, &relays, hash, kind.content(), &opts, p).await;
+            let res = fetch(
+                &control,
+                &self.store,
+                &relays,
+                hash,
+                kind.content(),
+                &opts,
+                p,
+            )
+            .await;
             watcher.abort();
             res?;
             fetch_failed.store(false, Ordering::Relaxed);
             if folder.is_file() {
                 anyhow::bail!(
-                    "la cartella dei download {} esiste già come file: rinomina quel file o scegli un'altra cartella nelle impostazioni, poi premi Riprova",
-                    folder.display()
+                    "{}",
+                    crate::tr!("cli.app.la_cartella_dei_download_esiste", folder.display())
                 );
             }
-            std::fs::create_dir_all(&folder).with_context(|| format!("creazione {}", folder.display()))?;
+            std::fs::create_dir_all(&folder)
+                .with_context(|| crate::tr!("cli.app.creazione", folder.display()))?;
             match &kind {
                 DlKind::File => {
                     let out = unique_path(&folder, &sanitize_name(&name));
@@ -1022,7 +1054,8 @@ impl App {
                 }
                 DlKind::Folder => content::export_folder(&self.store, hash, &folder, &name).await,
                 DlKind::Private(key) => {
-                    let code = ShareCode::parse(&format!("{}#{key}", hash.to_hex())).context("chiave non valida")?;
+                    let code = ShareCode::parse(&format!("{}#{key}", hash.to_hex()))
+                        .with_context(|| crate::tr!("cli.app.chiave_non_valida"))?;
                     content::open_private(&self.store, &code, &folder).await
                 }
             }
@@ -1032,7 +1065,7 @@ impl App {
         match &result {
             Ok(_) => self.reputation.record_ok(hash.as_bytes(), &pubs),
             // Nessuno ha mai risposto: chi lo ha annunciato non lo aveva (o non c'è più).
-            Err(e) if format!("{e:#}").contains(NO_PROVIDER) => {
+            Err(e) if is_error::<NoProvider>(e) => {
                 self.reputation.record_ghost(hash.as_bytes(), &pubs)
             }
             Err(_) => {}
@@ -1112,7 +1145,7 @@ impl App {
             .control
             .get()
             .cloned()
-            .context("rete dei messaggi non ancora pronta")?;
+            .with_context(|| crate::tr!("cli.app.rete_dei_messaggi_non_ancora"))?;
         let hits = catalog::search(&control, query).await?;
         let mut seen = self.publishers.lock().unwrap();
         let mut out: Vec<_> = hits
@@ -1141,7 +1174,8 @@ impl App {
                 .unwrap()
                 .iter()
                 .any(|d| d.hash == hash),
-            "download non trovato"
+            "{}",
+            crate::tr!("cli.app.download_non_trovato")
         );
         let pubs = self.publishers_of(hash);
         if reported {
@@ -1265,7 +1299,7 @@ fn reveal_in_file_manager(path: &Path) -> Result<()> {
         std::process::Command::new("explorer.exe")
             .arg(arg)
             .spawn()
-            .context("apertura di Esplora file")?;
+            .with_context(|| crate::tr!("cli.app.apertura_di_esplora_file"))?;
         Ok(())
     }
     #[cfg(not(windows))]
@@ -1275,7 +1309,7 @@ fn reveal_in_file_manager(path: &Path) -> Result<()> {
         } else {
             path.parent().unwrap_or(path)
         };
-        open::that(dir).context("apertura della cartella")
+        open::that(dir).with_context(|| crate::tr!("cli.app.apertura_della_cartella"))
     }
 }
 
@@ -1348,7 +1382,7 @@ pub fn unique_path(folder: &Path, name: &str) -> PathBuf {
 pub async fn run_blocking_web(data_dir: PathBuf, headless: bool) -> Result<()> {
     let app = App::start(data_dir).await?;
     let url = crate::web::serve(app).await?;
-    println!("interfaccia: {url}");
+    println!("{}", crate::tr!("cli.app.interfaccia", url));
     if !headless {
         let _ = open::that(&url);
     }

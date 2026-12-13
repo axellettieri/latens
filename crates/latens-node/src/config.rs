@@ -43,6 +43,8 @@ pub struct Config {
     /// Nasconde al relay anche la dimensione approssimativa dei download: il volume di ogni
     /// connessione viene arrotondato a una scala a gradini (fino a +12,5% di traffico).
     pub hide_sizes: bool,
+    /// Lingua dell'interfaccia (codice, es. "it"); `None` = quella del sistema.
+    pub language: Option<String>,
 }
 
 impl Default for Config {
@@ -63,6 +65,7 @@ impl Default for Config {
             max_sources: 4,
             max_uploads: 4,
             hide_sizes: false,
+            language: None,
         }
     }
 }
@@ -80,7 +83,7 @@ impl Config {
         let path = data_dir.join("config.json");
         let mut cfg: Config = match std::fs::read(&path) {
             Ok(bytes) => serde_json::from_slice(&bytes)
-                .with_context(|| format!("{} non valido", path.display()))?,
+                .with_context(|| crate::tr!("cli.config.non_valido", path.display()))?,
             Err(_) => Config::default(),
         };
         cfg.sanitize();
@@ -91,7 +94,7 @@ impl Config {
         std::fs::create_dir_all(data_dir)?;
         let path = data_dir.join("config.json");
         std::fs::write(&path, serde_json::to_vec_pretty(self)?)
-            .with_context(|| format!("scrittura {}", path.display()))
+            .with_context(|| crate::tr!("cli.config.scrittura", path.display()))
     }
 
     /// Riporta i valori nei limiti ammessi.

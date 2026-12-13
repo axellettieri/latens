@@ -61,11 +61,11 @@ impl PowIdentity {
         let seed: [u8; 32] = match std::fs::read(&path) {
             Ok(b) => b
                 .try_into()
-                .map_err(|_| anyhow!("{} danneggiato", path.display()))?,
+                .map_err(|_| anyhow!(crate::tr!("cli.relays.danneggiato", path.display())))?,
             Err(_) => {
                 let seed = crate::data::random32();
                 std::fs::write(&path, seed)
-                    .with_context(|| format!("scrittura {}", path.display()))?;
+                    .with_context(|| crate::tr!("cli.config.scrittura", path.display()))?;
                 seed
             }
         };
@@ -289,14 +289,14 @@ pub fn public_socket(url: &str) -> Result<SocketAddr> {
     let rest = canonical(url);
     let rest = rest
         .strip_prefix("http://")
-        .ok_or_else(|| anyhow!("solo URL http://"))?;
+        .ok_or_else(|| anyhow!(crate::tr!("cli.relays.solo_url_http")))?;
     let addr: SocketAddr = rest
         .parse()
-        .map_err(|_| anyhow!("serve IP:porta, non un nome"))?;
+        .map_err(|_| anyhow!(crate::tr!("cli.relays.serve_ip_porta_non_un")))?;
     let loopback_ok =
         SIMULATION.load(std::sync::atomic::Ordering::Relaxed) && addr.ip().is_loopback();
     if !(is_public_ip(addr.ip()) || loopback_ok) || addr.port() == 0 {
-        bail!("indirizzo non pubblico");
+        bail!("{}", crate::tr!("cli.relays.indirizzo_non_pubblico"));
     }
     Ok(addr)
 }
@@ -313,9 +313,9 @@ pub async fn check_relay(addr: SocketAddr) -> Result<()> {
     };
     match tokio::time::timeout(Duration::from_secs(5), fut).await {
         Ok(Ok(true)) => Ok(()),
-        Ok(Ok(false)) => bail!("risponde, ma non è un relay"),
+        Ok(Ok(false)) => bail!("{}", crate::tr!("cli.relays.risponde_ma_non_e_un")),
         Ok(Err(e)) => bail!("{e}"),
-        Err(_) => bail!("nessuna risposta entro 5 s"),
+        Err(_) => bail!("{}", crate::tr!("cli.relays.nessuna_risposta_entro_s")),
     }
 }
 
@@ -361,21 +361,13 @@ pub async fn serve_probes(control: &Control, issuer: Arc<Issuer>) -> Result<Vec<
                                         sigs = issuer
                                             .issue(addr.ip(), &p.node, p.period, &p.blinded)
                                             .await;
-                                        println!(
-                                            "verifica di {}: raggiungibile, {} gettoni emessi{}",
-                                            p.url,
-                                            sigs.len(),
-                                            if sigs.is_empty() {
-                                                " (emissione recente per la stessa rete o periodo diverso)"
+                                        println!("{}", crate::tr!("cli.relays.verifica_di_raggiungibile_gettoni_emessi", p.url, sigs.len(), if sigs.is_empty() {
+                                                crate::tr!("cli.relays.recent_issue")
                                             } else {
-                                                ""
-                                            }
-                                        );
+                                                String::new()
+                                            }));
                                     } else {
-                                        println!(
-                                            "verifica di {}: raggiungibile, niente gettoni (non risulta il proprietario dell'URL nella directory)",
-                                            p.url
-                                        );
+                                        println!("{}", crate::tr!("cli.relays.verifica_di_raggiungibile_niente_gettoni", p.url));
                                     }
                                 }
                                 ProbeReply::Reachable(sigs)
@@ -440,16 +432,21 @@ pub async fn probe_from_network(
                     let tokens = p.finalize(&sigs);
                     if !tokens.is_empty() {
                         println!(
-                            "ricevuti {} gettoni di contributo da {}",
-                            tokens.len(),
-                            a.url
+                            "{}",
+                            crate::tr!(
+                                "cli.relays.ricevuti_gettoni_di_contributo_da",
+                                tokens.len(),
+                                a.url
+                            )
                         );
                         w.add(tokens);
                     }
                 }
                 return Some(true);
             }
-            Some(ProbeReply::Unreachable(e)) => println!("verifica da {}: {e}", a.url),
+            Some(ProbeReply::Unreachable(e)) => {
+                println!("{}", crate::tr!("cli.relays.verifica_da", a.url, e))
+            }
             None => {}
         }
     }
@@ -623,7 +620,13 @@ impl RelayBook {
         tokio::spawn(async move {
             loop {
                 if let Err(e) = me.refresh(&control).await {
-                    println!("lettura della directory dei relay fallita: {e:#}");
+                    println!(
+                        "{}",
+                        crate::tr!(
+                            "cli.relays.lettura_della_directory_dei_relay",
+                            format!("{e:#}")
+                        )
+                    );
                 }
                 tokio::time::sleep(every).await;
             }

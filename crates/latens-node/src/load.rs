@@ -36,7 +36,10 @@ impl NetLoad {
             let mut nets = match sysinfo::Networks::new_with_refreshed_list() {
                 Ok(n) => n,
                 Err(e) => {
-                    println!("contatori di rete non disponibili ({e}): il relay non rileverà la saturazione");
+                    println!(
+                        "{}",
+                        crate::tr!("cli.load.contatori_di_rete_non_disponibili", e)
+                    );
                     return;
                 }
             };

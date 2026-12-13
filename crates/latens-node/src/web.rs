@@ -55,6 +55,8 @@ pub async fn serve(app: Arc<App>) -> Result<String> {
         .route("/private/remove", post(remove_private))
         .route("/shares/rescan", post(rescan))
         .route("/config", get(get_config).post(set_config))
+        .route("/i18n", get(i18n))
+        .route("/pick", get(pick_available).post(pick))
         .layer(middleware::from_fn_with_state(ctx.clone(), require_token));
 
     let router = Router::new()
@@ -84,7 +86,11 @@ async fn local_host_only(req: Request, next: Next) -> Response {
     if matches!(name, "127.0.0.1" | "localhost" | "[::1]") {
         next.run(req).await
     } else {
-        (StatusCode::FORBIDDEN, "host non consentito").into_response()
+        (
+            StatusCode::FORBIDDEN,
+            crate::tr!("cli.web.host_not_allowed"),
+        )
+            .into_response()
     }
 }
 
@@ -99,7 +105,7 @@ async fn require_token(
     if ok {
         next.run(req).await
     } else {
-        (StatusCode::UNAUTHORIZED, "token mancante o errato").into_response()
+        (StatusCode::UNAUTHORIZED, crate::tr!("cli.web.bad_token")).into_response()
     }
 }
 
@@ -111,6 +117,7 @@ fn err(e: impl std::fmt::Display) -> (StatusCode, String) {
 struct StatusView {
     version: &'static str,
     network: String,
+    network_ready: bool,
     pseudonym: String,
     reach: Option<crate::upnp::Reachability>,
     relay: crate::app::RelayState,
@@ -128,19 +135,94 @@ struct StatusView {
     warnings: Vec<String>,
 }
 
+#[derive(Deserialize)]
+struct LangQuery {
+    lang: Option<String>,
+}
+
+#[derive(Serialize)]
+struct I18nView {
+    /// Lingua in uso.
+    lang: &'static str,
+    /// Lingua scelta nelle impostazioni (`None` = automatica).
+    chosen: Option<String>,
+    languages: Vec<(&'static str, &'static str)>,
+    strings: std::collections::HashMap<String, String>,
+}
+
+/// Testi della GUI nella lingua in uso.
+async fn i18n(State(ctx): State<Ctx>, Query(q): Query<LangQuery>) -> Json<I18nView> {
+    let chosen = ctx.app.config.lock().unwrap().language.clone();
+    let lang = q
+        .lang
+        .as_deref()
+        .and_then(crate::i18n::supported)
+        .unwrap_or_else(crate::i18n::current);
+    Json(I18nView {
+        lang,
+        chosen,
+        languages: crate::i18n::LANGUAGES.iter().map(|l| (l.0, l.1)).collect(),
+        strings: crate::i18n::gui_strings(lang),
+    })
+}
+
+#[derive(Deserialize)]
+struct PickBody {
+    kind: String,
+}
+
+/// La finestra di scelta di file e cartelle c'è solo dove l'app ha un desktop (Windows).
+async fn pick_available() -> Json<serde_json::Value> {
+    Json(serde_json::json!({ "available": cfg!(windows) }))
+}
+
+/// Apre la finestra nativa di scelta, sul computer dove gira Latens (la GUI è solo locale).
+async fn pick(Json(b): Json<PickBody>) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    #[cfg(windows)]
+    {
+        let folder = b.kind != "file";
+        let title = if folder {
+            crate::tr!("cli.pick.folder")
+        } else {
+            crate::tr!("cli.pick.file")
+        };
+        let path = tokio::task::spawn_blocking(move || {
+            let d = rfd::FileDialog::new().set_title(title);
+            if folder {
+                d.pick_folder()
+            } else {
+                d.pick_file()
+            }
+        })
+        .await
+        .map_err(err)?;
+        Ok(Json(
+            serde_json::json!({ "path": path.map(|p| p.display().to_string()) }),
+        ))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = b.kind;
+        Err((
+            StatusCode::NOT_IMPLEMENTED,
+            crate::tr!("cli.pick.unavailable"),
+        ))
+    }
+}
+
 async fn status(State(ctx): State<Ctx>) -> Json<StatusView> {
     let app = &ctx.app;
     let cfg = app.config.lock().unwrap().clone();
     let mut warnings = Vec::new();
     let relays_known = app.relays.current().len();
     if relays_known == 0 {
-        warnings.push("Nessun relay noto: attendi la directory della rete o aggiungi un relay di partenza nelle impostazioni.".into());
+        warnings.push(crate::tr!("cli.web.warn_no_relay"));
     }
     if cfg.veilid_port == 0 {
-        warnings.push("Porta della rete dei messaggi casuale: con una porta fissa aperta sul router il nodo contribuisce alla rete.".into());
+        warnings.push(crate::tr!("cli.web.warn_random_port"));
     }
     if cfg.shared_folders.is_empty() {
-        warnings.push("Nessuna cartella condivisa.".into());
+        warnings.push(crate::tr!("cli.web.warn_no_shared"));
     }
     let downloads_active = app
         .download_views()
@@ -155,6 +237,7 @@ async fn status(State(ctx): State<Ctx>) -> Json<StatusView> {
     Json(StatusView {
         version: env!("CARGO_PKG_VERSION"),
         network: app.net_status.lock().unwrap().clone(),
+        network_ready: app.control.get().is_some(),
         pseudonym: app.pseudonym(),
         reach: app.reach.lock().unwrap().clone(),
         relay: app.relay.lock().unwrap().clone(),
@@ -227,7 +310,10 @@ async fn report_download(
     State(ctx): State<Ctx>,
     Json(b): Json<ReportBody>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    let hash: iroh_blobs::Hash = b.hash.parse().map_err(|_| err("hash non valido"))?;
+    let hash: iroh_blobs::Hash = b
+        .hash
+        .parse()
+        .map_err(|_| err(crate::tr!("cli.web.bad_hash")))?;
     ctx.app.report_download(hash, b.reported).map_err(err)?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -409,6 +495,7 @@ async fn set_config(
     cfg.sanitize();
     cfg.save(&ctx.app.data_dir).map_err(err)?;
     ctx.app.relays.set_configured(&cfg.relays);
+    crate::i18n::set_language(cfg.language.as_deref());
     *ctx.app.config.lock().unwrap() = cfg.clone();
     ctx.app.rescan_now();
     Ok(Json(cfg))
