@@ -126,6 +126,16 @@ from the token (each token works once network-wide). Requests with a valid token
 before the others; requests without one still wait their turn, they are never refused. The
 issuer cannot link a spent token to the node it was issued to.
 
+## Languages
+
+The interface, the program messages and the command line help are available in Italian, English,
+Spanish, French, German, Portuguese, Dutch, Polish, Russian, Ukrainian, Japanese and Simplified
+Chinese. The interface follows the system language unless one is chosen in Settings; the command
+line uses English unless `--language <code>` or `LATENS_LANG` is given.
+
+Native speakers can fix or add translations by editing one JSON file: see
+[`TRANSLATING.md`](TRANSLATING.md).
+
 ## License
 
 Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT)

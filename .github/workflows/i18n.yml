@@ -1,0 +1,14 @@
+name: translations
+
+on:
+  pull_request:
+    paths: ["crates/latens-node/i18n/**", "scripts/check-i18n.py"]
+  push:
+    paths: ["crates/latens-node/i18n/**", "scripts/check-i18n.py"]
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 scripts/check-i18n.py
