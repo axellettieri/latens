@@ -19,6 +19,7 @@ case "${1:-}" in
 avvia)
     PREFIX=$2 FROM=$3 TO=$4 NET=$5 BOOT=$6 IFACE=${7:-ens6}
     mkdir -p "$BASE"
+    declare -A pids
     for i in $(seq "$FROM" "$TO"); do
         ip="${PREFIX}${i}"
         sudo ip -6 addr replace "$ip/128" dev "$IFACE"
@@ -32,10 +33,19 @@ avvia)
             --veilid-port 5150 --veilid-ip "$ip" --network-key "$NET" \
             --bootstrap "udp://[$BOOT]:5150" "${extra[@]}" \
             --data "$BASE/nodo-$i" > "$BASE/nodo-$i.log" 2>&1 < /dev/null &
+        pids[$i]=$!
         echo "nodo $i su $ip avviato (pid $!)"
         # Il bootstrap parte per primo e ha qualche secondo di vantaggio.
         [ "$ip" = "$BOOT" ] && sleep 5
     done
+    sleep 5
+    for i in $(seq "$FROM" "$TO"); do
+        if ! kill -0 "${pids[$i]}" 2>/dev/null; then
+            echo "!! nodo $i terminato subito:"
+            tail -n 5 "$BASE/nodo-$i.log" 2>&1
+        fi
+    done
+    ls -la "$BASE" | grep nodo- | head -n 20
     ;;
 ferma)
     pkill -f "^$BIN relay --announce --bind \[" && echo "nodi fermati" || echo "nessun nodo attivo"
@@ -44,7 +54,8 @@ stato)
     for f in "$BASE"/nodo-*.log; do
         [ -e "$f" ] || { echo "nessun nodo"; exit 0; }
         echo "== $(basename "$f" .log)"
-        grep -E "pronta|annunciato|fallit|Error|errore" "$f" | tail -n 3
+        grep -E "pronta|annunciato|fallit|Error|errore|nodi" "$f" | tail -n 3
+        [ -s "$f" ] || echo "(log vuoto)"
     done
     free -m | head -n 2
     ;;
