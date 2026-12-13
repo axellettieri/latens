@@ -46,6 +46,8 @@
   label { display: block; font-weight: 600; margin: 14px 0 6px; } label small { font-weight: 400; color: var(--muted); }
   .empty { color: var(--muted); padding: 18px 8px; text-align: center; }
   .actions { display: flex; gap: 6px; justify-content: flex-end; flex-wrap: wrap; }
+  .tag.sospetto { background: #f7ecd9; color: #8a5a12; } .tag.segnalato { background: #f6dede; color: var(--bad); }
+  tr.bad td { opacity: .6; } tr.hidden { display: none; }
   .tag.cartella { background: #e6e4f7; color: #5b4fa8; } .tag.privato { background: #f7ecd9; color: #8a5a12; }
   .code { font-family: ui-monospace, Consolas, monospace; font-size: 12px; word-break: break-all; color: var(--muted); }
   h2 { font-size: 15px; margin: 0 0 4px; } .hint { color: var(--muted); font-size: 12px; margin: 6px 0 0; }
@@ -202,16 +204,26 @@ $("#search-form").onsubmit = async (e) => {
     const hits = await api("/search?q=" + encodeURIComponent(q));
     $("#search-info").textContent = `${hits.length} risultati in ${((performance.now() - t) / 1000).toFixed(1)} s`;
     if (!hits.length) body.innerHTML = '<tr><td colspan="4" class="empty">Nessun risultato</td></tr>';
+    const flagged = hits.filter((h) => h.verdict === "segnalato").length;
+    if (flagged) $("#search-info").innerHTML += ` · ${flagged} nascosti perché segnalati da te <a href="#" id="show-flagged">mostra</a>`;
     for (const h of hits) {
       const tr = document.createElement("tr");
       const kindTag = h.kind === "cartella" ? ' <span class="tag cartella">cartella</span>' : "";
-      tr.innerHTML = `<td>${esc(h.name)}${kindTag}<div class="hash">${h.hash}</div></td><td class="num">${h.size_mib} MiB</td><td class="num">${h.sources}</td><td class="num"><button class="small">Scarica</button></td>`;
+      const repTag = h.verdict === "segnalato"
+        ? ' <span class="tag segnalato" title="Tu stesso hai segnalato questo contenuto, o chi lo pubblica, come non corrispondente al nome">segnalato</span>'
+        : h.verdict === "sospetto"
+          ? ' <span class="tag sospetto" title="Chi lo pubblica ha già annunciato contenuti che nessuno aveva davvero, o che hai segnalato">sospetto</span>'
+          : "";
+      if (h.verdict !== "ok") tr.className = h.verdict === "segnalato" ? "bad hidden" : "bad";
+      tr.innerHTML = `<td>${esc(h.name)}${kindTag}${repTag}<div class="hash">${h.hash}</div></td><td class="num">${h.size_mib} MiB</td><td class="num">${h.sources}</td><td class="num"><button class="small">Scarica</button></td>`;
       tr.querySelector("button").onclick = async (ev) => {
         await api("/downloads", { method: "POST", body: JSON.stringify({ hash: h.hash, name: h.name, kind: h.kind }) });
         ev.target.textContent = "In coda"; ev.target.disabled = true; refresh();
       };
       body.appendChild(tr);
     }
+    const sf = $("#show-flagged");
+    if (sf) sf.onclick = (ev) => { ev.preventDefault(); body.querySelectorAll("tr.hidden").forEach((r) => r.classList.remove("hidden")); sf.remove(); };
   } catch (err) { $("#search-info").textContent = "Errore: " + err.message; }
 };
 
@@ -282,7 +294,8 @@ async function refresh() {
       ["Raggiungibilità", r.summary || "verifica in corso..."], ["IPv4 locale", r.local_ipv4 || "—"],
       ["IPv4 pubblico (router)", r.external_ipv4 || "—"], ["Porta aperta via UPnP", r.upnp_mapped ? "sì" : "no"],
       ["IPv6 globale", r.ipv6 || "—"], ["Relay integrato", st.relay.note + (st.relay.url ? " — " + st.relay.url : "")],
-      ["Relay noti", st.relays_known + " (" + st.relays_directory + " dalla directory)"],
+      ["Relay noti", st.relays_known + " (" + st.relays_directory + " dalla directory" + (st.relays_skipped ? ", " + st.relays_skipped + " messi da parte per interruzioni recenti" : "") + ")"],
+      ["Reputazione locale", st.reputation[0] ? st.reputation[0] + " pseudonimi incontrati, " + st.reputation[1] + " segnalati, " + st.reputation[2] + " sospetti (solo su questo computer)" : "nessuno pseudonimo ancora"],
       ["Traffico rete dei messaggi", st.veilid_traffic ? traffico(st.veilid_traffic) : "—"],
       ["Porta della rete dei messaggi", st.veilid_port ? st.veilid_port + " UDP/TCP: aprila sul router per essere un nodo completo" : "casuale"],
       ["Gettoni di contributo", st.tokens[0] + " (" + st.tokens[1] + " già spendibili). Li ricevi restando raggiungibile come relay; si usano per passare davanti nelle code quando la rete conta almeno 20 relay"],
@@ -299,10 +312,18 @@ async function refresh() {
       const kindTag = d.kind !== "file" ? ` <span class="tag ${d.kind}">${d.kind}</span>` : "";
       let acts = "";
       if (d.state === "completato" && d.path) acts += `<button class="small" data-open="${d.hash}">Apri cartella</button>`;
+      if (d.state === "completato" && d.kind !== "privato") acts += d.reported
+        ? `<button class="small" data-unreport="${d.hash}" title="Annulla la segnalazione">Segnalato ✕</button>`
+        : `<button class="small" data-report="${d.hash}" title="Il contenuto non è quello che diceva il nome: non te lo riproporrà più, e chi lo ha pubblicato verrà marcato nelle tue ricerche. Resta sul tuo computer, non viene inviato a nessuno.">Segnala</button>`;
       if (d.state === "errore") acts += `<button class="small" data-retry="${d.hash}">Riprova</button>`;
       acts += `<button class="small" data-remove="${d.hash}" data-active="${active ? 1 : 0}">${active ? "Annulla" : "Rimuovi"}</button>`;
       db.insertAdjacentHTML("beforeend", `<tr><td>${esc(d.name)}${kindTag}<div class="hash">${d.hash}</div></td><td><span class="tag ${d.state}">${STATI[d.state]}</span></td><td><div class="bar"><b style="width:${d.state === "completato" ? 100 : pct}%"></b></div><div class="muted" style="font-size:12px;margin-top:4px">${detail}</div></td><td class="num">${d.sources}</td><td><div class="actions">${acts}</div></td></tr>`);
     }
+    db.querySelectorAll("[data-report]").forEach((b) => b.onclick = async () => {
+      if (!confirm("Segnalare che questo contenuto non corrisponde al nome?\n\nLa segnalazione resta solo su questo computer: le prossime ricerche nasconderanno questo contenuto e marcheranno chi lo ha pubblicato.")) return;
+      await post("/downloads/report", { hash: b.dataset.report, reported: true }); refresh();
+    });
+    db.querySelectorAll("[data-unreport]").forEach((b) => b.onclick = async () => { await post("/downloads/report", { hash: b.dataset.unreport, reported: false }); refresh(); });
     db.querySelectorAll("[data-retry]").forEach((b) => b.onclick = async () => { b.disabled = true; await post("/downloads/retry", { hash: b.dataset.retry }); refresh(); });
     db.querySelectorAll("[data-open]").forEach((b) => b.onclick = async () => {
       try { await post("/downloads/open", { hash: b.dataset.open }); } catch (err) { alert(err.message); }

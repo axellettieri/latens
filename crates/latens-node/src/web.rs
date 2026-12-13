@@ -18,7 +18,7 @@ use axum::{
 use iroh_blobs::Hash;
 use serde::{Deserialize, Serialize};
 
-use crate::{app::App, catalog, config::Config, session::hex};
+use crate::{app::App, config::Config, session::hex};
 
 const INDEX: &str = include_str!("web/index.html");
 const FAVICON: &[u8] = include_bytes!("web/favicon.png");
@@ -47,6 +47,7 @@ pub async fn serve(app: Arc<App>) -> Result<String> {
         .route("/downloads/remove", post(remove_download))
         .route("/downloads/retry", post(retry_download))
         .route("/downloads/open", post(open_download))
+        .route("/downloads/report", post(report_download))
         .route("/shares", get(shares))
         .route("/folders", get(folders).post(add_folder))
         .route("/folders/remove", post(remove_folder))
@@ -118,6 +119,8 @@ struct StatusView {
     veilid_port: u16,
     tokens: (usize, usize),
     issuers_known: usize,
+    relays_skipped: usize,
+    reputation: (usize, usize, usize),
     uploads: (usize, usize, usize, usize),
     veilid_traffic: Option<crate::control::VeilidTraffic>,
     shares: usize,
@@ -160,6 +163,8 @@ async fn status(State(ctx): State<Ctx>) -> Json<StatusView> {
         veilid_port: app.config.lock().unwrap().veilid_port,
         tokens: app.wallet.count(),
         issuers_known: app.relays.verifier.known_issuers(),
+        relays_skipped: app.relays.skipped(),
+        reputation: app.reputation.summary(),
         uploads: app.slots.status(),
         veilid_traffic: app.control.get().and_then(|c| c.traffic()),
         shares: app.shares.lock().unwrap().len(),
@@ -180,23 +185,18 @@ struct HitView {
     name: String,
     size_mib: u64,
     sources: usize,
+    verdict: crate::reputation::Verdict,
 }
 
 async fn search(
     State(ctx): State<Ctx>,
     Query(q): Query<SearchQuery>,
 ) -> Result<Json<Vec<HitView>>, (StatusCode, String)> {
-    let control = ctx
-        .app
-        .control
-        .get()
-        .cloned()
-        .ok_or_else(|| err("rete dei messaggi non ancora pronta"))?;
-    let hits = catalog::search(&control, &q.q).await.map_err(err)?;
+    let hits = ctx.app.search(&q.q).await.map_err(err)?;
     Ok(Json(
         hits.into_iter()
             .take(200)
-            .map(|h| HitView {
+            .map(|(h, verdict)| HitView {
                 hash: hex(&h.hash),
                 kind: if h.kind == latens::catalog::ContentKind::Folder {
                     "cartella"
@@ -206,9 +206,30 @@ async fn search(
                 name: h.name,
                 size_mib: h.size_mib,
                 sources: h.publishers,
+                verdict,
             })
             .collect(),
     ))
+}
+
+#[derive(Deserialize)]
+struct ReportBody {
+    hash: String,
+    #[serde(default = "yes")]
+    reported: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+async fn report_download(
+    State(ctx): State<Ctx>,
+    Json(b): Json<ReportBody>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let hash: iroh_blobs::Hash = b.hash.parse().map_err(|_| err("hash non valido"))?;
+    ctx.app.report_download(hash, b.reported).map_err(err)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn downloads(State(ctx): State<Ctx>) -> Json<Vec<crate::app::DownloadView>> {

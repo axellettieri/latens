@@ -119,8 +119,23 @@ pub fn canonical(url: &str) -> String {
     url.trim().trim_end_matches('/').to_string()
 }
 
+/// Durata di un turno di selezione dei relay quando ce ne sono più di [`MAX_RELAYS`].
+pub const RELAY_EPOCH_SECS: u64 = 6 * 3600;
+
 /// Lista canonica: URL canonici, ordinati, senza duplicati, al massimo [`MAX_RELAYS`].
+/// Con più relay di così, tutti i nodi tengono lo stesso sottoinsieme del turno corrente
+/// (ordine per hash di turno e URL): le liste restano compatibili tra fornitore e
+/// richiedente, e il carico ruota su tutti i relay invece di cadere sempre sui primi.
 pub fn normalize_relays(list: &[String]) -> Vec<String> {
+    let epoch = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+        / RELAY_EPOCH_SECS;
+    normalize_relays_at(list, epoch)
+}
+
+pub fn normalize_relays_at(list: &[String], epoch: u64) -> Vec<String> {
     let mut v: Vec<String> = list
         .iter()
         .map(|s| canonical(s))
@@ -128,7 +143,17 @@ pub fn normalize_relays(list: &[String]) -> Vec<String> {
         .collect();
     v.sort_unstable();
     v.dedup();
-    v.truncate(MAX_RELAYS);
+    if v.len() > MAX_RELAYS {
+        let rank = |u: &String| {
+            let mut h = blake3::Hasher::new_derive_key("latens v1 relay epoch");
+            h.update(&epoch.to_le_bytes());
+            h.update(u.as_bytes());
+            *h.finalize().as_bytes()
+        };
+        v.sort_by_cached_key(rank);
+        v.truncate(MAX_RELAYS);
+        v.sort_unstable();
+    }
     v
 }
 
@@ -197,5 +222,25 @@ mod tests {
             crate::proto::decode::<RelayAnnounce>(&crate::proto::encode(&a)),
             Some(a)
         );
+    }
+}
+
+#[cfg(test)]
+mod epoch_tests {
+    use super::*;
+
+    #[test]
+    fn sottoinsieme_uguale_per_tutti_e_a_rotazione() {
+        let all: Vec<String> = (0..300)
+            .map(|i| format!("http://198.51.100.{}:{}", i % 250, 3000 + i))
+            .collect();
+        let mut rev = all.clone();
+        rev.reverse();
+        let a = normalize_relays_at(&all, 7);
+        assert_eq!(a.len(), MAX_RELAYS);
+        assert_eq!(a, normalize_relays_at(&rev, 7));
+        assert_ne!(a, normalize_relays_at(&all, 8));
+        let few: Vec<String> = all[..10].to_vec();
+        assert_eq!(normalize_relays_at(&few, 7).len(), 10);
     }
 }

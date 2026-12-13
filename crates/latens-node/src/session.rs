@@ -291,6 +291,7 @@ impl Provider {
                 Ok(ep) => ep,
                 Err(e) => {
                     println!("[{tag}] relay {relay} non disponibile ({e:#})");
+                    self.relays.report_failure(relay.as_str());
                     continue;
                 }
             };
@@ -408,6 +409,9 @@ impl Pieces {
         }
     }
 }
+
+/// Errore di un download per cui nessuna fonte ha mai risposto.
+pub const NO_PROVIDER: &str = "nessun fornitore ha risposto";
 
 /// Byte di un blocco di trasferimento (uguale ai pezzi e al riempimento).
 const BLOCK: usize = crate::data::BLOCK_LEN;
@@ -542,6 +546,16 @@ pub struct FetchOptions {
     pub hide_sizes: bool,
     /// Quante volte ripubblicare la richiesta se restano pezzi e nessun fornitore attivo.
     pub max_rounds: usize,
+}
+
+/// Memoria locale dei relay: un errore conta come fallimento, un trasferimento riuscito
+/// li cancella.
+fn note_relay(book: &RelayBook, r: &SourceReport) {
+    match (&r.error, r.bytes) {
+        (Some(_), _) => book.report_failure(r.relay.as_str()),
+        (None, b) if b > 0 => book.report_success(r.relay.as_str()),
+        _ => {}
+    }
 }
 
 pub struct SourceReport {
@@ -725,6 +739,7 @@ pub async fn fetch(
                         if let Some(e) = &r.error {
                             println!("fornitore su {} perso: {e}", r.relay);
                         }
+                        note_relay(relays, &r);
                         sources.push(r);
                     }
                     idle_since = Instant::now();
@@ -758,6 +773,7 @@ pub async fn fetch(
             let Some(res) = next else { break };
             progress.active_sources.fetch_sub(1, Ordering::Relaxed);
             if let Ok(r) = res {
+                note_relay(relays, &r);
                 sources.push(r);
             }
         }
@@ -766,10 +782,7 @@ pub async fn fetch(
         }
     }
 
-    let pieces = queue
-        .get()
-        .cloned()
-        .ok_or_else(|| anyhow!("nessun fornitore ha risposto"))?;
+    let pieces = queue.get().cloned().ok_or_else(|| anyhow!(NO_PROVIDER))?;
     let (done, total, resumed) = {
         let p = pieces.lock().unwrap();
         (p.done, p.total, p.resumed)

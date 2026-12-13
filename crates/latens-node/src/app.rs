@@ -17,7 +17,7 @@ use iroh_blobs::{
     store::fs::FsStore,
     BlobFormat, Hash,
 };
-use latens::{catalog::ContentKind, private::ShareCode};
+use latens::{catalog::ContentKind, private::ShareCode, proto::Bytes32};
 
 use serde::{Deserialize, Serialize};
 use tokio::{sync::OnceCell, task::AbortHandle};
@@ -30,7 +30,8 @@ use crate::{
     credits::{Issuer, UploadSlots, Wallet},
     data,
     relays::{self, PowIdentity, RelayBook},
-    session::{fetch, hex, FetchOptions, Progress, Provider},
+    reputation::{Reputation, Verdict},
+    session::{fetch, hex, FetchOptions, Progress, Provider, NO_PROVIDER},
     upnp::{self, Reachability},
 };
 
@@ -124,6 +125,7 @@ pub struct DownloadView {
     pub sources: usize,
     pub error: Option<String>,
     pub path: Option<String>,
+    pub reported: bool,
 }
 
 /// Download da riprendere al prossimo avvio.
@@ -136,6 +138,9 @@ struct SavedDownload {
     kind: DlKind,
     #[serde(default)]
     path: Option<PathBuf>,
+    /// Pseudonimi che avevano annunciato il contenuto (per la reputazione locale).
+    #[serde(default)]
+    publishers: Vec<String>,
 }
 
 /// Un contenuto servito: il compito principale (annunci) e quello che risponde alle richieste.
@@ -192,6 +197,10 @@ pub struct App {
     issuer: Arc<Issuer>,
     /// Posti in upload condivisi da tutto ciò che serviamo.
     pub slots: Arc<UploadSlots>,
+    /// Reputazione locale degli pseudonimi.
+    pub reputation: Reputation,
+    /// Pseudonimi visti per contenuto nelle ricerche (e nei download in corso).
+    publishers: Mutex<HashMap<Hash, Vec<Bytes32>>>,
 }
 
 impl App {
@@ -232,6 +241,8 @@ impl App {
             wallet,
             issuer,
             slots,
+            reputation: Reputation::load(&data_dir_for_private),
+            publishers: Mutex::new(HashMap::new()),
         });
 
         for p in app.private.lock().unwrap().clone() {
@@ -984,6 +995,15 @@ impl App {
             }
         }
         .await;
+        let pubs = self.publishers_of(hash);
+        match &result {
+            Ok(_) => self.reputation.record_ok(hash.as_bytes(), &pubs),
+            // Nessuno ha mai risposto: chi lo ha annunciato non lo aveva (o non c'è più).
+            Err(e) if format!("{e:#}").contains(NO_PROVIDER) => {
+                self.reputation.record_ghost(hash.as_bytes(), &pubs)
+            }
+            Err(_) => {}
+        }
         match result {
             Ok(out) => {
                 if let Some(d) = self
@@ -1008,6 +1028,62 @@ impl App {
             }
         }
         self.save_downloads();
+    }
+
+    fn publishers_of(&self, hash: Hash) -> Vec<Bytes32> {
+        self.publishers
+            .lock()
+            .unwrap()
+            .get(&hash)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Ricerca nel catalogo, con il giudizio della reputazione locale. I risultati
+    /// segnalati o sospetti vanno in fondo.
+    pub async fn search(&self, query: &str) -> Result<Vec<(catalog::SearchHit, Verdict)>> {
+        let control = self
+            .control
+            .get()
+            .cloned()
+            .context("rete dei messaggi non ancora pronta")?;
+        let hits = catalog::search(&control, query).await?;
+        let mut seen = self.publishers.lock().unwrap();
+        let mut out: Vec<_> = hits
+            .into_iter()
+            .map(|h| {
+                let hash = Hash::from_bytes(h.hash);
+                let e = seen.entry(hash).or_default();
+                for p in &h.publisher_ids {
+                    if !e.contains(p) {
+                        e.push(*p);
+                    }
+                }
+                let v = self.reputation.verdict(&h.hash, &h.publisher_ids);
+                (h, v)
+            })
+            .collect();
+        out.sort_by_key(|(_, v)| *v);
+        Ok(out)
+    }
+
+    /// Segnala (o annulla la segnalazione di) un download: non corrisponde al nome.
+    pub fn report_download(&self, hash: Hash, reported: bool) -> Result<()> {
+        anyhow::ensure!(
+            self.downloads
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|d| d.hash == hash),
+            "download non trovato"
+        );
+        let pubs = self.publishers_of(hash);
+        if reported {
+            self.reputation.report(hash.as_bytes(), &pubs);
+        } else {
+            self.reputation.unreport(hash.as_bytes(), &pubs);
+        }
+        Ok(())
     }
 
     fn progress_of(&self, hash: Hash) -> Option<Arc<Progress>> {
@@ -1047,6 +1123,7 @@ impl App {
                 sources: d.progress.active_sources.load(Ordering::Relaxed),
                 error: d.error.clone(),
                 path: d.path.as_ref().map(|p| p.display().to_string()),
+                reported: self.reputation.is_reported(d.hash.as_bytes()),
             })
             .collect();
         v.reverse();
@@ -1065,6 +1142,7 @@ impl App {
                 done: d.state == DlState::Completato,
                 kind: d.kind.clone(),
                 path: d.path.clone(),
+                publishers: self.publishers_of(d.hash).iter().map(|p| hex(p)).collect(),
             })
             .collect();
         if let Ok(json) = serde_json::to_vec_pretty(&saved) {
@@ -1084,6 +1162,10 @@ impl App {
             let Ok(hash) = s.hash.parse::<Hash>() else {
                 continue;
             };
+            let pubs: Vec<Bytes32> = s.publishers.iter().filter_map(|p| unhex32(p)).collect();
+            if !pubs.is_empty() {
+                self.publishers.lock().unwrap().insert(hash, pubs);
+            }
             if s.done {
                 self.downloads.lock().unwrap().push(Download {
                     hash,
@@ -1226,4 +1308,15 @@ mod tests {
         );
         assert_eq!(unique_path(dir.path(), "g.txt"), dir.path().join("g.txt"));
     }
+}
+
+fn unhex32(s: &str) -> Option<Bytes32> {
+    if s.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(s.get(2 * i..2 * i + 2)?, 16).ok()?;
+    }
+    Some(out)
 }

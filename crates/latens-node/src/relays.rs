@@ -14,7 +14,7 @@ use ed25519_dalek::{Signer, SigningKey, Verifier, VerifyingKey};
 use latens::{
     directory::{
         canonical, directory_keys, normalize_relays, ProbeCall, ProbeReply, RelayAnnounce,
-        ANNOUNCE_MAX_AGE_SECS, DIRECTORY_SHARDS, DIRECTORY_SLOTS, DIRECTORY_VERSION, MAX_RELAYS,
+        ANNOUNCE_MAX_AGE_SECS, DIRECTORY_SHARDS, DIRECTORY_SLOTS, DIRECTORY_VERSION,
     },
     pow::{find_id_pow, id_pow_ok, ID_POW_BITS},
     proto::{decode, encode, open, seal, Bytes32},
@@ -411,7 +411,13 @@ struct BookState {
     /// Esito dell'ultimo controllo per URL, con il momento.
     checked: HashMap<String, (bool, Instant)>,
     last_refresh: Option<Instant>,
+    /// Trasferimenti falliti di recente per relay (memoria locale, mai condivisa).
+    failures: HashMap<String, (u32, Instant)>,
 }
+
+/// Dopo tanti fallimenti ravvicinati un relay viene messo da parte per un po'.
+const FAILURES_TO_SKIP: u32 = 2;
+const FAILURE_MEMORY: Duration = Duration::from_secs(30 * 60);
 
 /// Indirizzo locale del relay ospitato da questo nodo, se `url` è il suo URL pubblico.
 fn own_local(url: &str) -> Option<SocketAddr> {
@@ -440,12 +446,55 @@ impl RelayBook {
         *self.configured.lock().unwrap() = normalize_relays(relays);
     }
 
-    /// Lista canonica da usare ora nelle trattative.
+    /// Lista canonica da usare ora nelle trattative. I relay che hanno fatto fallire
+    /// più trasferimenti negli ultimi 30 minuti restano fuori, purché ne restino almeno 2.
     pub fn current(&self) -> Vec<String> {
         let st = self.state.lock().unwrap();
         let mut v = self.configured.lock().unwrap().clone();
         v.extend(st.directory.iter().cloned());
-        normalize_relays(&v)
+        let v = normalize_relays(&v);
+        let good: Vec<String> = v
+            .iter()
+            .filter(|u| {
+                st.failures
+                    .get(*u)
+                    .is_none_or(|(n, at)| *n < FAILURES_TO_SKIP || at.elapsed() > FAILURE_MEMORY)
+            })
+            .cloned()
+            .collect();
+        if good.len() >= 2 {
+            good
+        } else {
+            v
+        }
+    }
+
+    /// Un trasferimento su questo relay si è interrotto o non è partito.
+    pub fn report_failure(&self, url: &str) {
+        let mut st = self.state.lock().unwrap();
+        let e = st
+            .failures
+            .entry(canonical(url))
+            .or_insert((0, Instant::now()));
+        if e.1.elapsed() > FAILURE_MEMORY {
+            e.0 = 0;
+        }
+        e.0 += 1;
+        e.1 = Instant::now();
+    }
+
+    /// Un trasferimento su questo relay è andato a buon fine: si dimenticano i fallimenti.
+    pub fn report_success(&self, url: &str) {
+        self.state.lock().unwrap().failures.remove(&canonical(url));
+    }
+
+    /// Relay messi da parte ora per fallimenti recenti.
+    pub fn skipped(&self) -> usize {
+        let st = self.state.lock().unwrap();
+        st.failures
+            .values()
+            .filter(|(n, at)| *n >= FAILURES_TO_SKIP && at.elapsed() <= FAILURE_MEMORY)
+            .count()
     }
 
     pub fn directory_len(&self) -> usize {
@@ -497,8 +546,7 @@ impl RelayBook {
                 alive.push(url);
             }
         }
-        alive.sort();
-        alive.truncate(MAX_RELAYS);
+        let alive = normalize_relays(&alive);
         let mut st = self.state.lock().unwrap();
         st.directory = alive;
         st.last_refresh = Some(Instant::now());

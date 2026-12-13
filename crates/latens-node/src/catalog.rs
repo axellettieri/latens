@@ -179,6 +179,8 @@ pub struct SearchHit {
     pub name: String,
     pub size_mib: u64,
     pub publishers: usize,
+    /// Pseudonimi che lo hanno annunciato (per la reputazione locale).
+    pub publisher_ids: Vec<Bytes32>,
     pub newest: u64,
 }
 
@@ -263,6 +265,7 @@ pub async fn search(control: &Control, query: &str) -> Result<Vec<SearchHit>> {
                 name,
                 size_mib: a.size_mib,
                 publishers: a.publishers.len(),
+                publisher_ids: a.publishers.into_iter().collect(),
                 newest: a.newest,
             }
         })
