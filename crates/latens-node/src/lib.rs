@@ -13,5 +13,6 @@ pub mod relays;
 pub mod reputation;
 pub mod session;
 pub mod shards;
+pub mod sim;
 pub mod upnp;
 pub mod web;

@@ -130,6 +130,22 @@ enum Cmd {
         #[command(flatten)]
         net: NetOpts,
     },
+    /// Simulazione con molti nodi in un processo: relay veri su 127.0.0.1, rete dei
+    /// messaggi in memoria con ritardi, caos a metà prova (fornitori e relay spenti)
+    Simulate {
+        #[arg(long, default_value_t = 70)]
+        relays: usize,
+        #[arg(long, default_value_t = 80)]
+        files: usize,
+        #[arg(long, default_value_t = 40)]
+        downloads: usize,
+        #[arg(long, default_value_t = 9216)]
+        max_file_kib: u64,
+        #[arg(long, default_value_t = 20)]
+        kill_providers_pct: u32,
+        #[arg(long, default_value_t = 10)]
+        kill_relays: usize,
+    },
     /// Prova in locale cartella pubblicata e condivisione privata (tutto in memoria)
     DemoContent {
         #[arg(long, default_value_t = 2)]
@@ -532,6 +548,26 @@ async fn main() -> Result<()> {
             saturated_relays,
             interrupt_ms,
         } => demo_content(providers, saturated_relays, interrupt_ms).await?,
+        Cmd::Simulate {
+            relays,
+            files,
+            downloads,
+            max_file_kib,
+            kill_providers_pct,
+            kill_relays,
+        } => {
+            latens_node::sim::simulate(latens_node::sim::SimConfig {
+                relays,
+                files,
+                downloads,
+                max_file_kib,
+                kill_providers_pct,
+                kill_relays,
+                publishers: files.div_ceil(3).max(1),
+                ..Default::default()
+            })
+            .await?
+        }
         Cmd::Demo {
             size_mb,
             relays,

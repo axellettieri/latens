@@ -213,6 +213,14 @@ pub async fn announce(
 // Verifica di raggiungibilità
 // ---------------------------------------------------------------------------
 
+static SIMULATION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Solo per la simulazione in un processo: accetta relay su 127.0.0.1. Nessun comando che
+/// parla con la rete vera lo attiva.
+pub fn allow_loopback_relays_for_simulation() {
+    SIMULATION.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// IP pubblico: niente reti private, loopback, link-local, CGNAT.
 /// Per IPv6 solo unicast globale (2000::/3), e niente indirizzi che incorporano un IPv4
 /// (::ffff:a.b.c.d, NAT64 64:ff9b::/96 e 6to4 2002::/16): servirebbero a far bussare
@@ -253,7 +261,9 @@ pub fn public_socket(url: &str) -> Result<SocketAddr> {
     let addr: SocketAddr = rest
         .parse()
         .map_err(|_| anyhow!("serve IP:porta, non un nome"))?;
-    if !is_public_ip(addr.ip()) || addr.port() == 0 {
+    let loopback_ok =
+        SIMULATION.load(std::sync::atomic::Ordering::Relaxed) && addr.ip().is_loopback();
+    if !(is_public_ip(addr.ip()) || loopback_ok) || addr.port() == 0 {
         bail!("indirizzo non pubblico");
     }
     Ok(addr)

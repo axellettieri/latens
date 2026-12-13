@@ -53,7 +53,10 @@ impl Control {
 
     pub async fn call(&self, route: &[u8], msg: Vec<u8>) -> Result<Vec<u8>> {
         match self {
-            Control::Mem(c) => c.call(route, msg).await,
+            Control::Mem(c) => {
+                c.delay().await;
+                c.call(route, msg).await
+            }
             Control::Veilid(c) => c.call(route, msg).await,
         }
     }
@@ -67,6 +70,7 @@ impl Control {
     ) -> Result<Option<u16>> {
         match self {
             Control::Mem(c) => {
+                c.delay().await;
                 c.publish(file_hash, sealed);
                 Ok(None)
             }
@@ -97,7 +101,10 @@ impl Control {
         slots: u16,
     ) -> Result<Vec<Option<Vec<u8>>>> {
         match self {
-            Control::Mem(c) => Ok(c.read_slots(owner_seed, slots)),
+            Control::Mem(c) => {
+                c.delay().await;
+                Ok(c.read_slots(owner_seed, slots))
+            }
             Control::Veilid(c) => c.read_slots(owner_seed, slots).await,
         }
     }
@@ -112,6 +119,7 @@ impl Control {
     ) -> Result<()> {
         match self {
             Control::Mem(c) => {
+                c.delay().await;
                 c.write_slot(owner_seed, slots, idx, data);
                 Ok(())
             }
@@ -147,6 +155,8 @@ fn random<const N: usize>() -> [u8; N] {
 #[derive(Clone, Default)]
 pub struct MemControl {
     inner: Arc<Mutex<MemState>>,
+    /// Ritardo simulato di ogni operazione (min, max in ms), come la rete multi-hop.
+    latency: Option<(u64, u64)>,
 }
 
 #[derive(Default)]
@@ -158,6 +168,21 @@ struct MemState {
 }
 
 impl MemControl {
+    /// Rete in memoria con un ritardo casuale per operazione (simulazioni).
+    pub fn with_latency(min_ms: u64, max_ms: u64) -> Self {
+        Self {
+            latency: Some((min_ms, max_ms.max(min_ms))),
+            ..Default::default()
+        }
+    }
+
+    async fn delay(&self) {
+        if let Some((a, b)) = self.latency {
+            let r = u64::from_le_bytes(random::<8>());
+            tokio::time::sleep(Duration::from_millis(a + r % (b - a + 1))).await;
+        }
+    }
+
     fn listen(&self) -> Listener {
         let route = random::<16>().to_vec();
         let (tx, rx) = mpsc::channel(16);

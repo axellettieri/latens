@@ -42,6 +42,10 @@ impl Identity {
     pub fn public(&self) -> Bytes32 {
         self.0.public()
     }
+
+    pub fn from_pow(id: PowIdentity) -> Self {
+        Self(id)
+    }
 }
 
 fn random24() -> [u8; 24] {
