@@ -172,9 +172,24 @@ pub fn intersect(mine: &[String], theirs: &[String]) -> Vec<String> {
 pub fn acceptable(mine: &[String], common: &[String]) -> bool {
     let mine = normalize_relays(mine);
     let common = normalize_relays(common);
-    !common.is_empty()
-        && common.iter().all(|r| mine.binary_search(r).is_ok())
-        && common.len() * 2 >= mine.len()
+    if common.is_empty() || !common.iter().all(|r| mine.binary_search(r).is_ok()) {
+        return false;
+    }
+    // L'altro nodo può non avere IPv6 (o IPv4): la copertura si misura per famiglia.
+    // Basta che, in almeno una famiglia, la lista comune copra metà dei miei relay:
+    // nessuno può ridurre la scelta ai pochi relay suoi.
+    [false, true].into_iter().any(|v6| {
+        let m = mine.iter().filter(|u| is_v6_url(u) == v6).count();
+        let c = common.iter().filter(|u| is_v6_url(u) == v6).count();
+        m > 0 && c * 2 >= m
+    })
+}
+
+/// URL con un indirizzo IPv6 letterale (`http://[2001:db8::1]:3340`).
+pub fn is_v6_url(url: &str) -> bool {
+    canonical(url)
+        .strip_prefix("http://")
+        .is_some_and(|r| r.starts_with('['))
 }
 
 #[cfg(test)]
@@ -242,5 +257,36 @@ mod epoch_tests {
         assert_ne!(a, normalize_relays_at(&all, 8));
         let few: Vec<String> = all[..10].to_vec();
         assert_eq!(normalize_relays_at(&few, 7).len(), 10);
+    }
+}
+
+#[cfg(test)]
+mod family_tests {
+    use super::*;
+
+    #[test]
+    fn copertura_per_famiglia() {
+        let v4: Vec<String> = (1..=4)
+            .map(|i| format!("http://198.51.100.{i}:3340"))
+            .collect();
+        let v6: Vec<String> = (1..=6)
+            .map(|i| format!("http://[2001:db8::{i}]:3340"))
+            .collect();
+        let mine: Vec<String> = v4.iter().chain(&v6).cloned().collect();
+        // L'altro ha solo IPv4: la lista comune sono i 4 relay IPv4, va bene.
+        assert!(acceptable(&mine, &v4));
+        // Solo 1 relay IPv6 su 6: no.
+        assert!(!acceptable(&mine, &v6[..1]));
+        // 3 IPv6 su 6: sì.
+        assert!(acceptable(&mine, &v6[..3]));
+        // Un relay che non conosco: no.
+        assert!(!acceptable(
+            &mine,
+            &["http://198.51.100.99:3340".to_string()]
+        ));
+        // Come prima con soli IPv4: metà basta.
+        assert!(acceptable(&v4[..2], &v4[..1]));
+        assert!(!acceptable(&v4, &v4[..1]));
+        assert!(is_v6_url("http://[2a02:2479:6f:d00::1]:3340/"));
     }
 }

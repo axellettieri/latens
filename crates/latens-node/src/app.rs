@@ -497,7 +497,7 @@ impl App {
             load: None,
         };
         let (server, _) =
-            data::spawn_relay(([0, 0, 0, 0], port).into(), Some(url.to_string()), limits).await?;
+            data::spawn_relay(([0, 0, 0, 0], port).into(), vec![url.to_string()], limits).await?;
         *self.relay_server.lock().unwrap() = Some((server, url.to_string()));
         Ok(())
     }

@@ -147,7 +147,17 @@ pub async fn read_directory(control: &Control) -> Result<Vec<RelayAnnounce>> {
             by_url.insert(url, a);
         }
     }
-    Ok(by_url.into_values().collect())
+    // Al massimo un URL per famiglia (IPv4, IPv6) per identità di relay: il più recente.
+    // Chi ha un /64 intero non può riempire la directory con mille indirizzi.
+    let mut by_family: HashMap<(Bytes32, bool), RelayAnnounce> = HashMap::new();
+    for a in by_url.into_values() {
+        let v6 = public_socket(&a.url).map(|s| s.is_ipv6()).unwrap_or(false);
+        let k = (a.node, v6);
+        if by_family.get(&k).is_none_or(|old| old.created < a.created) {
+            by_family.insert(k, a);
+        }
+    }
+    Ok(by_family.into_values().collect())
 }
 
 /// Pubblica l'annuncio del nostro relay. Casella: la nostra precedente, poi una libera
@@ -186,7 +196,7 @@ pub async fn announce(
         &chain,
         DIRECTORY_SLOTS,
         DIRECTORY_SHARDS,
-        |old| old.node == a.node,
+        |old| old.node == a.node && canonical(&old.url) == a.url,
         |old| old.created,
     );
     control
@@ -203,6 +213,35 @@ pub async fn announce(
 // Verifica di raggiungibilità
 // ---------------------------------------------------------------------------
 
+/// IP pubblico: niente reti private, loopback, link-local, CGNAT.
+/// Per IPv6 solo unicast globale (2000::/3), e niente indirizzi che incorporano un IPv4
+/// (::ffff:a.b.c.d, NAT64 64:ff9b::/96 e 6to4 2002::/16): servirebbero a far bussare
+/// gli altri nodi a una rete privata IPv4 passando per IPv6.
+pub fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            !(v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || o[0] == 0
+                || o[0] >= 240
+                || (o[0] == 100 && (64..128).contains(&o[1])))
+        }
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            (s[0] & 0xe000) == 0x2000
+                && s[0] != 0x2002
+                && !(s[0] == 0x2001 && s[1] == 0x0db8)
+                && !(s[0] == 0x0064 && s[1] == 0xff9b)
+                && v6.to_ipv4_mapped().is_none()
+        }
+    }
+}
+
 /// L'URL di un relay dev'essere `http://IP-pubblico:porta`: niente nomi (non si sa dove
 /// puntano), niente indirizzi privati (un nodo non deve poter far bussare gli altri alla
 /// rete di casa loro).
@@ -214,27 +253,7 @@ pub fn public_socket(url: &str) -> Result<SocketAddr> {
     let addr: SocketAddr = rest
         .parse()
         .map_err(|_| anyhow!("serve IP:porta, non un nome"))?;
-    let ok = match addr.ip() {
-        IpAddr::V4(v4) => {
-            let o = v4.octets();
-            !(v4.is_private()
-                || v4.is_loopback()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_broadcast()
-                || v4.is_multicast()
-                || (o[0] == 100 && (64..128).contains(&o[1])))
-        }
-        IpAddr::V6(v6) => {
-            let s = v6.segments()[0];
-            !(v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || (s & 0xfe00) == 0xfc00
-                || (s & 0xffc0) == 0xfe80)
-        }
-    };
-    if !ok || addr.port() == 0 {
+    if !is_public_ip(addr.ip()) || addr.port() == 0 {
         bail!("indirizzo non pubblico");
     }
     Ok(addr)
@@ -297,7 +316,9 @@ pub async fn serve_probes(control: &Control, issuer: Arc<Issuer>) -> Result<Vec<
                                         owner = owns_url(&dir, &p);
                                     }
                                     if owner {
-                                        sigs = issuer.issue(addr.ip(), p.period, &p.blinded).await;
+                                        sigs = issuer
+                                            .issue(addr.ip(), &p.node, p.period, &p.blinded)
+                                            .await;
                                         println!(
                                             "verifica di {}: raggiungibile, {} gettoni emessi{}",
                                             p.url,
@@ -721,5 +742,65 @@ mod tests {
         let mut forged = call(&owner, "http://203.0.113.9:3340");
         forged.blinded.push(vec![2]);
         assert!(!owns_url(&dir_list, &forged));
+    }
+}
+
+#[cfg(test)]
+mod ipv6_tests {
+    use super::*;
+
+    #[test]
+    fn indirizzi_ipv6_pubblici() {
+        for ok in [
+            "http://[2a02:2479:6f:d00::1]:3340",
+            "http://[2607:b500:404:1c00::1]:3340/",
+            "http://217.160.210.204:3340",
+        ] {
+            assert!(public_socket(ok).is_ok(), "{ok}");
+        }
+        for no in [
+            "http://[::1]:3340",
+            "http://[fe80::1]:3340",
+            "http://[fd00::1]:3340",
+            "http://[::ffff:192.168.1.1]:3340",
+            "http://[64:ff9b::c0a8:101]:3340",
+            "http://[2002:c0a8:101::1]:3340",
+            "http://[2001:db8::1]:3340",
+            "http://[ff02::1]:3340",
+            "http://[2a02:2479:6f:d00::1]:0",
+            "http://2a02:2479:6f:d00::1:3340",
+        ] {
+            assert!(public_socket(no).is_err(), "{no}");
+        }
+    }
+
+    #[tokio::test]
+    async fn un_url_per_famiglia_per_relay() {
+        let control = Control::Mem(crate::control::MemControl::default());
+        let dir = tempfile::tempdir().unwrap();
+        let id = PowIdentity::load_or_create(dir.path(), "relay").unwrap();
+        for url in [
+            "http://217.160.210.204:3340",
+            "http://[2a02:2479:6f:d00::1]:3340",
+            "http://[2a02:2479:6f:d00::2]:3340",
+            "http://[2a02:2479:6f:d00::3]:3340",
+        ] {
+            announce(&control, &id, url, 0, vec![], vec![])
+                .await
+                .unwrap();
+            // Riannunciare lo stesso URL non occupa una casella nuova.
+            announce(&control, &id, url, 0, vec![], vec![])
+                .await
+                .unwrap();
+        }
+        let d = read_directory(&control).await.unwrap();
+        assert_eq!(
+            d.len(),
+            2,
+            "un IPv4 e un IPv6: {:?}",
+            d.iter().map(|a| &a.url).collect::<Vec<_>>()
+        );
+        assert!(d.iter().any(|a| a.url == "http://217.160.210.204:3340"));
+        assert!(d.iter().any(|a| latens::directory::is_v6_url(&a.url)));
     }
 }

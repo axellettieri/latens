@@ -58,16 +58,22 @@ impl RelayHandle {
 /// Avvia un relay. Solo HTTP per ora: il contenuto è comunque cifrato end-to-end da QUIC.
 /// Con un tetto totale il relay ascolta su localhost e davanti c'è un proxy TCP che divide
 /// un'unica quota di banda tra tutte le connessioni.
+/// Più URL pubblici (es. uno IPv4 e uno IPv6) servono lo stesso relay; il primo è quello
+/// restituito.
 pub async fn spawn_relay(
     bind: SocketAddr,
-    public_url: Option<String>,
+    public_urls: Vec<String>,
     limits: RelayLimits,
 ) -> Result<(RelayHandle, RelayUrl)> {
-    let outer = std::net::TcpListener::bind(bind).context("bind del relay")?;
+    let outer = bind_tcp(bind).context("bind del relay")?;
     let outer_addr = outer.local_addr()?;
-    let has_public = public_url.is_some();
-    let url: RelayUrl = match public_url {
-        Some(u) => u.parse().context("URL pubblico del relay non valido")?,
+    let has_public = !public_urls.is_empty();
+    let publics: Vec<RelayUrl> = public_urls
+        .iter()
+        .map(|u| u.parse().context("URL pubblico del relay non valido"))
+        .collect::<Result<_>>()?;
+    let url: RelayUrl = match publics.first() {
+        Some(u) => u.clone(),
         None if outer_addr.ip().is_unspecified() => {
             format!("http://127.0.0.1:{}", outer_addr.port()).parse()?
         }
@@ -98,8 +104,10 @@ pub async fn spawn_relay(
     // la quota del tetto totale).
     let local: RelayUrl = format!("http://127.0.0.1:{local_port}").parse()?;
     if has_public && local != url {
-        relay.relay_urls = Some(RelayUrls::new([url.clone(), local.clone()])?);
-        set_local_alias(Some((url.clone(), local)));
+        let mut all = publics.clone();
+        all.push(local.clone());
+        relay.relay_urls = Some(RelayUrls::new(all)?);
+        set_local_alias(Some((publics, local)));
     } else {
         relay.relay_urls = Some(RelayUrls::new([url.clone()])?);
     }
@@ -214,19 +222,44 @@ async fn pump(
     }
 }
 
-static LOCAL_ALIAS: Mutex<Option<(RelayUrl, RelayUrl)>> = Mutex::new(None);
+static LOCAL_ALIAS: Mutex<Option<(Vec<RelayUrl>, RelayUrl)>> = Mutex::new(None);
 
-/// Registra (o toglie) l'URL locale del relay ospitato da questo nodo.
-pub fn set_local_alias(alias: Option<(RelayUrl, RelayUrl)>) {
+/// Registra (o toglie) l'URL locale del relay ospitato da questo nodo, con i suoi URL
+/// pubblici.
+pub fn set_local_alias(alias: Option<(Vec<RelayUrl>, RelayUrl)>) {
     *LOCAL_ALIAS.lock().unwrap() = alias;
 }
 
 /// URL da comporre davvero per raggiungere `relay`: quello locale se il relay è il nostro.
 pub fn dial_url(relay: &RelayUrl) -> RelayUrl {
     match &*LOCAL_ALIAS.lock().unwrap() {
-        Some((public, local)) if public == relay => local.clone(),
+        Some((publics, local)) if publics.contains(relay) => local.clone(),
         _ => relay.clone(),
     }
+}
+
+/// Ascolto TCP. Su un indirizzo "tutti" (0.0.0.0 o ::) prova prima un socket doppio
+/// IPv6+IPv4 (anche su Windows, dove di norma un socket IPv6 non accetta IPv4); se il
+/// sistema non ha IPv6 ripiega su IPv4.
+pub fn bind_tcp(addr: SocketAddr) -> std::io::Result<std::net::TcpListener> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    if addr.ip().is_unspecified() {
+        let dual = (|| {
+            let s = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP))?;
+            s.set_only_v6(false)?;
+            s.set_reuse_address(true)?;
+            let any: SocketAddr = (std::net::Ipv6Addr::UNSPECIFIED, addr.port()).into();
+            s.bind(&any.into())?;
+            s.listen(1024)?;
+            std::io::Result::Ok(std::net::TcpListener::from(s))
+        })();
+        match dual {
+            Ok(l) => return Ok(l),
+            Err(e) => println!("IPv6 non disponibile per il relay ({e}): solo IPv4"),
+        }
+        return std::net::TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, addr.port()));
+    }
+    std::net::TcpListener::bind(addr)
 }
 
 /// Il relay accetta connessioni nuove? Un relay saturo risponde subito 503 (vedi
@@ -456,10 +489,13 @@ mod gate_tests {
     /// Il fornitore serve solo gli hash ammessi e il riempimento entro il limite.
     #[tokio::test]
     async fn il_fornitore_serve_solo_il_contenuto_richiesto() {
-        let (relay, url) =
-            spawn_relay("127.0.0.1:0".parse().unwrap(), None, RelayLimits::default())
-                .await
-                .unwrap();
+        let (relay, url) = spawn_relay(
+            "127.0.0.1:0".parse().unwrap(),
+            vec![],
+            RelayLimits::default(),
+        )
+        .await
+        .unwrap();
         let provider_store = MemStore::new();
         let ammesso = provider_store
             .add_bytes(vec![1u8; 1000])

@@ -40,6 +40,7 @@ igd-next = { version = "0.18", features = ["aio_tokio"] }
 open = "5"
 blind-rsa-signatures = "0.19"
 sysinfo = { version = "0.40", default-features = false, features = ["network"] }
+socket2 = { version = "0.6", features = ["all"] }
 
 [target.'cfg(windows)'.dependencies]
 tray-icon = "0.28"

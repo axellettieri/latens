@@ -49,11 +49,13 @@ enum Cmd {
     /// nella directory e verifica la raggiungibilità degli altri relay (con --veilid-port fa
     /// anche da bootstrap della rete privata).
     Relay {
-        #[arg(long, default_value = "0.0.0.0:3340")]
+        /// Indirizzo di ascolto; [::]:porta ascolta su IPv6 e IPv4 insieme
+        #[arg(long, default_value = "[::]:3340")]
         bind: SocketAddr,
-        /// URL con cui gli altri nodi raggiungono questo relay, es. http://203.0.113.7:3340
-        #[arg(long)]
-        public_url: Option<String>,
+        /// URL con cui gli altri nodi raggiungono questo relay, es. http://203.0.113.7:3340;
+        /// più URL separati da virgola (IPv4 e IPv6: http://[2001:db8::1]:3340)
+        #[arg(long, value_delimiter = ',')]
+        public_url: Vec<String>,
         /// Banda massima per client in Mbit/s
         #[arg(long)]
         limit_mbit: Option<u32>,
@@ -204,9 +206,12 @@ async fn main() -> Result<()> {
                 tokio::signal::ctrl_c().await?;
                 return Ok(());
             }
-            let public = public_url.context("--announce richiede --public-url")?;
-            relays::public_socket(&public)
-                .context("--public-url dev'essere http://IP-pubblico:porta")?;
+            anyhow::ensure!(!public_url.is_empty(), "--announce richiede --public-url");
+            for u in &public_url {
+                relays::public_socket(u).with_context(|| {
+                    format!("--public-url {u}: dev'essere http://IP-pubblico:porta")
+                })?;
+            }
             let dir = net.data.clone();
             let id =
                 tokio::task::spawn_blocking(move || PowIdentity::load_or_create(&dir, "relay"))
@@ -243,17 +248,24 @@ async fn main() -> Result<()> {
                         t.peers
                     );
                 }
-                let wait = match relays::announce(
-                    &control,
-                    &id,
-                    &public,
-                    limit_mbit.unwrap_or(0),
-                    route.clone().unwrap_or_default(),
-                    issuer.public_keys().await.unwrap_or_default(),
-                )
-                .await
-                {
-                    Ok(()) => {
+                // Un annuncio per URL (IPv4 e IPv6): stessa identità, caselle distinte.
+                let mut failed = None;
+                for public in &public_url {
+                    if let Err(e) = relays::announce(
+                        &control,
+                        &id,
+                        public,
+                        limit_mbit.unwrap_or(0),
+                        route.clone().unwrap_or_default(),
+                        issuer.public_keys().await.unwrap_or_default(),
+                    )
+                    .await
+                    {
+                        failed = Some(format!("{public}: {e:#}"));
+                    }
+                }
+                let wait = match failed {
+                    None => {
                         match relays::read_directory(&control).await {
                             Ok(d) => println!("annunciato; relay nella directory: {}", d.len()),
                             Err(_) => println!("annunciato"),
@@ -264,8 +276,8 @@ async fn main() -> Result<()> {
                             std::time::Duration::from_secs(30)
                         }
                     }
-                    Err(e) => {
-                        println!("annuncio fallito: {e:#} (riprovo tra 30 s)");
+                    Some(e) => {
+                        println!("annuncio fallito: {e} (riprovo tra 30 s)");
                         std::time::Duration::from_secs(30)
                     }
                 };
@@ -667,7 +679,7 @@ async fn demo(
                 load: None,
             }
         };
-        let (s, url) = data::spawn_relay(([127, 0, 0, 1], 0).into(), None, limits).await?;
+        let (s, url) = data::spawn_relay(([127, 0, 0, 1], 0).into(), vec![], limits).await?;
         if i < saturated_relays {
             println!("relay {url} simulato saturo");
         }
@@ -830,7 +842,7 @@ async fn demo_content(
         } else {
             data::RelayLimits::default()
         };
-        let (s, url) = data::spawn_relay(([127, 0, 0, 1], 0).into(), None, limits).await?;
+        let (s, url) = data::spawn_relay(([127, 0, 0, 1], 0).into(), vec![], limits).await?;
         relays.push(url.to_string());
         servers.push(s);
     }
@@ -1007,7 +1019,7 @@ async fn demo_credits() -> Result<()> {
     let tmp = std::env::temp_dir().join(format!("latens-demo-credits-{}", std::process::id()));
     std::fs::create_dir_all(&tmp)?;
     let (_server, url) =
-        data::spawn_relay(([127, 0, 0, 1], 0).into(), None, Default::default()).await?;
+        data::spawn_relay(([127, 0, 0, 1], 0).into(), vec![], Default::default()).await?;
     let relays = vec![url.to_string()];
 
     // Un relay della rete con la sua chiave di emissione, come la vedrebbe la directory.
@@ -1029,6 +1041,7 @@ async fn demo_credits() -> Result<()> {
     let sigs = issuer
         .issue(
             "198.51.100.7".parse()?,
+            &[7; 32],
             pending.period(),
             &pending.blinded(),
         )
