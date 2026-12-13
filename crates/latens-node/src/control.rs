@@ -358,7 +358,7 @@ impl VeilidControl {
         }
         let private = settings.network_key.is_some();
         if !settings.bootstrap.is_empty() {
-            config.network.routing_table.bootstrap = settings.bootstrap;
+            config.network.routing_table.bootstrap = settings.bootstrap.clone();
             if private {
                 // Rete privata: i record di bootstrap non sono firmati dalla Veilid Foundation.
                 config.network.routing_table.bootstrap_keys = Vec::new();
