@@ -383,6 +383,21 @@ impl VeilidControl {
         if settings.bootstrap_server {
             config.network.routing_table.serve_direct_bootstrap = true;
         }
+        // Rete privata: un relay che conosce il proprio IP pubblico lo dichiara come
+        // indirizzo fisso. Senza, un nodo aspetta che altri nodi gli confermino l'indirizzo,
+        // e in una rete appena nata nessuno può farlo: nessuno viene presentato agli altri.
+        if private {
+            if let Some(ip) = settings
+                .public_host
+                .as_deref()
+                .and_then(|h| h.parse::<std::net::IpAddr>().ok())
+            {
+                let addr = std::net::SocketAddr::new(ip, port).to_string();
+                config.network.protocol.udp.public_address = Some(addr.clone());
+                config.network.protocol.tcp.public_address = Some(addr);
+                config.network.detect_address_changes = Some(false);
+            }
+        }
         if !settings.bootstrap_records.is_empty() {
             config.network.routing_table.bootstrap_records = settings.bootstrap_records.clone();
             if private {
