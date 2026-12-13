@@ -25,6 +25,8 @@ use iroh_blobs::{
     BlobsProtocol, Hash,
 };
 use latens::catalog::ContentKind;
+#[allow(unused_imports)]
+use latens::credits::MIN_RELAYS_TO_SPEND;
 use latens::{
     directory::{acceptable, intersect},
     proto::{
@@ -505,6 +507,9 @@ pub struct FetchOptions {
     pub max_sources: usize,
     /// Gettoni da spendere presso i fornitori con la coda piena.
     pub wallet: Option<Arc<Wallet>>,
+    /// Relay verificati necessari nella directory per spendere un gettone: con meno, il
+    /// gettone basterebbe a riconoscere chi lo spende (vedi [`MIN_RELAYS_TO_SPEND`]).
+    pub min_relays_to_spend: usize,
     /// Quante volte ripubblicare la richiesta se restano pezzi e nessun fornitore attivo.
     pub max_rounds: usize,
 }
@@ -626,9 +631,17 @@ pub async fn fetch(
                                 let secret = new_secret();
                                 let endpoint_a = *secret.public().as_bytes();
                                 let commit_a = commit(&reveal_a, Role::Requester, &pair_context(&session, &offer));
-                                let token = if queued { opts.wallet.as_ref().and_then(|w| w.take()).map(|t| encode_token(&t)) } else { None };
+                                let enough_relays = relays.directory_len() >= opts.min_relays_to_spend;
+                                let token = if queued && enough_relays { opts.wallet.as_ref().and_then(|w| w.take()).map(|t| encode_token(&t)) } else { None };
                                 if queued {
-                                    println!("fornitore {} con la coda piena: {}", hex(&offer[..3]), if token.is_some() { "spendo un gettone" } else { "nessun gettone, aspetto il mio turno" });
+                                    let why = if token.is_some() {
+                                        "spendo un gettone"
+                                    } else if !enough_relays {
+                                        "rete ancora piccola, non spendo gettoni (mi renderebbero riconoscibile): aspetto il mio turno"
+                                    } else {
+                                        "nessun gettone spendibile, aspetto il mio turno"
+                                    };
+                                    println!("fornitore {} con la coda piena: {why}", hex(&offer[..3]));
                                 }
                                 pending.insert(offer, Pending { since: Instant::now(), commit_b, reveal_a, secret, relays: common.clone(), queued });
                                 Reply::Accept { commit_a, endpoint_a, relays: common, token }

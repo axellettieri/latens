@@ -267,8 +267,12 @@ pub async fn check_relay(addr: SocketAddr) -> Result<()> {
 pub async fn serve_probes(control: &Control, issuer: Arc<Issuer>) -> Result<Vec<u8>> {
     let mut listener = control.listen().await?;
     let route = listener.route.clone();
+    let control = control.clone();
     tokio::spawn(async move {
         let mut last = Instant::now() - Duration::from_secs(10);
+        // Copia della directory per controllare chi chiede i gettoni (riletta ogni tanto).
+        let mut dir: Vec<RelayAnnounce> = Vec::new();
+        let mut dir_read: Option<Instant> = None;
         while let Some(IncomingCall { msg, reply }) = listener.calls.recv().await {
             let answer = match decode::<ProbeCall>(&msg) {
                 None => ProbeReply::Unreachable("richiesta illeggibile".into()),
@@ -280,10 +284,42 @@ pub async fn serve_probes(control: &Control, issuer: Arc<Issuer>) -> Result<Vec<
                     match public_socket(&p.url) {
                         Err(e) => ProbeReply::Unreachable(e.to_string()),
                         Ok(addr) => match check_relay(addr).await {
-                            Ok(()) => ProbeReply::Reachable(
-                                issuer.issue(addr.ip(), p.period, &p.blinded).await,
-                            ),
                             Err(e) => ProbeReply::Unreachable(e.to_string()),
+                            Ok(()) => {
+                                // Gettoni solo al proprietario dell'URL: la richiesta deve essere
+                                // firmata dall'identità che la directory associa a quell'URL.
+                                let mut sigs = Vec::new();
+                                if !p.blinded.is_empty() {
+                                    let mut owner = owns_url(&dir, &p);
+                                    if !owner
+                                        && dir_read
+                                            .is_none_or(|t| t.elapsed() > Duration::from_secs(60))
+                                    {
+                                        dir = read_directory(&control).await.unwrap_or_default();
+                                        dir_read = Some(Instant::now());
+                                        owner = owns_url(&dir, &p);
+                                    }
+                                    if owner {
+                                        sigs = issuer.issue(addr.ip(), p.period, &p.blinded).await;
+                                        println!(
+                                            "verifica di {}: raggiungibile, {} gettoni emessi{}",
+                                            p.url,
+                                            sigs.len(),
+                                            if sigs.is_empty() {
+                                                " (emissione recente per la stessa rete o periodo diverso)"
+                                            } else {
+                                                ""
+                                            }
+                                        );
+                                    } else {
+                                        println!(
+                                            "verifica di {}: raggiungibile, niente gettoni (non risulta il proprietario dell'URL nella directory)",
+                                            p.url
+                                        );
+                                    }
+                                }
+                                ProbeReply::Reachable(sigs)
+                            }
                         },
                     }
                 }
@@ -292,6 +328,13 @@ pub async fn serve_probes(control: &Control, issuer: Arc<Issuer>) -> Result<Vec<
         }
     });
     Ok(route)
+}
+
+/// La richiesta viene dal relay che la directory associa a quell'URL?
+fn owns_url(dir: &[RelayAnnounce], p: &ProbeCall) -> bool {
+    dir.iter()
+        .any(|a| canonical(&a.url) == canonical(&p.url) && a.node == p.node)
+        && verify(&p.node, &p.signing_bytes(), &p.signature)
 }
 
 /// Chiede ad altri relay della directory di raggiungere `url`.
@@ -303,7 +346,7 @@ pub async fn probe_from_network(
     url: &str,
     dir: &[RelayAnnounce],
     me: &Bytes32,
-    wallet: Option<&Wallet>,
+    wallet: Option<(&Wallet, &PowIdentity)>,
 ) -> Option<bool> {
     let mut asked = 0;
     let mine = canonical(url);
@@ -313,12 +356,19 @@ pub async fn probe_from_network(
         .take(3)
     {
         asked += 1;
-        let pending = wallet.and_then(|_| PendingTokens::prepare(a));
-        let msg = encode(&ProbeCall {
+        let pending = wallet.and_then(|(w, _)| PendingTokens::prepare(a, w));
+        let mut call = ProbeCall {
             url: mine.clone(),
             period: pending.as_ref().map(|p| p.period()).unwrap_or(0),
             blinded: pending.as_ref().map(|p| p.blinded()).unwrap_or_default(),
-        });
+            node: [0; 32],
+            signature: Vec::new(),
+        };
+        if let Some((_, id)) = wallet {
+            call.node = id.public();
+            call.signature = id.sign(&call.signing_bytes());
+        }
+        let msg = encode(&call);
         match control
             .call(&a.probe_route, msg)
             .await
@@ -326,7 +376,7 @@ pub async fn probe_from_network(
             .and_then(|r| decode::<ProbeReply>(&r))
         {
             Some(ProbeReply::Reachable(sigs)) => {
-                if let (Some(w), Some(p)) = (wallet, pending) {
+                if let (Some((w, _)), Some(p)) = (wallet, pending) {
                     let tokens = p.finalize(&sigs);
                     if !tokens.is_empty() {
                         println!(
@@ -583,5 +633,48 @@ mod tests {
             .await
             .unwrap();
         assert!(read_directory(&control).await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn gettoni_solo_al_proprietario_dell_url() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = PowIdentity::load_or_create(dir.path(), "proprietario").unwrap();
+        let other = PowIdentity::load_or_create(dir.path(), "altro").unwrap();
+        let entry = RelayAnnounce {
+            version: DIRECTORY_VERSION,
+            url: "http://203.0.113.9:3340".into(),
+            limit_mbit: 0,
+            probe_route: vec![],
+            issuer_keys: vec![],
+            created: now(),
+            node: owner.public(),
+            id_pow: owner.pow,
+            signature: vec![],
+        };
+        let call = |id: &PowIdentity, url: &str| {
+            let mut c = ProbeCall {
+                url: url.into(),
+                period: 1,
+                blinded: vec![vec![1]],
+                node: id.public(),
+                signature: vec![],
+            };
+            c.signature = id.sign(&c.signing_bytes());
+            c
+        };
+        let dir_list = vec![entry];
+        assert!(owns_url(
+            &dir_list,
+            &call(&owner, "http://203.0.113.9:3340/")
+        ));
+        // Un altro nodo che chiede gettoni per l'URL del proprietario.
+        assert!(!owns_url(
+            &dir_list,
+            &call(&other, "http://203.0.113.9:3340")
+        ));
+        // Firma del proprietario ma richiesta alterata (altri messaggi da firmare).
+        let mut forged = call(&owner, "http://203.0.113.9:3340");
+        forged.blinded.push(vec![2]);
+        assert!(!owns_url(&dir_list, &forged));
     }
 }

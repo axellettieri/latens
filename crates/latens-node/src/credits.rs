@@ -2,7 +2,7 @@
 //! verifica e spesa (fornitori), posti in upload con priorità.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     net::IpAddr,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -17,12 +17,13 @@ use blind_rsa_signatures::{
 };
 use latens::{
     credits::{
-        period_of, period_valid, IssuerKey, Token, ISSUE_EVERY_SECS, MAX_PER_ISSUER_PER_HOUR,
-        TOKENS_PER_PROBE,
+        key_fingerprint, period_of, period_valid, IssuerKey, Token, ISSUE_EVERY_SECS,
+        MAX_PER_ISSUER_PER_HOUR, SPEND_DELAY_SECS, TOKENS_PER_PROBE,
     },
     directory::RelayAnnounce,
     proto::Bytes32,
 };
+use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
 use crate::control::Control;
@@ -162,10 +163,18 @@ pub struct PendingTokens {
 }
 
 impl PendingTokens {
-    /// Prepara `TOKENS_PER_PROBE` gettoni per l'emittente, se pubblica una chiave del periodo corrente.
-    pub fn prepare(issuer: &RelayAnnounce) -> Option<Self> {
+    /// Prepara `TOKENS_PER_PROBE` gettoni per l'emittente, se pubblica una chiave del periodo
+    /// corrente e se è la stessa già vista in questo periodo (vedi [`Wallet::pin_key`]).
+    pub fn prepare(issuer: &RelayAnnounce, wallet: &Wallet) -> Option<Self> {
         let period = period_of(now());
         let key = issuer.issuer_keys.iter().find(|k| k.period == period)?;
+        if !wallet.pin_key(&issuer.node, period, &key.der) {
+            println!(
+                "l'emittente {} ha cambiato chiave in questa settimana: niente gettoni da lui",
+                issuer.url
+            );
+            return None;
+        }
         let pk = PublicKey::from_der(&key.der).ok()?;
         let items = (0..TOKENS_PER_PROBE)
             .filter_map(|_| {
@@ -218,10 +227,21 @@ impl PendingTokens {
 // Portafoglio
 // ---------------------------------------------------------------------------
 
-/// Gettoni ricevuti, in `gettoni.json`. Quelli scaduti si scartano da soli.
+/// Un gettone in portafoglio, con il momento da cui si può spendere.
+#[derive(Clone, Serialize, Deserialize)]
+struct Stored {
+    token: Token,
+    usable_after: u64,
+}
+
+/// Gettoni ricevuti, in `gettoni.json`; impronte delle chiavi di emissione viste, in
+/// `chiavi-emittenti.json`. I gettoni scaduti si scartano da soli.
 pub struct Wallet {
     path: PathBuf,
-    tokens: Mutex<Vec<Token>>,
+    tokens: Mutex<Vec<Stored>>,
+    pins_path: PathBuf,
+    /// "emittente:periodo" -> impronta della prima chiave vista.
+    pins: Mutex<HashMap<String, String>>,
 }
 
 impl Wallet {
@@ -231,48 +251,99 @@ impl Wallet {
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
+        let pins_path = data_dir.join("chiavi-emittenti.json");
+        let pins = std::fs::read(&pins_path)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
         Arc::new(Self {
             path,
             tokens: Mutex::new(tokens),
+            pins_path,
+            pins: Mutex::new(pins),
         })
     }
 
-    fn save(&self, tokens: &[Token]) {
+    fn save(&self, tokens: &[Stored]) {
         if let Ok(json) = serde_json::to_vec(tokens) {
             let _ = std::fs::write(&self.path, json);
         }
     }
 
-    fn prune(tokens: &mut Vec<Token>) {
+    fn prune(tokens: &mut Vec<Stored>) {
         let current = period_of(now());
-        tokens.retain(|t| period_valid(t.period, current));
+        tokens.retain(|t| period_valid(t.token.period, current));
     }
 
+    /// Un emittente deve usare una sola chiave per periodo: chiavi diverse per destinatari
+    /// diversi servirebbero a riconoscerli quando spendono. La prima vista vale; se cambia,
+    /// niente gettoni da quell'emittente per il resto del periodo.
+    pub fn pin_key(&self, issuer: &Bytes32, period: u32, der: &[u8]) -> bool {
+        let id = format!("{}:{period}", crate::session::hex(issuer));
+        let fp = crate::session::hex(&key_fingerprint(der));
+        let mut pins = self.pins.lock().unwrap();
+        if let Some(seen) = pins.get(&id) {
+            return *seen == fp;
+        }
+        let current = period_of(now());
+        pins.retain(|k, _| {
+            k.rsplit_once(':')
+                .and_then(|(_, p)| p.parse::<u32>().ok())
+                .is_some_and(|p| period_valid(p, current))
+        });
+        pins.insert(id, fp);
+        if let Ok(json) = serde_json::to_vec(&*pins) {
+            let _ = std::fs::write(&self.pins_path, json);
+        }
+        true
+    }
+
+    /// Aggiunge gettoni appena ricevuti: ciascuno diventa spendibile dopo un ritardo casuale.
     pub fn add(&self, new: Vec<Token>) {
+        let t = now();
+        let (lo, hi) = SPEND_DELAY_SECS;
         let mut tokens = self.tokens.lock().unwrap();
-        tokens.extend(new);
+        for token in new {
+            let r = u64::from_le_bytes(crate::data::random32()[..8].try_into().expect("8 byte"));
+            tokens.push(Stored {
+                token,
+                usable_after: t + lo + r % (hi - lo),
+            });
+        }
         Self::prune(&mut tokens);
         self.save(&tokens);
     }
 
-    /// Prende un gettone da spendere (il più vecchio, che scade prima).
+    /// Prende un gettone spendibile adesso (il più vecchio, che scade prima).
     pub fn take(&self) -> Option<Token> {
+        let t = now();
         let mut tokens = self.tokens.lock().unwrap();
         Self::prune(&mut tokens);
-        tokens.sort_by_key(|t| t.period);
-        let t = if tokens.is_empty() {
-            None
-        } else {
-            Some(tokens.remove(0))
-        };
+        tokens.sort_by_key(|s| s.token.period);
+        let pos = tokens.iter().position(|s| s.usable_after <= t)?;
+        let taken = tokens.remove(pos).token;
         self.save(&tokens);
-        t
+        Some(taken)
     }
 
-    pub fn count(&self) -> usize {
+    /// (totale, spendibili adesso)
+    pub fn count(&self) -> (usize, usize) {
+        let t = now();
         let mut tokens = self.tokens.lock().unwrap();
         Self::prune(&mut tokens);
-        tokens.len()
+        (
+            tokens.len(),
+            tokens.iter().filter(|s| s.usable_after <= t).count(),
+        )
+    }
+
+    /// Solo per test e demo: rende subito spendibili i gettoni.
+    pub fn make_all_usable(&self) {
+        let mut tokens = self.tokens.lock().unwrap();
+        for s in tokens.iter_mut() {
+            s.usable_after = 0;
+        }
+        self.save(&tokens);
     }
 }
 
@@ -282,31 +353,40 @@ impl Wallet {
 
 /// Verifica i gettoni presentati: firma valida di un relay della directory, periodo valido,
 /// non già speso nella rete, non oltre il tetto orario per emittente.
+#[derive(Default)]
 pub struct Verifier {
     /// Chiavi pubbliche note: (emittente, periodo) -> chiave. Aggiornate dalla directory.
     keys: Mutex<HashMap<(Bytes32, u32), Arc<PublicKey>>>,
     per_issuer: Mutex<HashMap<Bytes32, (u64, usize)>>,
-}
-
-impl Default for Verifier {
-    fn default() -> Self {
-        Self {
-            keys: Mutex::default(),
-            per_issuer: Mutex::default(),
-        }
-    }
+    /// Impronta della prima chiave vista per (emittente, periodo).
+    seen: Mutex<HashMap<(Bytes32, u32), Bytes32>>,
+    /// Emittenti che hanno usato più chiavi nello stesso periodo: gettoni rifiutati.
+    equivocating: Mutex<HashSet<(Bytes32, u32)>>,
 }
 
 impl Verifier {
     pub fn update(&self, dir: &[RelayAnnounce]) {
         let current = period_of(now());
         let mut keys = HashMap::new();
+        let mut seen = self.seen.lock().unwrap();
+        let mut bad = self.equivocating.lock().unwrap();
+        seen.retain(|(_, p), _| period_valid(*p, current));
+        bad.retain(|(_, p)| period_valid(*p, current));
         for a in dir {
             for k in &a.issuer_keys {
-                if period_valid(k.period, current) {
-                    if let Ok(pk) = PublicKey::from_der(&k.der) {
-                        keys.insert((a.node, k.period), Arc::new(pk));
-                    }
+                if !period_valid(k.period, current) {
+                    continue;
+                }
+                let id = (a.node, k.period);
+                let fp = key_fingerprint(&k.der);
+                if *seen.entry(id).or_insert(fp) != fp && bad.insert(id) {
+                    println!("l'emittente {} ha due chiavi nella stessa settimana: i suoi gettoni non valgono", a.url);
+                }
+                if bad.contains(&id) {
+                    continue;
+                }
+                if let Ok(pk) = PublicKey::from_der(&k.der) {
+                    keys.insert(id, Arc::new(pk));
                 }
             }
         }
@@ -500,12 +580,13 @@ mod tests {
         let issuer = Issuer::new(tmp.path());
         let a = announce(&issuer, issuer.public_keys().await.unwrap());
         // Chi viene verificato prepara gettoni accecati; l'emittente firma senza vederli.
-        let pending = PendingTokens::prepare(&a).unwrap();
+        let wallet = Wallet::load(tmp.path());
+        let pending = PendingTokens::prepare(&a, &wallet).unwrap();
         let ip: IpAddr = "94.165.167.39".parse().unwrap();
         let sigs = issuer.issue(ip, pending.period(), &pending.blinded()).await;
         assert_eq!(sigs.len(), TOKENS_PER_PROBE);
         // Stessa /24 subito dopo: niente.
-        let again = PendingTokens::prepare(&a).unwrap();
+        let again = PendingTokens::prepare(&a, &wallet).unwrap();
         assert!(issuer
             .issue(
                 "94.165.167.40".parse().unwrap(),
@@ -517,9 +598,11 @@ mod tests {
         let tokens = pending.finalize(&sigs);
         assert_eq!(tokens.len(), TOKENS_PER_PROBE);
 
-        let wallet = Wallet::load(tmp.path());
         wallet.add(tokens);
-        assert_eq!(Wallet::load(tmp.path()).count(), TOKENS_PER_PROBE);
+        assert_eq!(Wallet::load(tmp.path()).count(), (TOKENS_PER_PROBE, 0));
+        // Appena ricevuti non si spendono: c'è un ritardo casuale.
+        assert!(wallet.take().is_none());
+        wallet.make_all_usable();
 
         let verifier = Verifier::default();
         verifier.update(&[a]);
@@ -536,7 +619,43 @@ mod tests {
             verifier.spend(&control, &forged).await.is_err(),
             "gettone alterato accettato"
         );
-        assert_eq!(wallet.count(), TOKENS_PER_PROBE - 2);
+        assert_eq!(wallet.count(), (TOKENS_PER_PROBE - 2, TOKENS_PER_PROBE - 2));
+    }
+
+    #[tokio::test]
+    async fn emittente_con_due_chiavi_nella_stessa_settimana() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (i1, i2) = (
+            Issuer::new(&tmp.path().join("1")),
+            Issuer::new(&tmp.path().join("2")),
+        );
+        // Stesso emittente (stesso nodo), chiave diversa nello stesso periodo.
+        let a1 = announce(&i1, i1.public_keys().await.unwrap());
+        let a2 = announce(&i2, i2.public_keys().await.unwrap());
+        let wallet = Wallet::load(tmp.path());
+        assert!(PendingTokens::prepare(&a1, &wallet).is_some());
+        assert!(
+            PendingTokens::prepare(&a2, &wallet).is_none(),
+            "chiave cambiata accettata dal portafoglio"
+        );
+
+        let pending = PendingTokens::prepare(&a1, &wallet).unwrap();
+        let sigs = i1
+            .issue(
+                "198.51.100.1".parse().unwrap(),
+                pending.period(),
+                &pending.blinded(),
+            )
+            .await;
+        let token = pending.finalize(&sigs).remove(0);
+        let verifier = Verifier::default();
+        verifier.update(&[a1]);
+        verifier.update(&[a2]);
+        let control = Control::Mem(MemControl::default());
+        assert!(
+            verifier.spend(&control, &token).await.is_err(),
+            "gettone di un emittente con due chiavi accettato"
+        );
     }
 
     #[tokio::test]

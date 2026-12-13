@@ -81,11 +81,27 @@ pub fn directory_keys() -> DirectoryKeys {
 
 /// Richiesta di verifica: "prova a collegarti a questo URL", con i gettoni da firmare alla
 /// cieca se la verifica riesce (chiave di emissione del periodo indicato).
+/// I gettoni vengono emessi solo se la richiesta è firmata dall'identità di relay che la
+/// directory associa a quell'URL: nessuno può incassare i gettoni di un relay altrui.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProbeCall {
     pub url: String,
     pub period: u32,
     pub blinded: Vec<Vec<u8>>,
+    /// Identità di relay di chi chiede (vuota = solo verifica, niente gettoni).
+    pub node: Bytes32,
+    pub signature: Vec<u8>,
+}
+
+impl ProbeCall {
+    pub fn signing_bytes(&self) -> Vec<u8> {
+        let mut out = b"latens v1 probe call".to_vec();
+        out.extend(
+            postcard::to_allocvec(&(&self.url, self.period, &self.blinded, &self.node))
+                .expect("in memoria"),
+        );
+        out
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

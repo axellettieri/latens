@@ -392,7 +392,7 @@ impl App {
                     &url,
                     &dir,
                     &relay_id.public(),
-                    Some(&self.wallet),
+                    Some((&self.wallet, &relay_id)),
                 )
                 .await
                 {
@@ -940,6 +940,7 @@ impl App {
             max_sources,
             max_rounds: 5,
             wallet: Some(self.wallet.clone()),
+            min_relays_to_spend: latens::credits::MIN_RELAYS_TO_SPEND,
         };
         let result: Result<PathBuf> = async {
             anyhow::ensure!(
