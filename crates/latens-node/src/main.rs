@@ -41,9 +41,6 @@ struct NetOpts {
     /// Indirizzo IP su cui ascolta il nodo Veilid (per più nodi sulla stessa macchina)
     #[arg(long)]
     veilid_ip: Option<std::net::IpAddr>,
-    /// Solo prove su rete privata: nodi sulla stessa macchina contati come distinti
-    #[arg(long)]
-    test_stessa_macchina: bool,
     /// Nodi di bootstrap Veilid, separati da virgola
     #[arg(long, value_delimiter = ',')]
     bootstrap: Vec<String>,
@@ -645,7 +642,6 @@ async fn start_control_on(
             bootstrap: net.bootstrap.clone(),
             listen_port,
             listen_ip: net.veilid_ip,
-            same_host_test: net.test_stessa_macchina,
             bootstrap_server,
         },
     )
