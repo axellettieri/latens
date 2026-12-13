@@ -285,6 +285,17 @@ enum Cmd {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Console di Windows: testi in UTF-8 (accenti, ü, giapponese...), non nella code page OEM.
+    #[cfg(windows)]
+    {
+        extern "system" {
+            fn SetConsoleOutputCP(code_page: u32) -> i32;
+        }
+        // SAFETY: funzione di kernel32 senza puntatori; 65001 = UTF-8.
+        unsafe {
+            SetConsoleOutputCP(65001);
+        }
+    }
     early_language();
     let matches = translate_help(<Cli as clap::CommandFactory>::command()).get_matches();
     let cli = <Cli as clap::FromArgMatches>::from_arg_matches(&matches)?;
