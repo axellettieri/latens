@@ -68,6 +68,85 @@ fn read_entry(seal_key: &Bytes32, data: &[u8], now: u64) -> Option<CatalogEntry>
     Some(entry)
 }
 
+/// Parole chiave di una voce: dal nome più quelle aggiuntive, senza duplicati.
+fn entry_keywords(name: &str, extra_keywords: &[String]) -> Vec<String> {
+    let mut keywords = normalize_keywords(name);
+    for k in extra_keywords {
+        for w in normalize_keywords(k) {
+            if !keywords.contains(&w) {
+                keywords.push(w);
+            }
+        }
+    }
+    keywords.truncate(MAX_KEYWORDS);
+    keywords
+}
+
+/// Valore che svuota una casella: non si decifra, quindi conta come libera.
+const EMPTY_SLOT: &[u8] = &[0];
+
+/// Ritira dal catalogo le nostre voci per un contenuto: le caselle che le contengono, sotto
+/// ogni parola chiave, vengono svuotate. Solo le voci firmate dal nostro pseudonimo.
+/// Restituisce quante caselle sono state svuotate.
+pub async fn withdraw(
+    control: &Control,
+    identity: &Identity,
+    hash: Bytes32,
+    name: &str,
+    extra_keywords: &[String],
+) -> Result<usize> {
+    let publisher = identity.public();
+    let mut jobs = tokio::task::JoinSet::new();
+    for kw in entry_keywords(name, extra_keywords) {
+        let control = control.clone();
+        jobs.spawn(async move {
+            let keys = keyword_keys(&kw);
+            let t = now();
+            let chain = read_chain(
+                &control,
+                &keys.owner_seed,
+                CATALOG_SLOTS,
+                CATALOG_SHARDS,
+                |d| read_entry(&keys.seal_key, d, t),
+            )
+            .await?;
+            let mut cleared = 0;
+            for shard in &chain {
+                for (i, slot) in shard.slots.iter().enumerate() {
+                    if slot
+                        .as_ref()
+                        .is_some_and(|e| e.hash == hash && e.publisher == publisher)
+                    {
+                        control
+                            .write_slot(
+                                &shard_seed(&keys.owner_seed, shard.index),
+                                CATALOG_SLOTS,
+                                i as u16,
+                                EMPTY_SLOT.to_vec(),
+                            )
+                            .await?;
+                        cleared += 1;
+                    }
+                }
+            }
+            anyhow::Ok(cleared)
+        });
+    }
+    let mut cleared = 0;
+    let mut last_err = None;
+    while let Some(res) = jobs.join_next().await {
+        match res {
+            Ok(Ok(n)) => cleared += n,
+            Ok(Err(e)) => last_err = Some(e),
+            Err(e) => last_err = Some(anyhow::anyhow!("{e}")),
+        }
+    }
+    match last_err {
+        Some(e) => Err(e),
+        None => Ok(cleared),
+    }
+}
+
 /// Pubblica (o ripubblica) la voce di un file sotto ciascuna delle sue parole chiave.
 /// Restituisce quante parole chiave sono state scritte.
 pub async fn publish(
@@ -100,15 +179,7 @@ pub async fn publish_kind(
     name: &str,
     extra_keywords: &[String],
 ) -> Result<usize> {
-    let mut keywords = normalize_keywords(name);
-    for k in extra_keywords {
-        for w in normalize_keywords(k) {
-            if !keywords.contains(&w) {
-                keywords.push(w);
-            }
-        }
-    }
-    keywords.truncate(MAX_KEYWORDS);
+    let keywords = entry_keywords(name, extra_keywords);
     if keywords.is_empty() {
         return Ok(0);
     }
@@ -341,6 +412,43 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(search(&c, "prova").await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn voce_ritirata_non_si_trova_piu() {
+        let c = Control::Mem(MemControl::default());
+        let (a, b) = (ident(), ident());
+        publish(&c, &a, [7; 32], 1, "ritiro prova.bin", &[])
+            .await
+            .unwrap();
+        publish(&c, &b, [7; 32], 1, "ritiro prova.bin", &[])
+            .await
+            .unwrap();
+        publish(&c, &a, [8; 32], 1, "ritiro altro.bin", &[])
+            .await
+            .unwrap();
+        // b non può ritirare la voce di a: tocca solo le sue.
+        assert_eq!(
+            withdraw(&c, &b, [8; 32], "ritiro altro.bin", &[])
+                .await
+                .unwrap(),
+            0
+        );
+        // a ritira la sua copia di [7]: resta quella di b.
+        assert_eq!(
+            withdraw(&c, &a, [7; 32], "ritiro prova.bin", &[])
+                .await
+                .unwrap(),
+            2
+        );
+        let hits = search(&c, "ritiro prova").await.unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].publishers, 1);
+        withdraw(&c, &b, [7; 32], "ritiro prova.bin", &[])
+            .await
+            .unwrap();
+        assert!(search(&c, "ritiro prova").await.unwrap().is_empty());
+        assert_eq!(search(&c, "ritiro").await.unwrap().len(), 1);
     }
 
     #[tokio::test]

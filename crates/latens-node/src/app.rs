@@ -38,7 +38,11 @@ use crate::{
 /// Ogni quanto si riscandiscono le cartelle condivise.
 const RESCAN_EVERY: Duration = Duration::from_secs(10 * 60);
 /// Ogni quanto si riannunciano i file nel catalogo.
-const REANNOUNCE_EVERY: Duration = Duration::from_secs(6 * 3600);
+const REANNOUNCE_EVERY: Duration = Duration::from_secs(latens::catalog::REANNOUNCE_SECS);
+/// File con le voci che abbiamo annunciato: servono a ritirarle anche dopo un riavvio.
+const ANNOUNCED_FILE: &str = "annunci.json";
+/// Tempo massimo per ritirare le voci alla chiusura.
+const SHUTDOWN_WITHDRAW: Duration = Duration::from_secs(20);
 /// Ogni quanto si ricontrollano router, indirizzo pubblico e relay (il lease UPnP dura 2 ore).
 const REACH_EVERY: Duration = Duration::from_secs(5 * 60);
 /// Ogni quanto si rilegge la directory dei relay.
@@ -159,6 +163,24 @@ struct SavedDownload {
 struct Provided {
     main: AbortHandle,
     serve: Arc<Mutex<Option<AbortHandle>>>,
+    /// Annunciato nel catalogo (file delle cartelle condivise o cartella pubblicata).
+    announced: Option<ContentKind>,
+}
+
+/// Una voce che abbiamo annunciato nel catalogo: basta a ritirarla.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Announced {
+    pub hash: String,
+    pub name: String,
+}
+
+/// Una cartella dei cui file si condivide ciascuno come voce a sé.
+#[derive(Debug, Clone, Serialize)]
+pub struct SharedFolderView {
+    pub path: String,
+    pub files: usize,
+    pub size: u64,
+    pub exists: bool,
 }
 
 /// Una cartella pubblicata come collezione.
@@ -213,6 +235,10 @@ pub struct App {
     pub reputation: Reputation,
     /// Pseudonimi visti per contenuto nelle ricerche (e nei download in corso).
     publishers: Mutex<HashMap<Hash, Vec<Bytes32>>>,
+    /// Voci annunciate da ritirare quando non le serviamo più (salvate su disco).
+    announced: Mutex<Vec<Announced>>,
+    /// Una scansione delle condivisioni alla volta.
+    scan_lock: tokio::sync::Mutex<()>,
 }
 
 impl App {
@@ -256,6 +282,8 @@ impl App {
             slots,
             reputation: Reputation::load(&data_dir_for_private),
             publishers: Mutex::new(HashMap::new()),
+            announced: Mutex::new(load_announced(&data_dir_for_private)),
+            scan_lock: tokio::sync::Mutex::new(()),
         });
 
         for p in app.private.lock().unwrap().clone() {
@@ -320,6 +348,9 @@ impl App {
                 self.relays
                     .spawn_refresh(control.clone(), DIRECTORY_REFRESH_EVERY);
                 let _ = self.control.set(control);
+                // Appena connessi: ritira le voci rimaste da un avvio precedente che non
+                // corrispondono più a file condivisi (attende la prima scansione).
+                self.rescan_now();
                 *self.net_status.lock().unwrap() = if public {
                     crate::tr!("cli.app.ready_public")
                 } else {
@@ -530,8 +561,7 @@ impl App {
 
     async fn share_loop(self: Arc<Self>) {
         loop {
-            self.scan_shares().await;
-            self.scan_folders().await;
+            self.scan_all().await;
             tokio::time::sleep(RESCAN_EVERY).await;
         }
     }
@@ -539,10 +569,147 @@ impl App {
     /// Avvia una riscansione subito (dall'interfaccia).
     pub fn rescan_now(self: &Arc<Self>) {
         let me = self.clone();
-        tokio::spawn(async move {
-            me.scan_shares().await;
-            me.scan_folders().await;
+        tokio::spawn(async move { me.scan_all().await });
+    }
+
+    /// Scandisce cartelle condivise e pubblicate, smette di servire ciò che non c'è più e
+    /// ritira dal catalogo le voci che non serviamo (anche quelle rimaste da un avvio
+    /// precedente).
+    async fn scan_all(self: &Arc<Self>) {
+        let _one = self.scan_lock.lock().await;
+        self.scan_shares().await;
+        self.scan_folders().await;
+        self.withdraw_stale().await;
+    }
+
+    /// Ritira le voci annunciate che non corrispondono più a un contenuto servito.
+    async fn withdraw_stale(&self) {
+        let Some(control) = self.control.get().cloned() else {
+            return; // rete non pronta: alla prossima scansione
+        };
+        let wanted: std::collections::HashSet<String> = self
+            .provided
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, p)| p.announced.is_some())
+            .map(|(h, _)| h.to_hex().to_string())
+            .collect();
+        let stale: Vec<Announced> = self
+            .announced
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|a| !wanted.contains(&a.hash))
+            .cloned()
+            .collect();
+        for a in stale {
+            if self.withdraw_one(&control, &a).await {
+                self.forget_announced(&a.hash);
+            }
+        }
+    }
+
+    async fn withdraw_one(&self, control: &Control, a: &Announced) -> bool {
+        let Some(hash) = unhex32(&a.hash) else {
+            return true;
+        };
+        catalog::withdraw(control, &self.identity, hash, &a.name, &[])
+            .await
+            .is_ok()
+    }
+
+    fn remember_announced(&self, hash: Hash, name: &str) {
+        let hash = hash.to_hex().to_string();
+        let mut list = self.announced.lock().unwrap();
+        if list.iter().any(|a| a.hash == hash) {
+            return;
+        }
+        list.push(Announced {
+            hash,
+            name: name.to_string(),
         });
+        save_announced(&self.data_dir, &list);
+    }
+
+    fn forget_announced(&self, hash: &str) {
+        let mut list = self.announced.lock().unwrap();
+        list.retain(|a| a.hash != hash);
+        save_announced(&self.data_dir, &list);
+    }
+
+    /// Chiusura ordinata: ritira dal catalogo tutte le nostre voci, perché da spenti non
+    /// possiamo servirle. Alla prossima accensione vengono annunciate di nuovo.
+    pub async fn shutdown(self: &Arc<Self>) {
+        let Some(control) = self.control.get().cloned() else {
+            return;
+        };
+        let all = self.announced.lock().unwrap().clone();
+        // In parallelo: con molti file il tempo a disposizione è poco.
+        let mut jobs = tokio::task::JoinSet::new();
+        for a in all {
+            let (me, control) = (self.clone(), control.clone());
+            jobs.spawn(async move {
+                if me.withdraw_one(&control, &a).await {
+                    me.forget_announced(&a.hash);
+                }
+            });
+        }
+        let _ = tokio::time::timeout(SHUTDOWN_WITHDRAW, async {
+            while jobs.join_next().await.is_some() {}
+        })
+        .await;
+    }
+
+    /// Cartelle condivise file per file, con quanti file contengono.
+    pub fn shared_folders(&self) -> Vec<SharedFolderView> {
+        let folders = self.config.lock().unwrap().shared_folders.clone();
+        let shares = self.shares.lock().unwrap();
+        folders
+            .into_iter()
+            .map(|f| {
+                let inside: Vec<&ShareInfo> = shares
+                    .iter()
+                    .filter(|(p, _)| p.starts_with(&f))
+                    .map(|(_, s)| s)
+                    .collect();
+                SharedFolderView {
+                    path: f.display().to_string(),
+                    files: inside.len(),
+                    size: inside.iter().map(|s| s.size).sum(),
+                    exists: f.is_dir(),
+                }
+            })
+            .collect()
+    }
+
+    /// Aggiunge una cartella i cui file vanno condivisi uno per uno (con le sottocartelle).
+    pub fn add_shared_folder(self: &Arc<Self>, path: PathBuf) -> Result<()> {
+        anyhow::ensure!(
+            path.is_dir(),
+            "{}",
+            crate::tr!("cli.app.non_e_una_cartella", path.display())
+        );
+        {
+            let mut c = self.config.lock().unwrap();
+            if !c.shared_folders.contains(&path) {
+                c.shared_folders.push(path);
+                c.save(&self.data_dir)?;
+            }
+        }
+        self.rescan_now();
+        Ok(())
+    }
+
+    /// Smette di condividere i file di una cartella e ritira le loro voci.
+    pub fn remove_shared_folder(self: &Arc<Self>, path: &Path) -> Result<()> {
+        {
+            let mut c = self.config.lock().unwrap();
+            c.shared_folders.retain(|p| p != path);
+            c.save(&self.data_dir)?;
+        }
+        self.rescan_now();
+        Ok(())
     }
 
     /// Pubblica una cartella intera come collezione (una voce nel catalogo, un hash).
@@ -563,8 +730,8 @@ impl App {
         Ok(())
     }
 
-    /// Smette di pubblicare una cartella.
-    pub fn unpublish_folder(&self, path: &Path) -> Result<()> {
+    /// Smette di pubblicare una cartella (e ne ritira la voce dal catalogo).
+    pub fn unpublish_folder(self: &Arc<Self>, path: &Path) -> Result<()> {
         {
             let mut c = self.config.lock().unwrap();
             c.published_folders.retain(|p| p != path);
@@ -575,6 +742,7 @@ impl App {
                 self.stop_providing(h);
             }
         }
+        self.rescan_now();
         Ok(())
     }
 
@@ -715,6 +883,17 @@ impl App {
         for f in &folders {
             collect_files(f, &mut files, 0);
         }
+        // File spariti, spostati o di cartelle tolte: fuori dall'elenco. Le voci si ritirano
+        // dopo, quando nessun altro file ha lo stesso contenuto.
+        {
+            let present: std::collections::HashSet<&PathBuf> =
+                files.iter().map(|(p, _, _)| p).collect();
+            self.shares
+                .lock()
+                .unwrap()
+                .retain(|p, _| present.contains(p));
+        }
+        self.drop_unshared_files();
         for (path, size, modified) in files {
             let known = self
                 .shares
@@ -764,6 +943,32 @@ impl App {
                 Err(e) => info.state = crate::tr!("cli.app.errore", e),
             }
         }
+        self.drop_unshared_files();
+    }
+
+    /// Smette di servire i file condivisi che nessuna voce dell'elenco ha più (file tolti o
+    /// cambiati: un file modificato ha un hash nuovo).
+    fn drop_unshared_files(&self) {
+        let current: std::collections::HashSet<String> = self
+            .shares
+            .lock()
+            .unwrap()
+            .values()
+            .filter_map(|s| s.hash.clone())
+            .collect();
+        let gone: Vec<Hash> = self
+            .provided
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(h, p)| {
+                p.announced == Some(ContentKind::File) && !current.contains(&h.to_hex().to_string())
+            })
+            .map(|(h, _)| *h)
+            .collect();
+        for h in gone {
+            self.stop_providing(h);
+        }
     }
 
     /// Risponde alle richieste per un contenuto e, se `announce`, lo annuncia nel catalogo.
@@ -808,6 +1013,7 @@ impl App {
                 return;
             }
             let identity = me.identity.clone();
+            me.remember_announced(hash, &name);
             loop {
                 let (state, ok) = match catalog::publish_kind(
                     &control,
@@ -862,6 +1068,7 @@ impl App {
             Provided {
                 main: task.abort_handle(),
                 serve: serve_slot,
+                announced: announce.then_some(kind),
             },
         );
     }
@@ -1381,13 +1588,44 @@ pub fn unique_path(folder: &Path, name: &str) -> PathBuf {
 /// Avvia app e interfaccia web, apre il browser (se non headless) e resta in esecuzione.
 pub async fn run_blocking_web(data_dir: PathBuf, headless: bool) -> Result<()> {
     let app = App::start(data_dir).await?;
-    let url = crate::web::serve(app).await?;
+    let url = crate::web::serve(app.clone()).await?;
     println!("{}", crate::tr!("cli.app.interfaccia", url));
     if !headless {
         let _ = open::that(&url);
     }
-    tokio::signal::ctrl_c().await?;
+    shutdown_signal().await;
+    println!("{}", crate::tr!("cli.app.withdrawing"));
+    app.shutdown().await;
     Ok(())
+}
+
+/// Ctrl+C, oppure (su Linux) SIGTERM da systemd o kill.
+pub async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        if let Ok(mut term) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = term.recv() => {}
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
+}
+
+fn load_announced(dir: &Path) -> Vec<Announced> {
+    std::fs::read(dir.join(ANNOUNCED_FILE))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+fn save_announced(dir: &Path, list: &[Announced]) {
+    if let Ok(b) = serde_json::to_vec_pretty(list) {
+        let _ = std::fs::write(dir.join(ANNOUNCED_FILE), b);
+    }
 }
 
 #[cfg(test)]

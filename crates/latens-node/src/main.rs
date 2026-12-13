@@ -30,6 +30,22 @@ struct Cli {
     cmd: Cmd,
 }
 
+/// Alla chiusura la voce sparisce dal catalogo: da spenti non possiamo servirla.
+async fn withdraw_on_exit(
+    control: &latens_node::control::Control,
+    identity: &catalog::Identity,
+    hash: [u8; 32],
+    name: &str,
+    keywords: &[String],
+) {
+    println!("{}", latens_node::tr!("cli.app.withdrawing"));
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        catalog::withdraw(control, identity, hash, name, keywords),
+    )
+    .await;
+}
+
 /// Lingua scelta prima di leggere gli argomenti (serve anche per tradurre l'aiuto).
 fn early_language() -> &'static str {
     let args: Vec<String> = std::env::args().collect();
@@ -451,14 +467,15 @@ async fn main() -> Result<()> {
                 )
             );
             let control = start_control(&net).await?;
-            let identity = catalog::Identity::load_or_create(&net.data)?;
+            let identity = Arc::new(catalog::Identity::load_or_create(&net.data)?);
             let name = file
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_default();
-            // Annuncio nel catalogo ora e poi ogni 6 ore, finché il file resta condiviso.
+            // Annuncio nel catalogo ora e poi a intervalli, finché il file resta condiviso.
             {
                 let (control, hash, name) = (control.clone(), *tag.hash.as_bytes(), name.clone());
+                let (identity, keywords) = (identity.clone(), keywords.clone());
                 tokio::spawn(async move {
                     loop {
                         match catalog::publish(&control, &identity, hash, size, &name, &keywords)
@@ -479,7 +496,10 @@ async fn main() -> Result<()> {
                                 )
                             ),
                         }
-                        tokio::time::sleep(std::time::Duration::from_secs(6 * 3600)).await;
+                        tokio::time::sleep(std::time::Duration::from_secs(
+                            latens::catalog::REANNOUNCE_SECS,
+                        ))
+                        .await;
                     }
                 });
             }
@@ -499,8 +519,9 @@ async fn main() -> Result<()> {
             });
             tokio::select! {
                 r = provider.serve() => r?,
-                _ = tokio::signal::ctrl_c() => {}
+                _ = latens_node::app::shutdown_signal() => {}
             }
+            withdraw_on_exit(&control, &identity, *tag.hash.as_bytes(), &name, &keywords).await;
             control.shutdown().await;
         }
         Cmd::Publish { dir, net } => {
@@ -521,13 +542,14 @@ async fn main() -> Result<()> {
                 )
             );
             let control = start_control(&net).await?;
-            let identity = catalog::Identity::load_or_create(&net.data)?;
+            let identity = Arc::new(catalog::Identity::load_or_create(&net.data)?);
             let name = dir
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_else(|| "cartella".into());
             {
                 let (control, hash, size) = (control.clone(), *built.root.as_bytes(), built.size);
+                let (identity, name) = (identity.clone(), name.clone());
                 tokio::spawn(async move {
                     loop {
                         match catalog::publish_kind(
@@ -556,7 +578,10 @@ async fn main() -> Result<()> {
                                 )
                             ),
                         }
-                        tokio::time::sleep(std::time::Duration::from_secs(6 * 3600)).await;
+                        tokio::time::sleep(std::time::Duration::from_secs(
+                            latens::catalog::REANNOUNCE_SECS,
+                        ))
+                        .await;
                     }
                 });
             }
@@ -576,8 +601,9 @@ async fn main() -> Result<()> {
             });
             tokio::select! {
                 r = provider.serve() => r?,
-                _ = tokio::signal::ctrl_c() => {}
+                _ = latens_node::app::shutdown_signal() => {}
             }
+            withdraw_on_exit(&control, &identity, *built.root.as_bytes(), &name, &[]).await;
             drop(built.tag);
             control.shutdown().await;
         }

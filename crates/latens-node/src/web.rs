@@ -51,6 +51,11 @@ pub async fn serve(app: Arc<App>) -> Result<String> {
         .route("/shares", get(shares))
         .route("/folders", get(folders).post(add_folder))
         .route("/folders/remove", post(remove_folder))
+        .route(
+            "/shared-folders",
+            get(shared_folders).post(add_shared_folder),
+        )
+        .route("/shared-folders/remove", post(remove_shared_folder))
         .route("/private", get(private_list).post(add_private))
         .route("/private/remove", post(remove_private))
         .route("/shares/rescan", post(rescan))
@@ -418,6 +423,30 @@ async fn remove_folder(
     Ok(StatusCode::OK)
 }
 
+async fn shared_folders(State(ctx): State<Ctx>) -> Json<Vec<crate::app::SharedFolderView>> {
+    Json(ctx.app.shared_folders())
+}
+
+async fn add_shared_folder(
+    State(ctx): State<Ctx>,
+    Json(b): Json<PathBody>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    ctx.app
+        .add_shared_folder(b.path.trim().trim_matches('"').into())
+        .map_err(err)?;
+    Ok(StatusCode::ACCEPTED)
+}
+
+async fn remove_shared_folder(
+    State(ctx): State<Ctx>,
+    Json(b): Json<PathBody>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    ctx.app
+        .remove_shared_folder(std::path::Path::new(b.path.trim()))
+        .map_err(err)?;
+    Ok(StatusCode::OK)
+}
+
 #[derive(Serialize)]
 struct PrivateView {
     name: String,
@@ -490,8 +519,12 @@ async fn set_config(
     State(ctx): State<Ctx>,
     Json(mut cfg): Json<Config>,
 ) -> Result<Json<Config>, (StatusCode, String)> {
-    // Le cartelle pubblicate si gestiscono dalla scheda Condivisi, non da qui.
-    cfg.published_folders = ctx.app.config.lock().unwrap().published_folders.clone();
+    // Cartelle condivise e pubblicate si gestiscono dalla scheda Condivisi, non da qui.
+    {
+        let cur = ctx.app.config.lock().unwrap();
+        cfg.published_folders = cur.published_folders.clone();
+        cfg.shared_folders = cur.shared_folders.clone();
+    }
     cfg.sanitize();
     cfg.save(&ctx.app.data_dir).map_err(err)?;
     ctx.app.relays.set_configured(&cfg.relays);

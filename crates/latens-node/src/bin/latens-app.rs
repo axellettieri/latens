@@ -38,28 +38,37 @@ fn main() {
         Ok(rt) => rt,
         Err(e) => fatal(&dir, &format!("avvio runtime: {e}")),
     };
-    let url = match rt.block_on(async {
+    let started = rt.block_on(async {
         let app = App::start(dir.clone()).await?;
-        web::serve(app).await
-    }) {
-        Ok(url) => url,
+        let url = web::serve(app.clone()).await?;
+        anyhow::Ok((app, url))
+    });
+    let (app, url) = match started {
+        Ok(v) => v,
         Err(e) => fatal(&dir, &format!("avvio di Latens: {e:#}")),
     };
     let _ = std::fs::write(dir.join("interfaccia.url"), &url);
 
     // Il runtime continua a lavorare in un thread suo; il thread principale gestisce l'icona.
+    let handle = rt.handle().clone();
     std::thread::spawn(move || rt.block_on(std::future::pending::<()>()));
     let _ = open::that(&url);
 
+    // All'uscita le nostre voci spariscono dal catalogo: da spenti non possiamo servirle.
+    let on_quit = move || handle.block_on(app.shutdown());
+
     #[cfg(windows)]
-    tray::run(url);
+    tray::run(url, on_quit);
 
     #[cfg(not(windows))]
     {
         println!("interfaccia: {url}");
-        loop {
-            std::thread::park();
-        }
+        let h = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        h.block_on(latens_node::app::shutdown_signal());
+        on_quit();
     }
 }
 
@@ -78,7 +87,7 @@ mod tray {
         Menu(MenuEvent),
     }
 
-    pub fn run(url: String) -> ! {
+    pub fn run(url: String, on_quit: impl Fn() + 'static) -> ! {
         let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
         let proxy = event_loop.create_proxy();
         MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |e: MenuEvent| {
@@ -110,6 +119,7 @@ mod tray {
                         let _ = open::that(&url);
                     } else if e.id == quit_id {
                         tray.take();
+                        on_quit();
                         *control_flow = ControlFlow::Exit;
                     }
                 }

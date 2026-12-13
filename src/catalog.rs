@@ -33,7 +33,11 @@ pub const CATALOG_SLOTS: u16 = 64;
 pub const CATALOG_SHARDS: u16 = 8;
 
 /// Una voce viene ripubblicata da chi condivide ogni tanto; oltre questa età è considerata scaduta.
-pub const ENTRY_MAX_AGE_SECS: u64 = 48 * 3600;
+/// Breve, così le voci di chi si è spento di colpo spariscono presto.
+pub const ENTRY_MAX_AGE_SECS: u64 = 2 * 3600;
+
+/// Ogni quanto chi condivide ripubblica le sue voci (ben dentro [`ENTRY_MAX_AGE_SECS`]).
+pub const REANNOUNCE_SECS: u64 = 40 * 60;
 
 /// Parole chiave per voce al massimo.
 pub const MAX_KEYWORDS: usize = 12;

@@ -100,6 +100,22 @@ label.check { display: flex; gap: .5em; align-items: baseline; } label.check inp
 
   <section id="condivisi">
     <div class="panel">
+      <h2 data-i18n="gui.sf.title"></h2>
+      <p class="hint" style="margin:0 0 8px" data-i18n="gui.sf.hint"></p>
+      <form id="sf-form" class="row">
+        <input type="text" id="sf-path" data-i18n-ph="gui.sf.placeholder">
+        <button class="small pick" type="button" data-pick="folder" data-add-shared="1" data-i18n="gui.browse"></button>
+        <button class="main" type="submit" data-i18n="gui.sf.add"></button>
+      </form>
+      <p class="hint" id="sf-info"></p>
+      <table id="sfolders" style="margin-top:12px"><thead><tr><th data-i18n="gui.col.folder"></th><th class="num" data-i18n="gui.col.files"></th><th class="num" data-i18n="gui.col.size"></th><th></th></tr></thead><tbody></tbody></table>
+      <div class="row" style="justify-content:space-between;align-items:center;margin-top:18px">
+        <h2 id="shares-info" style="margin:0"></h2>
+        <button class="small" id="rescan" data-i18n="gui.shares.rescan"></button>
+      </div>
+      <table id="shares" style="margin-top:8px"><thead><tr><th data-i18n="gui.col.shared_file"></th><th class="num" data-i18n="gui.col.size"></th><th data-i18n="gui.col.state"></th></tr></thead><tbody></tbody></table>
+    </div>
+    <div class="panel">
       <h2 data-i18n="gui.folder.title"></h2>
       <p class="hint" style="margin:0 0 8px" data-i18n="gui.folder.hint"></p>
       <form id="folder-form" class="row">
@@ -121,22 +137,12 @@ label.check { display: flex; gap: .5em; align-items: baseline; } label.check inp
       <p class="hint" id="private-info"></p>
       <table id="privates" style="margin-top:12px"><thead><tr><th data-i18n="gui.col.file"></th><th class="num" data-i18n="gui.col.size"></th><th data-i18n="gui.col.code"></th><th></th></tr></thead><tbody></tbody></table>
     </div>
-    <div class="panel">
-      <div class="row" style="justify-content:space-between;align-items:center">
-        <h2 id="shares-info" style="margin:0"></h2>
-        <button class="small" id="rescan" data-i18n="gui.shares.rescan"></button>
-      </div>
-      <table id="shares" style="margin-top:8px"><thead><tr><th data-i18n="gui.col.shared_file"></th><th class="num" data-i18n="gui.col.size"></th><th data-i18n="gui.col.state"></th></tr></thead><tbody></tbody></table>
-    </div>
   </section>
 
   <section id="impostazioni">
     <form class="panel" id="cfg">
       <label><span data-i18n="gui.cfg.language"></span></label>
       <select name="language"></select>
-      <label><span data-i18n="gui.cfg.shared"></span> <small data-i18n="gui.cfg.shared_hint"></small></label>
-      <textarea name="shared_folders"></textarea>
-      <p style="margin:6px 0 0"><button class="small pick" type="button" data-pick="folder" data-append="shared_folders" data-i18n="gui.cfg.add_folder"></button></p>
       <label><span data-i18n="gui.cfg.download_folder"></span></label>
       <div class="row"><input type="text" name="download_folder"><button class="small pick" type="button" data-pick="folder" data-target="[name=download_folder]" data-i18n="gui.browse"></button></div>
       <label><span data-i18n="gui.cfg.relays"></span> <small data-i18n="gui.cfg.relays_hint"></small></label>
@@ -226,12 +232,16 @@ document.querySelectorAll("[data-pick]").forEach((b) => b.onclick = async () => 
   try {
     const r = await api("/pick", { method: "POST", body: JSON.stringify({ kind: b.dataset.pick }) });
     if (!r || !r.path) return;
-    if (b.dataset.append) {
-      const ta = $("#cfg")[b.dataset.append];
-      const cur = unlines(ta.value); if (!cur.includes(r.path)) cur.push(r.path); ta.value = cur.join("\n");
-    } else $(b.dataset.target).value = r.path;
+    if (b.dataset.addShared) await addShared(r.path);
+    else $(b.dataset.target).value = r.path;
   } catch (err) { alert(err.message); }
 });
+
+async function addShared(path) {
+  try { await post("/shared-folders", { path }); $("#sf-path").value = ""; $("#sf-info").textContent = T("gui.sf.added"); refresh(); }
+  catch (err) { $("#sf-info").textContent = T("gui.error", err.message); }
+}
+$("#sf-form").onsubmit = (e) => { e.preventDefault(); const p = $("#sf-path").value.trim(); if (p) addShared(p); };
 
 $("#search-form").onsubmit = async (e) => {
   e.preventDefault();
@@ -305,7 +315,7 @@ const lines = (v) => (v || []).join("\n");
 const unlines = (s) => s.split("\n").map((x) => x.trim()).filter(Boolean);
 async function loadConfig() {
   const c = await api("/config"); const f = $("#cfg");
-  f.shared_folders.value = lines(c.shared_folders); f.download_folder.value = c.download_folder;
+  f.download_folder.value = c.download_folder;
   f.relays.value = lines(c.relays); f.network_key.value = c.network_key || ""; f.bootstrap.value = lines(c.bootstrap);
   f.relay_port.value = c.relay_port; f.veilid_port.value = c.veilid_port; f.relay_limit_mbit.value = c.relay_limit_mbit; f.relay_total_mbit.value = c.relay_total_mbit || "";
   f.relay_public_url.value = c.relay_public_url || ""; f.max_sources.value = c.max_sources; f.max_uploads.value = c.max_uploads; f.hide_sizes.checked = !!c.hide_sizes;
@@ -315,7 +325,7 @@ async function loadConfig() {
 $("#cfg").onsubmit = async (e) => {
   e.preventDefault(); const f = e.target;
   const cfg = {
-    shared_folders: unlines(f.shared_folders.value), download_folder: f.download_folder.value.trim(),
+    shared_folders: [], download_folder: f.download_folder.value.trim(),
     relays: unlines(f.relays.value), network_key: f.network_key.value.trim() || null, bootstrap: unlines(f.bootstrap.value),
     relay_port: +f.relay_port.value, veilid_port: +f.veilid_port.value, relay_limit_mbit: +f.relay_limit_mbit.value, relay_total_mbit: f.relay_total_mbit.value ? +f.relay_total_mbit.value : null,
     relay_public_url: f.relay_public_url.value.trim() || null, gui_port: +(f.dataset.gui || 0), max_sources: +f.max_sources.value, max_uploads: +f.max_uploads.value, hide_sizes: f.hide_sizes.checked,
@@ -327,7 +337,15 @@ $("#cfg").onsubmit = async (e) => {
 
 async function refresh() {
   try {
-    const [st, dls, shares, folders, privates] = await Promise.all([api("/status"), api("/downloads"), api("/shares"), api("/folders"), api("/private")]);
+    const [st, dls, shares, folders, privates, sfolders] = await Promise.all([api("/status"), api("/downloads"), api("/shares"), api("/folders"), api("/private"), api("/shared-folders")]);
+
+    const sfb = $("#sfolders tbody");
+    sfb.innerHTML = sfolders.length ? "" : `<tr><td colspan="4" class="empty">${esc(T("gui.sf.none"))}</td></tr>`;
+    for (const f of sfolders) sfb.insertAdjacentHTML("beforeend", `<tr${f.exists ? "" : ' class="bad"'}><td>${esc(f.path)}${f.exists ? "" : ` <span class="tag sospetto">${esc(T("gui.sf.missing"))}</span>`}</td><td class="num">${f.files}</td><td class="num">${mib(f.size)}</td><td class="num"><button class="small" title="${esc(T("gui.sf.remove_title"))}" aria-label="${esc(T("gui.sf.remove_title"))}" data-unshare="${esc(f.path)}">✕</button></td></tr>`);
+    sfb.querySelectorAll("[data-unshare]").forEach((b) => b.onclick = async () => {
+      if (!confirm(T("gui.sf.remove_confirm"))) return;
+      await post("/shared-folders/remove", { path: b.dataset.unshare }); refresh();
+    });
     DLS = dls;
     $("#ver").textContent = "v" + st.version;
     const color = { verde: "var(--ok)", giallo: "var(--warn)", rosso: "var(--bad)" }[st.reach?.status] || "var(--muted)";
