@@ -39,6 +39,10 @@ use crate::{
 const RESCAN_EVERY: Duration = Duration::from_secs(10 * 60);
 /// Ogni quanto si riannunciano i file nel catalogo.
 const REANNOUNCE_EVERY: Duration = Duration::from_secs(latens::catalog::REANNOUNCE_SECS);
+/// Annunci nel catalogo in corso contemporaneamente: con migliaia di file condivisi non si
+/// inonda la rete dei messaggi.
+static ANNOUNCE_LIMIT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
 /// File con le voci che abbiamo annunciato: servono a ritirarle anche dopo un riavvio.
 const ANNOUNCED_FILE: &str = "annunci.json";
 /// Tempo massimo per ritirare le voci alla chiusura.
@@ -1015,7 +1019,8 @@ impl App {
             let identity = me.identity.clone();
             me.remember_announced(hash, &name);
             loop {
-                let (state, ok) = match catalog::publish_kind(
+                let permit = ANNOUNCE_LIMIT.acquire().await;
+                let published = catalog::publish_kind(
                     &control,
                     &identity,
                     *hash.as_bytes(),
@@ -1024,8 +1029,9 @@ impl App {
                     &name,
                     &[],
                 )
-                .await
-                {
+                .await;
+                drop(permit);
+                let (state, ok) = match published {
                     Ok(0) => (
                         crate::tr!("cli.app.share_announce_failed").to_string(),
                         false,
@@ -1055,8 +1061,11 @@ impl App {
                             .replace("annunciato", "annunciata");
                     }
                 }
+                // Ritardo diverso per ogni file (fino a 10 minuti), così le ripubblicazioni non
+                // partono tutte insieme.
+                let jitter = Duration::from_secs(u64::from(hash.as_bytes()[0]) * 600 / 255);
                 tokio::time::sleep(if ok {
-                    REANNOUNCE_EVERY
+                    REANNOUNCE_EVERY + jitter
                 } else {
                     Duration::from_secs(120)
                 })
