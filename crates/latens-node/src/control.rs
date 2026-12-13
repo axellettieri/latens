@@ -269,6 +269,12 @@ pub struct VeilidSettings {
     /// Il nodo fa da bootstrap della rete privata: risponde ai nodi nuovi e parte anche se
     /// è il primo della rete.
     pub bootstrap_server: bool,
+    /// Record di bootstrap della rete privata (stampati dal nodo di bootstrap): bastano a
+    /// unirsi senza chiedere niente a nessuno, anche se il bootstrap non conosce ancora
+    /// nessun altro nodo.
+    pub bootstrap_records: Vec<String>,
+    /// Indirizzo pubblico (IP) del nodo di bootstrap, per scriverne il record.
+    pub public_host: Option<String>,
 }
 
 #[derive(Clone)]
@@ -302,6 +308,19 @@ pub struct VeilidTraffic {
     pub peers: usize,
     #[serde(skip)]
     last: Option<std::time::Instant>,
+}
+
+/// Seme dell'identità del nodo di bootstrap, creato una volta e tenuto su file.
+fn bootstrap_seed(path: &Path) -> Result<[u8; 32]> {
+    if let Ok(b) = std::fs::read(path) {
+        if let Ok(seed) = <[u8; 32]>::try_from(b.as_slice()) {
+            return Ok(seed);
+        }
+    }
+    let mut seed = [0u8; 32];
+    getrandom::fill(&mut seed).map_err(|e| anyhow!("{e}"))?;
+    std::fs::write(path, seed)?;
+    Ok(seed)
 }
 
 /// Cartella dello stato Veilid per una rete: ogni chiave di rete ha la sua, così i nodi
@@ -363,6 +382,43 @@ impl VeilidControl {
         }
         if settings.bootstrap_server {
             config.network.routing_table.serve_direct_bootstrap = true;
+        }
+        if !settings.bootstrap_records.is_empty() {
+            config.network.routing_table.bootstrap_records = settings.bootstrap_records.clone();
+            if private {
+                config.network.routing_table.bootstrap_keys = Vec::new();
+                // Solo i record: niente nomi della rete pubblica da interrogare.
+                if settings.bootstrap.is_empty() {
+                    config.network.routing_table.bootstrap = Vec::new();
+                }
+            }
+        }
+        // Il nodo di bootstrap di una rete privata ha un'identità fissa (su file) e scrive il
+        // proprio record: chi lo riceve si unisce direttamente, senza dipendere dalla lista
+        // dei nodi che il bootstrap conosce (vuota quando la rete parte da zero).
+        if settings.bootstrap_server && private {
+            let seed = bootstrap_seed(&data_dir.join("bootstrap-nodo.chiave"))?;
+            let signing = ed25519_dalek::SigningKey::from_bytes(&seed);
+            let public = PublicKey::new(
+                CRYPTO_KIND_VLD0,
+                BarePublicKey::new(&signing.verifying_key().to_bytes()),
+            );
+            let mut pks = veilid_core::PublicKeyGroup::new();
+            pks.add(public.clone());
+            let mut sks = veilid_core::SecretKeyGroup::new();
+            sks.add(veilid_core::SecretKey::new(
+                CRYPTO_KIND_VLD0,
+                BareSecretKey::new(&seed),
+            ));
+            config.network.routing_table.public_keys = pks;
+            config.network.routing_table.secret_keys = sks;
+            if let Some(host) = &settings.public_host {
+                let port = settings.listen_port.unwrap_or(5150);
+                let record = format!("0|0|{public}|{host}|T{port},U{port}");
+                std::fs::write(data_dir.join("record-bootstrap.txt"), &record)?;
+                println!("record di bootstrap: {record}");
+                config.network.routing_table.bootstrap_records.push(record);
+            }
         }
 
         let api = api_startup(callback, config)

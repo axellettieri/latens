@@ -41,6 +41,10 @@ struct NetOpts {
     /// Indirizzo IP su cui ascolta il nodo Veilid (per più nodi sulla stessa macchina)
     #[arg(long)]
     veilid_ip: Option<std::net::IpAddr>,
+    /// Record di bootstrap della rete privata, come lo stampa il nodo di bootstrap
+    /// ("0|0|VLD0:...|IP|T5150,U5150"); si può ripetere
+    #[arg(long)]
+    bootstrap_record: Vec<String>,
     /// Nodi di bootstrap Veilid, separati da virgola
     #[arg(long, value_delimiter = ',')]
     bootstrap: Vec<String>,
@@ -238,7 +242,13 @@ async fn main() -> Result<()> {
             if bootstrap_server && (veilid_port.is_none() || net.network_key.is_none()) {
                 bail!("--bootstrap-server richiede --veilid-port e --network-key");
             }
-            let control = start_control_on(&net, veilid_port, bootstrap_server).await?;
+            // Per il record di bootstrap: l'IP pubblico, IPv4 se c'è.
+            let host = public_url
+                .iter()
+                .filter_map(|u| relays::public_socket(u).ok())
+                .min_by_key(|a| a.is_ipv6())
+                .map(|a| a.ip().to_string());
+            let control = start_control_on(&net, veilid_port, bootstrap_server, host).await?;
             let issuer = latens_node::credits::Issuer::new(&net.data);
             let every = std::time::Duration::from_secs(latens::directory::ANNOUNCE_EVERY_SECS);
             let mut route: Option<Vec<u8>> = None;
@@ -622,13 +632,14 @@ async fn relay_book(net: &NetOpts, control: &Control) -> Result<Arc<RelayBook>> 
 }
 
 async fn start_control(net: &NetOpts) -> Result<Control> {
-    start_control_on(net, None, false).await
+    start_control_on(net, None, false, None).await
 }
 
 async fn start_control_on(
     net: &NetOpts,
     listen_port: Option<u16>,
     bootstrap_server: bool,
+    public_host: Option<String>,
 ) -> Result<Control> {
     match &net.network_key {
         None => println!("collegamento alla rete dei messaggi (Veilid pubblica)..."),
@@ -643,6 +654,8 @@ async fn start_control_on(
             listen_port,
             listen_ip: net.veilid_ip,
             bootstrap_server,
+            bootstrap_records: net.bootstrap_record.clone(),
+            public_host,
         },
     )
     .await?;
