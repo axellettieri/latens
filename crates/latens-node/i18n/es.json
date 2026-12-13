@@ -347,7 +347,7 @@
  "gui.st.uploads_v": "{0} of {1} slots",
  "gui.st.upnp": "Port opened via UPnP",
  "gui.st.veilid_port": "Message network port",
- "gui.st.veilid_port_v": "{0} UDP/TCP: open it on the router to be a full node",
+ "gui.st.veilid_port_v": "{0} UDP/TCP",
  "gui.tab.downloads": "Downloads",
  "gui.tab.search": "Search",
  "gui.tab.settings": "Settings",
