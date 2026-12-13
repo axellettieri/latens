@@ -266,6 +266,9 @@ pub struct VeilidSettings {
     /// Indirizzo IP su cui ascoltare (più nodi sulla stessa macchina, uno per indirizzo);
     /// `None` = tutti gli indirizzi.
     pub listen_ip: Option<std::net::IpAddr>,
+    /// Solo prove su rete privata: più nodi sulla stessa macchina (stessa /56 IPv6) contano
+    /// come nodi distinti. Veilid di norma li tratta come uno solo, contro i Sybil.
+    pub same_host_test: bool,
     /// Il nodo fa da bootstrap della rete privata: risponde ai nodi nuovi e parte anche se
     /// è il primo della rete.
     pub bootstrap_server: bool,
@@ -363,6 +366,15 @@ impl VeilidControl {
         }
         if settings.bootstrap_server {
             config.network.routing_table.serve_direct_bootstrap = true;
+        }
+        if settings.same_host_test {
+            anyhow::ensure!(
+                private,
+                "la prova con più nodi sulla stessa macchina è ammessa solo su una rete privata"
+            );
+            let mut internal = veilid_core::VeilidConfigInternal::default();
+            internal.network.max_connections_per_ip6_prefix_size = 128;
+            config.internal = Some(internal);
         }
 
         let api = api_startup(callback, config)

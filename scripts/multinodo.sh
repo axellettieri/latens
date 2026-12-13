@@ -31,7 +31,7 @@ avvia)
         [ "$ip" = "$BOOT" ] && extra=(--bootstrap-server)
         nohup "$BIN" relay --announce --bind "[$ip]:3340" --public-url "http://[$ip]:3340" \
             --veilid-port 5150 --veilid-ip "$ip" --network-key "$NET" \
-            --bootstrap "udp://[$BOOT]:5150" "${extra[@]}" \
+            --bootstrap "udp://[$BOOT]:5150" --test-stessa-macchina "${extra[@]}" \
             --data "$BASE/nodo-$i" > "$BASE/nodo-$i.log" 2>&1 < /dev/null &
         pids[$i]=$!
         echo "nodo $i su $ip avviato (pid $!)"

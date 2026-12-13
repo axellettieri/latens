@@ -293,6 +293,7 @@ impl App {
             bootstrap: bootstrap.clone(),
             listen_port,
             listen_ip: None,
+            same_host_test: false,
             bootstrap_server: false,
         };
         let started = match VeilidControl::start(&dir, settings((port != 0).then_some(port))).await
