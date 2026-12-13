@@ -301,6 +301,21 @@ pub async fn serve_probes(control: &Control, issuer: Arc<Issuer>) -> Result<Vec<
                                     }
                                     if owner {
                                         sigs = issuer.issue(addr.ip(), p.period, &p.blinded).await;
+                                        println!(
+                                            "verifica di {}: raggiungibile, {} gettoni emessi{}",
+                                            p.url,
+                                            sigs.len(),
+                                            if sigs.is_empty() {
+                                                " (emissione recente per la stessa rete o periodo diverso)"
+                                            } else {
+                                                ""
+                                            }
+                                        );
+                                    } else {
+                                        println!(
+                                            "verifica di {}: raggiungibile, niente gettoni (non risulta il proprietario dell'URL nella directory)",
+                                            p.url
+                                        );
                                     }
                                 }
                                 ProbeReply::Reachable(sigs)
