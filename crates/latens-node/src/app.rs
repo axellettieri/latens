@@ -776,6 +776,7 @@ impl App {
             };
             let relays = me.relays.clone();
             let provider = Arc::new(Provider {
+                kind: kind.clone(),
                 control: control.clone(),
                 store: me.store.clone(),
                 relays,

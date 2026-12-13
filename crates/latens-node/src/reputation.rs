@@ -54,6 +54,17 @@ fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
+/// Chiave su disco: un'impronta, non l'hash in chiaro. Il file non elenca cosa hai
+/// scaricato o segnalato (chi ha già un hash può solo verificare se c'è).
+fn key(parts: &[&[u8]]) -> String {
+    let mut h = blake3::Hasher::new_derive_key("latens v1 reputazione locale");
+    for p in parts {
+        h.update(&(p.len() as u32).to_le_bytes());
+        h.update(p);
+    }
+    hex(&h.finalize().as_bytes()[..16])
+}
+
 impl PublisherStats {
     pub fn verdict(&self) -> Verdict {
         if self.flagged > 0 && self.flagged >= self.ok {
@@ -106,9 +117,9 @@ impl Reputation {
     ) {
         let mut d = self.data.lock().unwrap();
         for p in publishers {
-            let key = format!("{kind}:{}:{}", hex(p), hex(content));
-            if d.counted.insert(key) {
-                f(d.publishers.entry(hex(p)).or_default());
+            let k = key(&[kind.as_bytes(), p, content]);
+            if d.counted.insert(k) {
+                f(d.publishers.entry(key(&[p])).or_default());
             }
         }
         self.save(&d);
@@ -126,19 +137,17 @@ impl Reputation {
 
     /// L'utente segnala che il contenuto non corrisponde al nome.
     pub fn report(&self, content: &Bytes32, publishers: &[Bytes32]) {
-        self.data.lock().unwrap().reported.insert(hex(content));
+        self.data.lock().unwrap().reported.insert(key(&[content]));
         self.bump(content, publishers, "flag", |s| s.flagged += 1);
     }
 
     /// Annulla una segnalazione (errore dell'utente).
     pub fn unreport(&self, content: &Bytes32, publishers: &[Bytes32]) {
         let mut d = self.data.lock().unwrap();
-        d.reported.remove(&hex(content));
+        d.reported.remove(&key(&[content]));
         for p in publishers {
-            if d.counted
-                .remove(&format!("flag:{}:{}", hex(p), hex(content)))
-            {
-                if let Some(s) = d.publishers.get_mut(&hex(p)) {
+            if d.counted.remove(&key(&[b"flag", p, content])) {
+                if let Some(s) = d.publishers.get_mut(&key(&[p])) {
                     s.flagged = s.flagged.saturating_sub(1);
                 }
             }
@@ -147,7 +156,11 @@ impl Reputation {
     }
 
     pub fn is_reported(&self, content: &Bytes32) -> bool {
-        self.data.lock().unwrap().reported.contains(&hex(content))
+        self.data
+            .lock()
+            .unwrap()
+            .reported
+            .contains(&key(&[content]))
     }
 
     pub fn stats(&self, publisher: &Bytes32) -> PublisherStats {
@@ -155,7 +168,7 @@ impl Reputation {
             .lock()
             .unwrap()
             .publishers
-            .get(&hex(publisher))
+            .get(&key(&[publisher]))
             .cloned()
             .unwrap_or_default()
     }

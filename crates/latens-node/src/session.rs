@@ -99,6 +99,8 @@ pub fn hex(b: &[u8]) -> String {
 // ---------------------------------------------------------------------------
 
 pub struct Provider {
+    /// File o cartella: per una cartella si servono anche i suoi file, per un file solo lui.
+    pub kind: ContentKind,
     pub control: Control,
     pub store: Store,
     pub relays: Arc<RelayBook>,
@@ -115,7 +117,8 @@ impl Provider {
         let keys = table_keys(&file_hash);
         // Serviamo solo il contenuto annunciato (e il riempimento), non tutto lo store.
         crate::data::ensure_padding(&self.store).await.ok();
-        let allowed = Arc::new(crate::data::allowed_hashes(&self.store, self.hash).await);
+        let allowed =
+            Arc::new(crate::data::allowed_hashes(&self.store, self.hash, self.kind).await);
         let mut requests = self.control.watch_requests(&file_hash).await?;
         while let Some(sealed) = requests.recv().await {
             let Some(req) = open(&keys.seal_key, &sealed).and_then(|pt| decode::<Request>(&pt))
@@ -548,15 +551,20 @@ pub struct FetchOptions {
     pub max_rounds: usize,
 }
 
-/// Memoria locale dei relay: un errore conta come fallimento, un trasferimento riuscito
-/// li cancella.
+/// Memoria locale dei relay: un trasferimento riuscito cancella i fallimenti.
+/// Conta solo i guasti del relay stesso (non raggiungibile, pieno): un'interruzione a metà
+/// può essere colpa dell'altro nodo, e un fornitore malevolo potrebbe interrompere apposta
+/// sui relay onesti per farli mettere da parte e spingerci verso i suoi.
 fn note_relay(book: &RelayBook, r: &SourceReport) {
     match (&r.error, r.bytes) {
-        (Some(_), _) => book.report_failure(r.relay.as_str()),
+        (Some(e), 0) if e.contains(RELAY_DOWN) => book.report_failure(r.relay.as_str()),
         (None, b) if b > 0 => book.report_success(r.relay.as_str()),
         _ => {}
     }
 }
+
+/// Inizio del messaggio d'errore di un relay che non risponde.
+pub const RELAY_DOWN: &str = "relay non raggiungibile";
 
 pub struct SourceReport {
     pub relay: RelayUrl,

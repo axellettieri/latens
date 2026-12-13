@@ -307,7 +307,7 @@ pub async fn relay_only_endpoint(
         .await?;
     tokio::time::timeout(Duration::from_secs(20), ep.online())
         .await
-        .context("relay non raggiungibile entro 20 s")?;
+        .with_context(|| format!("{} entro 20 s", crate::session::RELAY_DOWN))?;
     Ok(ep)
 }
 
@@ -366,8 +366,17 @@ pub async fn ensure_padding(store: &Store) -> Result<()> {
 
 /// Hash che un fornitore serve per un contenuto: il file stesso oppure, per una cartella,
 /// l'indice, i nomi e i suoi file. Nient'altro del suo store.
-pub async fn allowed_hashes(store: &Store, root: Hash) -> HashSet<Hash> {
+pub async fn allowed_hashes(
+    store: &Store,
+    root: Hash,
+    kind: latens::catalog::ContentKind,
+) -> HashSet<Hash> {
     let mut set = HashSet::from([root]);
+    // Solo per una cartella: un file che per caso (o ad arte) ha la forma di un indice non
+    // deve aprire l'accesso ad altri blob dello store.
+    if kind != latens::catalog::ContentKind::Folder {
+        return set;
+    }
     if let Ok(c) = Collection::load(root, store).await {
         if let Ok(links) = store.get_bytes(root).await.map(HashSeq::try_from) {
             if let Ok(links) = links {
@@ -379,11 +388,28 @@ pub async fn allowed_hashes(store: &Store, root: Hash) -> HashSet<Hash> {
     set
 }
 
-/// Riempimento ammesso per connessione: un blocco per arrotondare più un ottavo dei blocchi
-/// reali (la scala a gradini costa al massimo il 12,5%). Oltre, si rifiuta: nessuno può
-/// usare il riempimento per sprecare la banda del fornitore.
-fn padding_allowed(real: usize, pad: usize) -> bool {
-    pad <= 1 + real / 8
+/// Chunk (da 1 KiB) di un blocco.
+const BLOCK_CHUNKS: u64 = (BLOCK_LEN / 1024) as u64;
+
+/// Riempimento ammesso per connessione, in chunk: due blocchi per arrotondare più un
+/// ottavo dei dati veri chiesti (la scala a gradini costa al massimo il 12,5%). Oltre, si
+/// rifiuta: nessuno può usare il riempimento per far lavorare il fornitore più del dovuto.
+fn padding_allowed(real_chunks: u64, pad_chunks: u64) -> bool {
+    pad_chunks <= 2 * BLOCK_CHUNKS + real_chunks / 8
+}
+
+/// Chunk chiesti da una richiesta di un blob singolo (un intervallo aperto conta come un
+/// blocco: i pezzi veri e il riempimento hanno sempre una fine).
+fn requested_chunks(ranges: &iroh_blobs::protocol::ChunkRanges) -> u64 {
+    let b = ranges.boundaries();
+    let mut n = 0u64;
+    for pair in b.chunks(2) {
+        n += match pair {
+            [start, end] => end.0.saturating_sub(start.0),
+            _ => BLOCK_CHUNKS,
+        };
+    }
+    n
 }
 
 /// Filtro delle richieste: solo blob singoli (niente figli di una sequenza di hash), solo
@@ -399,22 +425,28 @@ fn gated_events(allowed: Arc<HashSet<Hash>>) -> EventSender {
     };
     let (sender, mut rx) = EventSender::channel(32, mask);
     tokio::spawn(async move {
-        // Per connessione: (richieste di dati veri, richieste di riempimento).
-        let mut counts: HashMap<u64, (usize, usize)> = HashMap::new();
+        // Per connessione: (chunk veri chiesti, chunk di riempimento chiesti).
+        let mut counts: HashMap<u64, (u64, u64)> = HashMap::new();
         while let Some(msg) = rx.recv().await {
             if let ProviderMessage::GetRequestReceived(m) = msg {
                 let r = &m.inner.request;
                 let c = counts.entry(m.inner.connection_id).or_default();
-                let ok = if !r.ranges.is_blob() {
-                    false
-                } else if allowed.contains(&r.hash) {
-                    c.0 += 1;
-                    true
-                } else if r.hash == padding_hash() {
-                    c.1 += 1;
-                    padding_allowed(c.0, c.1)
-                } else {
-                    false
+                let chunks = r
+                    .ranges
+                    .as_single()
+                    .filter(|(offset, _)| *offset == 0)
+                    .map(|(_, cr)| requested_chunks(cr));
+                let ok = match chunks {
+                    None => false,
+                    Some(n) if allowed.contains(&r.hash) => {
+                        c.0 += n;
+                        true
+                    }
+                    Some(n) if r.hash == padding_hash() => {
+                        c.1 += n.min(BLOCK_CHUNKS);
+                        padding_allowed(c.0, c.1)
+                    }
+                    Some(_) => false,
                 };
                 let answer = if ok {
                     Ok(())
@@ -486,6 +518,21 @@ mod gate_tests {
         store::mem::MemStore,
     };
 
+    #[test]
+    fn conto_dei_chunk() {
+        use bao_tree::ChunkNum;
+        let r = iroh_blobs::protocol::ChunkRanges::from(ChunkNum(0)..ChunkNum(100))
+            | iroh_blobs::protocol::ChunkRanges::from(ChunkNum(200)..ChunkNum(250));
+        assert_eq!(requested_chunks(&r), 150);
+        assert_eq!(
+            requested_chunks(&iroh_blobs::protocol::ChunkRanges::all()),
+            BLOCK_CHUNKS
+        );
+        assert!(padding_allowed(0, 2 * BLOCK_CHUNKS));
+        assert!(!padding_allowed(0, 2 * BLOCK_CHUNKS + 1));
+        assert!(padding_allowed(80 * BLOCK_CHUNKS, 12 * BLOCK_CHUNKS));
+    }
+
     /// Il fornitore serve solo gli hash ammessi e il riempimento entro il limite.
     #[tokio::test]
     async fn il_fornitore_serve_solo_il_contenuto_richiesto() {
@@ -539,29 +586,16 @@ mod gate_tests {
             .execute_get(conn.clone(), get(segreto))
             .await
             .is_err());
-        // 1 blocco reale: ammessi 1 + 1/8 = 1 riempimento, il secondo viene rifiutato.
-        let conn = a
-            .connect(
-                EndpointAddr::from_parts(b_id, [TransportAddr::Relay(dial_url(&url))]),
-                iroh_blobs::ALPN,
-            )
-            .await
-            .unwrap_or(conn);
-        let pad = MemStore::new();
-        let r1 = pad
-            .remote()
-            .execute_get(conn.clone(), get(padding_hash()))
-            .await;
-        let pad2 = MemStore::new();
-        let r2 = pad2
-            .remote()
-            .execute_get(conn.clone(), get(padding_hash()))
-            .await;
-        assert!(r1.is_ok(), "{r1:?}");
-        assert!(
-            r2.is_err(),
-            "il secondo riempimento doveva essere rifiutato"
-        );
+        // Dati veri chiesti: un blocco (intervallo aperto). Ammessi 2 blocchi + 1/8 di
+        // riempimento: i primi due passano, il terzo viene rifiutato.
+        for n in 0..3 {
+            let pad = MemStore::new();
+            let r = pad
+                .remote()
+                .execute_get(conn.clone(), get(padding_hash()))
+                .await;
+            assert_eq!(r.is_ok(), n < 2, "riempimento {n}: {r:?}");
+        }
         relay.shutdown().await;
     }
 }

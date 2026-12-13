@@ -343,6 +343,7 @@ async fn main() -> Result<()> {
             let book = relay_book(&net, &control).await?;
             println!("in ascolto delle richieste (Ctrl+C per uscire)");
             let provider = Arc::new(Provider {
+                kind: ContentKind::File,
                 control: control.clone(),
                 store: (*store).clone(),
                 relays: book,
@@ -398,6 +399,7 @@ async fn main() -> Result<()> {
             let book = relay_book(&net, &control).await?;
             println!("in ascolto delle richieste (Ctrl+C per uscire)");
             let provider = Arc::new(Provider {
+                kind: ContentKind::Folder,
                 control: control.clone(),
                 store: (*store).clone(),
                 relays: book,
@@ -427,6 +429,7 @@ async fn main() -> Result<()> {
             let book = relay_book(&net, &control).await?;
             println!("in ascolto delle richieste (Ctrl+C per uscire)");
             let provider = Arc::new(Provider {
+                kind: ContentKind::File,
                 control: control.clone(),
                 store: (*store).clone(),
                 relays: book,
@@ -763,6 +766,7 @@ async fn demo(
         )
         .await?;
         let provider = Arc::new(Provider {
+            kind: ContentKind::File,
             control: control.clone(),
             store: (*store).clone(),
             relays: RelayBook::new(relays.clone()),
@@ -921,6 +925,7 @@ async fn demo_content(
         )
         .await?;
         let provider = Arc::new(Provider {
+            kind: ContentKind::Folder,
             control: control.clone(),
             store: (*store).clone(),
             relays: RelayBook::new(relays.clone()),
@@ -1015,6 +1020,7 @@ async fn demo_content(
     let code = share.share_code().context("codice")?;
     println!("codice privato: {}", share.code);
     let provider = Arc::new(Provider {
+        kind: ContentKind::File,
         control: control.clone(),
         store: (**store_b).clone(),
         relays: RelayBook::new(relays.clone()),
@@ -1105,6 +1111,7 @@ async fn demo_credits() -> Result<()> {
     book.verifier.update(&[announce]);
     let slots = UploadSlots::new(1);
     let provider = Arc::new(Provider {
+        kind: ContentKind::File,
         control: control.clone(),
         store: (*store).clone(),
         relays: book,

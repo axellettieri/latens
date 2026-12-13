@@ -196,7 +196,12 @@ pub async fn announce(
         &chain,
         DIRECTORY_SLOTS,
         DIRECTORY_SHARDS,
-        |old| old.node == a.node && canonical(&old.url) == a.url,
+        // La nostra casella per questa famiglia (IPv4 o IPv6): se l'IP cambia (dinamico),
+        // l'annuncio nuovo sostituisce il vecchio invece di aggiungersi.
+        |old| {
+            old.node == a.node
+                && latens::directory::is_v6_url(&old.url) == latens::directory::is_v6_url(&a.url)
+        },
         |old| old.created,
     );
     control
@@ -219,6 +224,33 @@ static SIMULATION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 /// parla con la rete vera lo attiva.
 pub fn allow_loopback_relays_for_simulation() {
     SIMULATION.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Relay ammessi per rete (/24 IPv4, /48 IPv6) nella lista di lavoro.
+pub const RELAYS_PER_NETWORK: usize = 2;
+
+/// Al massimo [`RELAYS_PER_NETWORK`] relay per rete: chi ha una subnet intera (un /48 IPv6
+/// sono 2^80 indirizzi) non può riempire la lista di lavoro di tutti con relay suoi, che
+/// vedrebbero gli IP di entrambe le parti di molti trasferimenti. A parità, restano quelli
+/// in ordine di URL: la scelta è la stessa per tutti i nodi.
+pub fn cap_per_network(mut urls: Vec<String>) -> Vec<String> {
+    if SIMULATION.load(std::sync::atomic::Ordering::Relaxed) {
+        return urls;
+    }
+    urls.sort();
+    urls.dedup();
+    let mut per: HashMap<String, usize> = HashMap::new();
+    urls.retain(|u| match public_socket(u) {
+        Ok(a) => {
+            let n = per
+                .entry(crate::credits::network_prefix(a.ip()))
+                .or_default();
+            *n += 1;
+            *n <= RELAYS_PER_NETWORK
+        }
+        Err(_) => false,
+    });
+    urls
 }
 
 /// IP pubblico: niente reti private, loopback, link-local, CGNAT.
@@ -477,30 +509,31 @@ impl RelayBook {
         *self.configured.lock().unwrap() = normalize_relays(relays);
     }
 
-    /// Lista canonica da usare ora nelle trattative. I relay che hanno fatto fallire
-    /// più trasferimenti negli ultimi 30 minuti restano fuori, purché ne restino almeno 2.
+    /// Lista canonica da usare ora nelle trattative. I relay che negli ultimi 30 minuti non
+    /// hanno risposto più volte restano fuori (al massimo un quarto della lista).
     pub fn current(&self) -> Vec<String> {
         let st = self.state.lock().unwrap();
         let mut v = self.configured.lock().unwrap().clone();
         v.extend(st.directory.iter().cloned());
         let v = normalize_relays(&v);
-        let good: Vec<String> = v
+        // Al massimo un quarto della lista messo da parte (i più guasti): nessuno può
+        // svuotarci la lista facendo fallire i relay uno dopo l'altro.
+        let mut bad: Vec<(u32, &String)> = v
             .iter()
-            .filter(|u| {
+            .filter_map(|u| {
                 st.failures
-                    .get(*u)
-                    .is_none_or(|(n, at)| *n < FAILURES_TO_SKIP || at.elapsed() > FAILURE_MEMORY)
+                    .get(u)
+                    .filter(|(n, at)| *n >= FAILURES_TO_SKIP && at.elapsed() <= FAILURE_MEMORY)
+                    .map(|(n, _)| (*n, u))
             })
-            .cloned()
             .collect();
-        if good.len() >= 2 {
-            good
-        } else {
-            v
-        }
+        bad.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(b.1)));
+        bad.truncate(v.len() / 4);
+        let skip: std::collections::HashSet<&String> = bad.into_iter().map(|(_, u)| u).collect();
+        v.iter().filter(|u| !skip.contains(u)).cloned().collect()
     }
 
-    /// Un trasferimento su questo relay si è interrotto o non è partito.
+    /// Il relay non ha risposto (non raggiungibile o pieno).
     pub fn report_failure(&self, url: &str) {
         let mut st = self.state.lock().unwrap();
         let e = st
@@ -577,7 +610,7 @@ impl RelayBook {
                 alive.push(url);
             }
         }
-        let alive = normalize_relays(&alive);
+        let alive = normalize_relays(&cap_per_network(alive));
         let mut st = self.state.lock().unwrap();
         st.directory = alive;
         st.last_refresh = Some(Instant::now());
@@ -782,6 +815,19 @@ mod ipv6_tests {
         ] {
             assert!(public_socket(no).is_err(), "{no}");
         }
+    }
+
+    #[test]
+    fn al_massimo_due_relay_per_rete() {
+        let mut urls: Vec<String> = (1..=10)
+            .map(|i| format!("http://[2a02:2479:6f:d00::{i}]:3340"))
+            .collect();
+        urls.push("http://217.160.210.204:3340".into());
+        urls.push("http://217.160.210.9:3340".into());
+        urls.push("http://217.160.210.10:3340".into());
+        urls.push("http://74.208.188.119:3340".into());
+        let kept = cap_per_network(urls);
+        assert_eq!(kept.len(), 2 + 2 + 1);
     }
 
     #[tokio::test]

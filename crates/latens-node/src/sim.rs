@@ -158,6 +158,7 @@ pub async fn simulate(cfg: SimConfig) -> Result<()> {
             hash = Some(mem.add_bytes(bytes.clone()).await?.hash);
             let store: Store = (*mem).clone();
             let p = Arc::new(Provider {
+                kind: ContentKind::File,
                 control: control.clone(),
                 store,
                 relays: {
