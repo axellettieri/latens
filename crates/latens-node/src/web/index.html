@@ -33,6 +33,8 @@
   button.main { background: var(--accent); color: #fff; border: 0; border-radius: 7px; padding: 9px 16px; cursor: pointer; font: inherit; font-weight: 600; white-space: nowrap; }
   button.small { background: none; border: 1px solid var(--line); color: var(--text); border-radius: 6px; padding: 4px 10px; cursor: pointer; font: inherit; }
   table { width: 100%; border-collapse: collapse; }
+  .scroll { max-height: 360px; overflow-y: auto; border-bottom: 1px solid var(--line); }
+  .scroll th { position: sticky; top: 0; background: var(--panel); z-index: 1; }
   th { text-align: left; color: var(--muted); font-weight: 500; font-size: 12px; text-transform: uppercase; letter-spacing: .4px; padding: 6px 8px; border-bottom: 1px solid var(--line); }
   td { padding: 8px; border-bottom: 1px solid var(--line); vertical-align: middle; }
   td.num { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
@@ -108,12 +110,12 @@ label.check { display: flex; gap: .5em; align-items: baseline; } label.check inp
         <button class="main" type="submit" data-i18n="gui.sf.add"></button>
       </form>
       <p class="hint" id="sf-info"></p>
-      <table id="sfolders" style="margin-top:12px"><thead><tr><th data-i18n="gui.col.folder"></th><th class="num" data-i18n="gui.col.files"></th><th class="num" data-i18n="gui.col.size"></th><th></th></tr></thead><tbody></tbody></table>
+      <div class="scroll" style="margin-top:12px"><table id="sfolders"><thead><tr><th data-i18n="gui.col.folder"></th><th class="num" data-i18n="gui.col.files"></th><th class="num" data-i18n="gui.col.size"></th><th></th></tr></thead><tbody></tbody></table></div>
       <div class="row" style="justify-content:space-between;align-items:center;margin-top:18px">
         <h2 id="shares-info" style="margin:0"></h2>
         <button class="small" id="rescan" data-i18n="gui.shares.rescan"></button>
       </div>
-      <table id="shares" style="margin-top:8px"><thead><tr><th data-i18n="gui.col.shared_file"></th><th class="num" data-i18n="gui.col.size"></th><th data-i18n="gui.col.state"></th></tr></thead><tbody></tbody></table>
+      <div class="scroll" style="margin-top:8px"><table id="shares"><thead><tr><th data-i18n="gui.col.shared_file"></th><th class="num" data-i18n="gui.col.size"></th><th data-i18n="gui.col.state"></th></tr></thead><tbody></tbody></table></div>
     </div>
     <div class="panel">
       <h2 data-i18n="gui.folder.title"></h2>
@@ -124,7 +126,7 @@ label.check { display: flex; gap: .5em; align-items: baseline; } label.check inp
         <button class="main" type="submit" data-i18n="gui.folder.button"></button>
       </form>
       <p class="hint" id="folder-info"></p>
-      <table id="folders" style="margin-top:12px"><thead><tr><th data-i18n="gui.col.folder"></th><th class="num" data-i18n="gui.col.files"></th><th class="num" data-i18n="gui.col.size"></th><th data-i18n="gui.col.state"></th><th></th></tr></thead><tbody></tbody></table>
+      <div class="scroll" style="margin-top:12px"><table id="folders"><thead><tr><th data-i18n="gui.col.folder"></th><th class="num" data-i18n="gui.col.files"></th><th class="num" data-i18n="gui.col.size"></th><th data-i18n="gui.col.state"></th><th></th></tr></thead><tbody></tbody></table></div>
     </div>
     <div class="panel">
       <h2 data-i18n="gui.private.title"></h2>
@@ -424,13 +426,18 @@ async function refresh() {
     });
 
     $("#shares-info").textContent = T("gui.shares.count", shares.length);
+    // Con migliaia di file: ordine stabile e una sola scrittura della tabella, solo se cambia.
+    shares.sort((a, b) => a.path.localeCompare(b.path));
+    const sharesHtml = shares.length
+      ? shares.map((s) => `<tr><td>${esc(s.name)}<div class="hash">${esc(s.path)}</div></td><td class="num">${mib(s.size)}</td><td>${esc(s.state)}</td></tr>`).join("")
+      : `<tr><td colspan="3" class="empty">${esc(T("gui.shares.none"))}</td></tr>`;
     const sb = $("#shares tbody");
-    sb.innerHTML = shares.length ? "" : `<tr><td colspan="3" class="empty">${esc(T("gui.shares.none"))}</td></tr>`;
-    for (const s of shares) sb.insertAdjacentHTML("beforeend", `<tr><td>${esc(s.name)}<div class="hash">${esc(s.path)}</div></td><td class="num">${mib(s.size)}</td><td>${esc(s.state)}</td></tr>`);
+    if (lastSharesHtml !== sharesHtml) { sb.innerHTML = sharesHtml; lastSharesHtml = sharesHtml; }
   } catch (err) {
     $("#dot span").textContent = token ? T("gui.disconnected", err.message) : T("gui.open_from_tray");
   }
 }
+let lastSharesHtml = null;
 api("/pick").then((r) => { if (r && r.available) document.body.classList.add("can-pick"); }).catch(() => {});
 loadI18n().catch(() => refresh()); setInterval(refresh, 2000);
 </script>

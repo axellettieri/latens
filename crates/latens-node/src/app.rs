@@ -43,6 +43,32 @@ const REANNOUNCE_EVERY: Duration = Duration::from_secs(latens::catalog::REANNOUN
 /// inonda la rete dei messaggi.
 static ANNOUNCE_LIMIT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 
+/// File con gli hash già calcolati dei file condivisi: al riavvio si ricalcola solo ciò che è
+/// cambiato (dimensione o data di modifica diverse).
+const HASH_CACHE_FILE: &str = "hash-condivisi.json";
+
+/// Una riga della cache degli hash.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedHash {
+    path: PathBuf,
+    size: u64,
+    modified: u64,
+    hash: String,
+}
+
+/// Cartelle pubblicate già preparate: impronta del contenuto e hash, per non ricalcolarle al
+/// riavvio se nulla è cambiato.
+const FOLDER_CACHE_FILE: &str = "hash-cartelle.json";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedFolder {
+    path: PathBuf,
+    fingerprint: String,
+    hash: String,
+    files: usize,
+    size: u64,
+}
+
 /// File con le voci che abbiamo annunciato: servono a ritirarle anche dopo un riavvio.
 const ANNOUNCED_FILE: &str = "annunci.json";
 /// Tempo massimo per ritirare le voci alla chiusura.
@@ -754,6 +780,14 @@ impl App {
     /// hash nuovo; la versione precedente smette di essere servita e annunciata.
     async fn scan_folders(self: &Arc<Self>) {
         let published = self.config.lock().unwrap().published_folders.clone();
+        let cache: HashMap<PathBuf, CachedFolder> = if self.folders.lock().unwrap().is_empty() {
+            load_json_list::<CachedFolder>(&self.data_dir.join(FOLDER_CACHE_FILE))
+                .into_iter()
+                .map(|c| (c.path.clone(), c))
+                .collect()
+        } else {
+            HashMap::new()
+        };
         for path in published {
             let mut files = Vec::new();
             collect_files(&path, &mut files, 0);
@@ -781,6 +815,30 @@ impl App {
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_else(|| "cartella".into());
+            // Stessa cartella dell'avvio precedente, indice ancora nello store: niente ricalcolo.
+            if let Some(c) = cache.get(&path) {
+                if let Ok(hash) = c.hash.parse::<Hash>() {
+                    if c.fingerprint == blake3::Hash::from(fingerprint).to_hex().to_string()
+                        && self.store.blobs().has(hash).await.unwrap_or(false)
+                    {
+                        self.folders.lock().unwrap().insert(
+                            path.clone(),
+                            FolderInfo {
+                                path: path.display().to_string(),
+                                name: name.clone(),
+                                files: c.files,
+                                size: c.size,
+                                hash: Some(c.hash.clone()),
+                                state: crate::tr!("cli.app.published"),
+                                fingerprint,
+                                _tag: None,
+                            },
+                        );
+                        self.provide(hash, c.size, name, ContentKind::Folder, true);
+                        continue;
+                    }
+                }
+            }
             self.folders.lock().unwrap().insert(
                 path.clone(),
                 FolderInfo {
@@ -789,7 +847,7 @@ impl App {
                     files: files.len(),
                     size: files.iter().map(|f| f.1).sum(),
                     hash: None,
-                    state: "preparazione".into(),
+                    state: crate::tr!("cli.app.preparing"),
                     fingerprint,
                     _tag: None,
                 },
@@ -804,7 +862,7 @@ impl App {
                     info.hash = Some(b.root.to_hex().to_string());
                     info.files = b.files;
                     info.size = b.size;
-                    info.state = "pubblicata".into();
+                    info.state = crate::tr!("cli.app.published");
                     info._tag = Some(Arc::new(b.tag));
                     drop(folders);
                     if let Some(old) = previous
@@ -819,6 +877,28 @@ impl App {
                 }
                 Err(e) => info.state = crate::tr!("cli.app.errore", format!("{e:#}")),
             }
+        }
+        self.save_folder_cache();
+    }
+
+    fn save_folder_cache(&self) {
+        let list: Vec<CachedFolder> = self
+            .folders
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(p, f)| {
+                Some(CachedFolder {
+                    path: p.clone(),
+                    fingerprint: blake3::Hash::from(f.fingerprint).to_hex().to_string(),
+                    hash: f.hash.clone()?,
+                    files: f.files,
+                    size: f.size,
+                })
+            })
+            .collect();
+        if let Ok(b) = serde_json::to_vec(&list) {
+            let _ = std::fs::write(self.data_dir.join(FOLDER_CACHE_FILE), b);
         }
     }
 
@@ -883,6 +963,16 @@ impl App {
 
     async fn scan_shares(self: &Arc<Self>) {
         let folders = self.config.lock().unwrap().shared_folders.clone();
+        // Hash calcolati negli avvii precedenti (letti una volta sola: dopo, la mappa `shares`
+        // in memoria è più aggiornata).
+        let cache: HashMap<PathBuf, CachedHash> = if self.shares.lock().unwrap().is_empty() {
+            load_hash_cache(&self.data_dir)
+                .into_iter()
+                .map(|c| (c.path.clone(), c))
+                .collect()
+        } else {
+            HashMap::new()
+        };
         let mut files = Vec::new();
         for f in &folders {
             collect_files(f, &mut files, 0);
@@ -898,6 +988,7 @@ impl App {
                 .retain(|p, _| present.contains(p));
         }
         self.drop_unshared_files();
+        let mut hashed = 0u32;
         for (path, size, modified) in files {
             let known = self
                 .shares
@@ -912,6 +1003,29 @@ impl App {
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_default();
+            // Stesso file dell'avvio precedente e contenuto ancora nello store: niente ricalcolo.
+            if let Some(c) = cache.get(&path) {
+                if let Ok(hash) = c.hash.parse::<Hash>() {
+                    if c.size == size
+                        && c.modified == modified
+                        && self.store.blobs().has(hash).await.unwrap_or(false)
+                    {
+                        self.shares.lock().unwrap().insert(
+                            path.clone(),
+                            ShareInfo {
+                                path: path.display().to_string(),
+                                name: name.clone(),
+                                size,
+                                hash: Some(c.hash.clone()),
+                                state: crate::tr!("cli.app.shared"),
+                                modified,
+                            },
+                        );
+                        self.provide(hash, size, name, ContentKind::File, true);
+                        continue;
+                    }
+                }
+            }
             self.shares.lock().unwrap().insert(
                 path.clone(),
                 ShareInfo {
@@ -940,14 +1054,41 @@ impl App {
             match added {
                 Ok(tag) => {
                     info.hash = Some(tag.hash.to_hex().to_string());
-                    info.state = "condiviso".into();
+                    info.state = crate::tr!("cli.app.shared");
                     drop(shares);
+                    // Salvataggio ogni tanto: se l'app si chiude a metà di una scansione lunga,
+                    // il lavoro fatto non si perde.
+                    hashed += 1;
+                    if hashed % 50 == 0 {
+                        self.save_hash_cache();
+                    }
                     self.provide(tag.hash, size, name, ContentKind::File, true);
                 }
                 Err(e) => info.state = crate::tr!("cli.app.errore", e),
             }
         }
         self.drop_unshared_files();
+        self.save_hash_cache();
+    }
+
+    fn save_hash_cache(&self) {
+        let list: Vec<CachedHash> = self
+            .shares
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(p, s)| {
+                Some(CachedHash {
+                    path: p.clone(),
+                    size: s.size,
+                    modified: s.modified,
+                    hash: s.hash.clone()?,
+                })
+            })
+            .collect();
+        if let Ok(b) = serde_json::to_vec(&list) {
+            let _ = std::fs::write(self.data_dir.join(HASH_CACHE_FILE), b);
+        }
     }
 
     /// Smette di servire i file condivisi che nessuna voce dell'elenco ha più (file tolti o
@@ -1622,6 +1763,17 @@ pub async fn shutdown_signal() {
         }
     }
     let _ = tokio::signal::ctrl_c().await;
+}
+
+fn load_hash_cache(dir: &Path) -> Vec<CachedHash> {
+    load_json_list(&dir.join(HASH_CACHE_FILE))
+}
+
+fn load_json_list<T: serde::de::DeserializeOwned>(path: &Path) -> Vec<T> {
+    std::fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
 }
 
 fn load_announced(dir: &Path) -> Vec<Announced> {
