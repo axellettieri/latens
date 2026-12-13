@@ -46,6 +46,7 @@
   label { display: block; font-weight: 600; margin: 14px 0 6px; } label small { font-weight: 400; color: var(--muted); }
   .empty { color: var(--muted); padding: 18px 8px; text-align: center; }
   .actions { display: flex; gap: 6px; justify-content: flex-end; flex-wrap: wrap; }
+  .tag.fonti { background: #f1efe8; color: #6b6656; }
   .tag.sospetto { background: #f7ecd9; color: #8a5a12; } .tag.segnalato { background: #f6dede; color: var(--bad); }
   tr.bad td { opacity: .6; } tr.hidden { display: none; }
   .tag.cartella { background: #e6e4f7; color: #5b4fa8; } .tag.privato { background: #f7ecd9; color: #8a5a12; }
@@ -186,7 +187,7 @@ async function api(path, opts = {}) {
 const $ = (s) => document.querySelector(s);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const mib = (b) => b >= 1 << 30 ? (b / (1 << 30)).toFixed(2) + " GiB" : b >= 1 << 20 ? (b / (1 << 20)).toFixed(1) + " MiB" : b ? Math.max(1, Math.round(b / 1024)) + " KiB" : "0";
-const STATI = { attesa: "in coda", cerca: "cerco fonti", scarica: "in download", completato: "completato", errore: "errore" };
+const STATI = { attesa: "in coda", cerca: "cerco fonti", scarica: "in download", completato: "completato", errore: "errore", fonti: "in attesa di fonti" };
 
 document.querySelectorAll("nav button").forEach((b) => b.onclick = () => {
   document.querySelectorAll("nav button, section").forEach((e) => e.classList.remove("on"));
@@ -307,7 +308,11 @@ async function refresh() {
     db.innerHTML = dls.length ? "" : '<tr><td colspan="5" class="empty">Nessun download</td></tr>';
     for (const d of dls) {
       const pct = d.pieces_total ? Math.round(100 * d.pieces_done / d.pieces_total) : 0;
-      const detail = d.state === "completato" ? esc(d.path || "") : d.state === "errore" ? esc(d.error) : `${pct}% · ${mib(d.bytes)}`;
+      const quando = (s) => s < 90 ? "tra meno di 2 minuti" : `tra ${Math.round(s / 60)} minuti`;
+      const detail = d.state === "completato" ? esc(d.path || "")
+        : d.state === "errore" ? esc(d.error)
+        : d.state === "fonti" ? `Nessuna fonte disponibile adesso: nuovo tentativo ${quando(d.retry_in || 0)}${d.bytes ? " · " + pct + "% già scaricato" : ""}`
+        : `${pct}% · ${mib(d.bytes)}`;
       const active = d.state !== "completato" && d.state !== "errore";
       const kindTag = d.kind !== "file" ? ` <span class="tag ${d.kind}">${d.kind}</span>` : "";
       let acts = "";
@@ -316,6 +321,7 @@ async function refresh() {
         ? `<button class="small" data-unreport="${d.hash}" title="Annulla la segnalazione">Segnalato ✕</button>`
         : `<button class="small" data-report="${d.hash}" title="Il contenuto non è quello che diceva il nome: non te lo riproporrà più, e chi lo ha pubblicato verrà marcato nelle tue ricerche. Resta sul tuo computer, non viene inviato a nessuno.">Segnala</button>`;
       if (d.state === "errore") acts += `<button class="small" data-retry="${d.hash}">Riprova</button>`;
+      if (d.state === "fonti") acts += `<button class="small" data-retry="${d.hash}" title="${esc(d.error || "")}">Riprova ora</button>`;
       acts += `<button class="small" data-remove="${d.hash}" data-active="${active ? 1 : 0}">${active ? "Annulla" : "Rimuovi"}</button>`;
       db.insertAdjacentHTML("beforeend", `<tr><td>${esc(d.name)}${kindTag}<div class="hash">${d.hash}</div></td><td><span class="tag ${d.state}">${STATI[d.state]}</span></td><td><div class="bar"><b style="width:${d.state === "completato" ? 100 : pct}%"></b></div><div class="muted" style="font-size:12px;margin-top:4px">${detail}</div></td><td class="num">${d.sources}</td><td><div class="actions">${acts}</div></td></tr>`);
     }

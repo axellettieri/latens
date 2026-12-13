@@ -72,6 +72,13 @@ pub enum DlState {
     Scarica,
     Completato,
     Errore,
+    /// Nessuna fonte (o nessun relay) per ora: nuovo tentativo programmato.
+    Fonti,
+}
+
+/// Attesa prima del prossimo tentativo: 10, 20, 40 minuti, poi una volta all'ora.
+pub fn retry_delay(waits: u32) -> Duration {
+    Duration::from_secs((10u64 << waits.min(3)).min(60) * 60)
 }
 
 /// Cosa si sta scaricando.
@@ -110,6 +117,9 @@ pub struct Download {
     pub error: Option<String>,
     pub path: Option<PathBuf>,
     pub added: u64,
+    /// Tentativi andati a vuoto di fila, e quando parte il prossimo (secondi Unix).
+    waits: u32,
+    retry_at: Option<u64>,
     task: Option<AbortHandle>,
 }
 
@@ -126,6 +136,8 @@ pub struct DownloadView {
     pub error: Option<String>,
     pub path: Option<String>,
     pub reported: bool,
+    /// Secondi al prossimo tentativo (stato "fonti").
+    pub retry_in: Option<u64>,
 }
 
 /// Download da riprendere al prossimo avvio.
@@ -857,6 +869,8 @@ impl App {
                 error: None,
                 path: None,
                 added: now(),
+                waits: 0,
+                retry_at: None,
                 task: None,
             });
         }
@@ -887,7 +901,8 @@ impl App {
         Ok(())
     }
 
-    /// Riprova un download finito in errore, con lo stesso tipo (e chiave, se privato).
+    /// Riprova subito un download in errore o in attesa di fonti, con lo stesso tipo (e
+    /// chiave, se privato).
     pub fn retry_download(self: &Arc<Self>, hash: Hash) -> Result<()> {
         let (name, kind) = {
             let dl = self.downloads.lock().unwrap();
@@ -897,7 +912,17 @@ impl App {
                 .context("download non trovato")?;
             (d.name.clone(), d.kind.clone())
         };
-        self.downloads.lock().unwrap().retain(|d| d.hash != hash);
+        // Un tentativo programmato (stato "fonti") va annullato, o partirebbe due volte.
+        self.downloads.lock().unwrap().retain(|d| {
+            if d.hash == hash {
+                if let Some(t) = &d.task {
+                    t.abort();
+                }
+                false
+            } else {
+                true
+            }
+        });
         self.enqueue(hash, name, kind);
         Ok(())
     }
@@ -955,6 +980,9 @@ impl App {
             min_relays_to_spend: latens::credits::MIN_RELAYS_TO_SPEND,
             hide_sizes,
         };
+        // Errori della ricerca o del trasferimento (fonti o relay assenti): si riprova più
+        // tardi. Errori dopo (salvataggio del file): si resta in errore.
+        let fetch_failed = std::sync::atomic::AtomicBool::new(true);
         let result: Result<PathBuf> = async {
             anyhow::ensure!(
                 !relays.current().is_empty(),
@@ -975,6 +1003,7 @@ impl App {
             let res = fetch(&control, &self.store, &relays, hash, kind.content(), &opts, p).await;
             watcher.abort();
             res?;
+            fetch_failed.store(false, Ordering::Relaxed);
             if folder.is_file() {
                 anyhow::bail!(
                     "la cartella dei download {} esiste già come file: rinomina quel file o scegli un'altra cartella nelle impostazioni, poi premi Riprova",
@@ -1024,11 +1053,44 @@ impl App {
                     d.path = Some(out);
                 }
             }
+            Err(e) if fetch_failed.load(Ordering::Relaxed) => {
+                self.schedule_retry(hash, name, kind, format!("{e:#}"));
+            }
             Err(e) => {
                 self.set_state(hash, DlState::Errore, Some(format!("{e:#}")));
             }
         }
         self.save_downloads();
+    }
+
+    /// Nessuna fonte per ora: il download resta in lista e riparte da solo sempre più di
+    /// rado (10, 20, 40 minuti, poi ogni ora). I pezzi già presi restano nello store.
+    fn schedule_retry(self: &Arc<Self>, hash: Hash, name: String, kind: DlKind, why: String) {
+        let mut dl = self.downloads.lock().unwrap();
+        let Some(d) = dl.iter_mut().find(|d| d.hash == hash) else {
+            return;
+        };
+        let delay = retry_delay(d.waits);
+        d.waits += 1;
+        d.state = DlState::Fonti;
+        d.error = Some(why);
+        d.retry_at = Some(now() + delay.as_secs());
+        let me = self.clone();
+        let task = tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            if let Some(d) = me
+                .downloads
+                .lock()
+                .unwrap()
+                .iter_mut()
+                .find(|d| d.hash == hash)
+            {
+                d.state = DlState::Cerca;
+                d.retry_at = None;
+            }
+            me.run_download(hash, name, kind).await;
+        });
+        d.task = Some(task.abort_handle());
     }
 
     fn publishers_of(&self, hash: Hash) -> Vec<Bytes32> {
@@ -1125,6 +1187,7 @@ impl App {
                 error: d.error.clone(),
                 path: d.path.as_ref().map(|p| p.display().to_string()),
                 reported: self.reputation.is_reported(d.hash.as_bytes()),
+                retry_in: d.retry_at.map(|t| t.saturating_sub(now())),
             })
             .collect();
         v.reverse();
@@ -1177,6 +1240,8 @@ impl App {
                     error: None,
                     path: s.path,
                     added: 0,
+                    waits: 0,
+                    retry_at: None,
                     task: None,
                 });
             } else {
@@ -1291,6 +1356,12 @@ pub async fn run_blocking_web(data_dir: PathBuf, headless: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tentativi_sempre_piu_radi() {
+        let min: Vec<u64> = (0..7).map(|w| retry_delay(w).as_secs() / 60).collect();
+        assert_eq!(min, vec![10, 20, 40, 60, 60, 60, 60]);
+    }
 
     #[test]
     fn nomi_sicuri() {
