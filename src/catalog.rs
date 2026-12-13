@@ -29,6 +29,9 @@ pub const MAX_PER_PUBLISHER: usize = 4;
 /// Caselle del record di una parola chiave: voci per parola, le più vecchie vengono rimpiazzate.
 pub const CATALOG_SLOTS: u16 = 64;
 
+/// Record al massimo per parola chiave (catena di shard): fino a 512 voci.
+pub const CATALOG_SHARDS: u16 = 8;
+
 /// Una voce viene ripubblicata da chi condivide ogni tanto; oltre questa età è considerata scaduta.
 pub const ENTRY_MAX_AGE_SECS: u64 = 48 * 3600;
 

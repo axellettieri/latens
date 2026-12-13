@@ -9,8 +9,8 @@ use std::{
 use anyhow::Result;
 use latens::{
     catalog::{
-        keyword_keys, normalize_keywords, size_mib, CatalogEntry, ContentKind, CATALOG_SLOTS,
-        CATALOG_VERSION, ENTRY_MAX_AGE_SECS, MAX_KEYWORDS, MAX_PER_PUBLISHER,
+        keyword_keys, normalize_keywords, size_mib, CatalogEntry, ContentKind, CATALOG_SHARDS,
+        CATALOG_SLOTS, CATALOG_VERSION, ENTRY_MAX_AGE_SECS, MAX_KEYWORDS, MAX_PER_PUBLISHER,
     },
     pow::{id_pow_ok, ID_POW_BITS},
     proto::{decode, encode, open, seal, Bytes32},
@@ -19,6 +19,7 @@ use latens::{
 use crate::{
     control::Control,
     relays::{verify, PowIdentity},
+    shards::{pick_slot, read_chain, shard_seed},
 };
 
 fn now() -> u64 {
@@ -40,6 +41,10 @@ impl Identity {
 
     pub fn public(&self) -> Bytes32 {
         self.0.public()
+    }
+
+    pub fn from_pow(id: PowIdentity) -> Self {
+        Self(id)
     }
 }
 
@@ -128,37 +133,28 @@ pub async fn publish_kind(
         let (control, plain, publisher) = (control.clone(), plain.clone(), entry.publisher);
         jobs.spawn(async move {
             let keys = keyword_keys(&kw);
-            let slots = control.read_slots(&keys.owner_seed, CATALOG_SLOTS).await?;
             let t = now();
-            // Scelta della casella: la nostra voce precedente per questo file, poi una libera,
-            // poi una illeggibile o scaduta, infine la più vecchia.
-            let mut oldest: Option<(u64, usize)> = None;
-            let mut free = None;
-            let mut mine = None;
-            for (i, slot) in slots.iter().enumerate() {
-                match slot.as_deref().map(|d| read_entry(&keys.seal_key, d, t)) {
-                    None => {
-                        free.get_or_insert(i);
-                    }
-                    Some(None) => {
-                        free.get_or_insert(i);
-                    }
-                    Some(Some(e)) => {
-                        if e.hash == hash && e.publisher == publisher {
-                            mine = Some(i);
-                        }
-                        if oldest.is_none_or(|(c, _)| e.created < c) {
-                            oldest = Some((e.created, i));
-                        }
-                    }
-                }
-            }
-            let idx = mine.or(free).or(oldest.map(|(_, i)| i)).unwrap_or(0);
+            let chain = read_chain(
+                &control,
+                &keys.owner_seed,
+                CATALOG_SLOTS,
+                CATALOG_SHARDS,
+                |d| read_entry(&keys.seal_key, d, t),
+            )
+            .await?;
+            // La nostra voce precedente per questo file, poi una libera, infine la più vecchia.
+            let (shard, idx) = pick_slot(
+                &chain,
+                CATALOG_SLOTS,
+                CATALOG_SHARDS,
+                |e| e.hash == hash && e.publisher == publisher,
+                |e| e.created,
+            );
             control
                 .write_slot(
-                    &keys.owner_seed,
+                    &shard_seed(&keys.owner_seed, shard),
                     CATALOG_SLOTS,
-                    idx as u16,
+                    idx,
                     seal(&keys.seal_key, &plain, random24()),
                 )
                 .await?;
@@ -187,6 +183,8 @@ pub struct SearchHit {
     pub name: String,
     pub size_mib: u64,
     pub publishers: usize,
+    /// Pseudonimi che lo hanno annunciato (per la reputazione locale).
+    pub publisher_ids: Vec<Bytes32>,
     pub newest: u64,
 }
 
@@ -201,15 +199,21 @@ pub async fn search(control: &Control, query: &str) -> Result<Vec<SearchHit>> {
         let control = control.clone();
         jobs.spawn(async move {
             let keys = keyword_keys(&kw);
-            let slots = control.read_slots(&keys.owner_seed, CATALOG_SLOTS).await?;
             let t = now();
-            let entries: Vec<CatalogEntry> = slots
+            let chain = read_chain(
+                &control,
+                &keys.owner_seed,
+                CATALOG_SLOTS,
+                CATALOG_SHARDS,
+                |d| read_entry(&keys.seal_key, d, t),
+            )
+            .await?;
+            let entries: Vec<CatalogEntry> = chain
                 .into_iter()
-                .flatten()
-                .filter_map(|d| read_entry(&keys.seal_key, &d, t))
+                .flat_map(|s| s.slots.into_iter().flatten())
                 .collect();
-            // Uno pseudonimo che occupa troppe caselle della stessa parola sta facendo spam:
-            // le sue voci in questo record non contano.
+            // Uno pseudonimo che occupa troppe caselle della stessa parola (in tutta la
+            // catena) sta facendo spam: le sue voci per questa parola non contano.
             let mut per_pub: HashMap<Bytes32, usize> = HashMap::new();
             for e in &entries {
                 *per_pub.entry(e.publisher).or_default() += 1;
@@ -265,6 +269,7 @@ pub async fn search(control: &Control, query: &str) -> Result<Vec<SearchHit>> {
                 name,
                 size_mib: a.size_mib,
                 publishers: a.publishers.len(),
+                publisher_ids: a.publishers.into_iter().collect(),
                 newest: a.newest,
             }
         })

@@ -40,6 +40,9 @@ pub struct Config {
     /// Upload contemporanei al massimo (tutti i contenuti insieme); oltre, si fa la coda
     /// e chi porta un gettone di contributo passa davanti.
     pub max_uploads: usize,
+    /// Nasconde al relay anche la dimensione approssimativa dei download: il volume di ogni
+    /// connessione viene arrotondato a una scala a gradini (fino a +12,5% di traffico).
+    pub hide_sizes: bool,
 }
 
 impl Default for Config {
@@ -59,6 +62,7 @@ impl Default for Config {
             gui_port: 0,
             max_sources: 4,
             max_uploads: 4,
+            hide_sizes: false,
         }
     }
 }

@@ -108,22 +108,35 @@ impl Issuer {
         Ok(out)
     }
 
-    /// Firma alla cieca i gettoni di un nodo appena verificato, se per il suo prefisso di
-    /// rete non l'ha già fatto da poco. Restituisce le firme cieche (anche vuote).
-    pub async fn issue(&self, ip: IpAddr, period: u32, blinded: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    /// Firma alla cieca i gettoni di un nodo appena verificato, se né per il suo prefisso
+    /// di rete né per la sua identità di relay l'ha già fatto da poco: un relay con IPv4 e
+    /// IPv6 riceve come uno solo. Restituisce le firme cieche (anche vuote).
+    pub async fn issue(
+        &self,
+        ip: IpAddr,
+        node: &Bytes32,
+        period: u32,
+        blinded: &[Vec<u8>],
+    ) -> Vec<Vec<u8>> {
         if blinded.is_empty() || period != period_of(now()) {
             return Vec::new();
         }
-        let prefix = network_prefix(ip);
+        let keys = [
+            network_prefix(ip),
+            format!("nodo:{}", crate::session::hex(node)),
+        ];
         {
             let mut last = self.last_issue.lock().unwrap();
-            if last
-                .get(&prefix)
-                .is_some_and(|t| t.elapsed() < Duration::from_secs(ISSUE_EVERY_SECS))
-            {
+            let recent = |k: &String| {
+                last.get(k)
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(ISSUE_EVERY_SECS))
+            };
+            if keys.iter().any(recent) {
                 return Vec::new();
             }
-            last.insert(prefix, Instant::now());
+            for k in keys {
+                last.insert(k, Instant::now());
+            }
         }
         let Ok(sk) = self.key(period).await else {
             return Vec::new();
@@ -583,13 +596,27 @@ mod tests {
         let wallet = Wallet::load(tmp.path());
         let pending = PendingTokens::prepare(&a, &wallet).unwrap();
         let ip: IpAddr = "94.165.167.39".parse().unwrap();
-        let sigs = issuer.issue(ip, pending.period(), &pending.blinded()).await;
+        let sigs = issuer
+            .issue(ip, &[1; 32], pending.period(), &pending.blinded())
+            .await;
         assert_eq!(sigs.len(), TOKENS_PER_PROBE);
+        // Stesso relay dal suo indirizzo IPv6 subito dopo: niente.
+        let v6 = PendingTokens::prepare(&a, &wallet).unwrap();
+        assert!(issuer
+            .issue(
+                "2a02:2479:6f:d00::1".parse().unwrap(),
+                &[1; 32],
+                v6.period(),
+                &v6.blinded()
+            )
+            .await
+            .is_empty());
         // Stessa /24 subito dopo: niente.
         let again = PendingTokens::prepare(&a, &wallet).unwrap();
         assert!(issuer
             .issue(
                 "94.165.167.40".parse().unwrap(),
+                &[2; 32],
                 again.period(),
                 &again.blinded()
             )
@@ -643,6 +670,7 @@ mod tests {
         let sigs = i1
             .issue(
                 "198.51.100.1".parse().unwrap(),
+                &[3; 32],
                 pending.period(),
                 &pending.blinded(),
             )

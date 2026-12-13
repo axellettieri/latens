@@ -38,6 +38,13 @@ struct NetOpts {
     /// Chiave della rete Veilid privata di Latens. Senza, si usa la rete Veilid pubblica (solo prove).
     #[arg(long)]
     network_key: Option<String>,
+    /// Indirizzo IP su cui ascolta il nodo Veilid (per più nodi sulla stessa macchina)
+    #[arg(long)]
+    veilid_ip: Option<std::net::IpAddr>,
+    /// Record di bootstrap della rete privata, come lo stampa il nodo di bootstrap
+    /// ("0|0|VLD0:...|IP|T5150,U5150"); si può ripetere
+    #[arg(long)]
+    bootstrap_record: Vec<String>,
     /// Nodi di bootstrap Veilid, separati da virgola
     #[arg(long, value_delimiter = ',')]
     bootstrap: Vec<String>,
@@ -49,11 +56,13 @@ enum Cmd {
     /// nella directory e verifica la raggiungibilità degli altri relay (con --veilid-port fa
     /// anche da bootstrap della rete privata).
     Relay {
-        #[arg(long, default_value = "0.0.0.0:3340")]
+        /// Indirizzo di ascolto; [::]:porta ascolta su IPv6 e IPv4 insieme
+        #[arg(long, default_value = "[::]:3340")]
         bind: SocketAddr,
-        /// URL con cui gli altri nodi raggiungono questo relay, es. http://203.0.113.7:3340
-        #[arg(long)]
-        public_url: Option<String>,
+        /// URL con cui gli altri nodi raggiungono questo relay, es. http://203.0.113.7:3340;
+        /// più URL separati da virgola (IPv4 e IPv6: http://[2001:db8::1]:3340)
+        #[arg(long, value_delimiter = ',')]
+        public_url: Vec<String>,
         /// Banda massima per client in Mbit/s
         #[arg(long)]
         limit_mbit: Option<u32>,
@@ -122,8 +131,27 @@ enum Cmd {
         /// Fornitori in parallelo al massimo
         #[arg(long, default_value_t = 4)]
         max_sources: usize,
+        /// Arrotonda il volume di ogni connessione a una scala a gradini (fino a +12,5%)
+        #[arg(long)]
+        hide_sizes: bool,
         #[command(flatten)]
         net: NetOpts,
+    },
+    /// Simulazione con molti nodi in un processo: relay veri su 127.0.0.1, rete dei
+    /// messaggi in memoria con ritardi, caos a metà prova (fornitori e relay spenti)
+    Simulate {
+        #[arg(long, default_value_t = 70)]
+        relays: usize,
+        #[arg(long, default_value_t = 80)]
+        files: usize,
+        #[arg(long, default_value_t = 40)]
+        downloads: usize,
+        #[arg(long, default_value_t = 9216)]
+        max_file_kib: u64,
+        #[arg(long, default_value_t = 20)]
+        kill_providers_pct: u32,
+        #[arg(long, default_value_t = 10)]
+        kill_relays: usize,
     },
     /// Prova in locale cartella pubblicata e condivisione privata (tutto in memoria)
     DemoContent {
@@ -150,6 +178,9 @@ enum Cmd {
     Demo {
         #[arg(long, default_value_t = 256)]
         size_mb: u64,
+        /// Scala a gradini sul volume delle connessioni
+        #[arg(long)]
+        hide_sizes: bool,
         #[arg(long, default_value_t = 5)]
         relays: usize,
         /// Quanti fornitori hanno il file
@@ -198,9 +229,12 @@ async fn main() -> Result<()> {
                 tokio::signal::ctrl_c().await?;
                 return Ok(());
             }
-            let public = public_url.context("--announce richiede --public-url")?;
-            relays::public_socket(&public)
-                .context("--public-url dev'essere http://IP-pubblico:porta")?;
+            anyhow::ensure!(!public_url.is_empty(), "--announce richiede --public-url");
+            for u in &public_url {
+                relays::public_socket(u).with_context(|| {
+                    format!("--public-url {u}: dev'essere http://IP-pubblico:porta")
+                })?;
+            }
             let dir = net.data.clone();
             let id =
                 tokio::task::spawn_blocking(move || PowIdentity::load_or_create(&dir, "relay"))
@@ -208,7 +242,13 @@ async fn main() -> Result<()> {
             if bootstrap_server && (veilid_port.is_none() || net.network_key.is_none()) {
                 bail!("--bootstrap-server richiede --veilid-port e --network-key");
             }
-            let control = start_control_on(&net, veilid_port, bootstrap_server).await?;
+            // Per il record di bootstrap: l'IP pubblico, IPv4 se c'è.
+            let host = public_url
+                .iter()
+                .filter_map(|u| relays::public_socket(u).ok())
+                .min_by_key(|a| a.is_ipv6())
+                .map(|a| a.ip().to_string());
+            let control = start_control_on(&net, veilid_port, bootstrap_server, host).await?;
             let issuer = latens_node::credits::Issuer::new(&net.data);
             let every = std::time::Duration::from_secs(latens::directory::ANNOUNCE_EVERY_SECS);
             let mut route: Option<Vec<u8>> = None;
@@ -225,29 +265,46 @@ async fn main() -> Result<()> {
                     }
                 }
                 if let Some(t) = control.traffic().filter(|t| t.seconds > 0) {
-                    let day = 86_400.0 / t.seconds as f64;
+                    // La stima giornaliera solo dopo 10 minuti: all'avvio Veilid riempie la sua
+                    // tabella e il traffico dei primi secondi, moltiplicato per un giorno,
+                    // darebbe numeri senza senso.
+                    let stima = if t.seconds >= 600 {
+                        let day = 86_400.0 / t.seconds as f64;
+                        format!(
+                            " (≈ {:.0} MB al giorno)",
+                            (t.total_down + t.total_up) as f64 / 1e6 * day
+                        )
+                    } else {
+                        String::new()
+                    };
                     println!(
-                        "traffico Veilid: {:.1}/{:.1} KB/s adesso, {:.1} MB scaricati / {:.1} MB inviati in {} min (≈ {:.0} MB al giorno), {} nodi",
+                        "traffico Veilid: {:.1}/{:.1} KB/s adesso, {:.1} MB scaricati / {:.1} MB inviati in {} min{stima}, {} nodi",
                         t.bps_down as f64 / 1e3,
                         t.bps_up as f64 / 1e3,
                         t.total_down as f64 / 1e6,
                         t.total_up as f64 / 1e6,
                         t.seconds / 60,
-                        (t.total_down + t.total_up) as f64 / 1e6 * day,
                         t.peers
                     );
                 }
-                let wait = match relays::announce(
-                    &control,
-                    &id,
-                    &public,
-                    limit_mbit.unwrap_or(0),
-                    route.clone().unwrap_or_default(),
-                    issuer.public_keys().await.unwrap_or_default(),
-                )
-                .await
-                {
-                    Ok(()) => {
+                // Un annuncio per URL (IPv4 e IPv6): stessa identità, caselle distinte.
+                let mut failed = None;
+                for public in &public_url {
+                    if let Err(e) = relays::announce(
+                        &control,
+                        &id,
+                        public,
+                        limit_mbit.unwrap_or(0),
+                        route.clone().unwrap_or_default(),
+                        issuer.public_keys().await.unwrap_or_default(),
+                    )
+                    .await
+                    {
+                        failed = Some(format!("{public}: {e:#}"));
+                    }
+                }
+                let wait = match failed {
+                    None => {
                         match relays::read_directory(&control).await {
                             Ok(d) => println!("annunciato; relay nella directory: {}", d.len()),
                             Err(_) => println!("annunciato"),
@@ -258,8 +315,8 @@ async fn main() -> Result<()> {
                             std::time::Duration::from_secs(30)
                         }
                     }
-                    Err(e) => {
-                        println!("annuncio fallito: {e:#} (riprovo tra 30 s)");
+                    Some(e) => {
+                        println!("annuncio fallito: {e} (riprovo tra 30 s)");
                         std::time::Duration::from_secs(30)
                     }
                 };
@@ -306,6 +363,7 @@ async fn main() -> Result<()> {
             let book = relay_book(&net, &control).await?;
             println!("in ascolto delle richieste (Ctrl+C per uscire)");
             let provider = Arc::new(Provider {
+                kind: ContentKind::File,
                 control: control.clone(),
                 store: (*store).clone(),
                 relays: book,
@@ -361,6 +419,7 @@ async fn main() -> Result<()> {
             let book = relay_book(&net, &control).await?;
             println!("in ascolto delle richieste (Ctrl+C per uscire)");
             let provider = Arc::new(Provider {
+                kind: ContentKind::Folder,
                 control: control.clone(),
                 store: (*store).clone(),
                 relays: book,
@@ -390,6 +449,7 @@ async fn main() -> Result<()> {
             let book = relay_book(&net, &control).await?;
             println!("in ascolto delle richieste (Ctrl+C per uscire)");
             let provider = Arc::new(Provider {
+                kind: ContentKind::File,
                 control: control.clone(),
                 store: (*store).clone(),
                 relays: book,
@@ -415,6 +475,7 @@ async fn main() -> Result<()> {
                 max_rounds: 5,
                 wallet: Some(Wallet::load(&net.data)),
                 min_relays_to_spend: latens::credits::MIN_RELAYS_TO_SPEND,
+                hide_sizes: false,
             };
             let res = fetch(
                 &control,
@@ -465,6 +526,7 @@ async fn main() -> Result<()> {
             out,
             folder,
             max_sources,
+            hide_sizes,
             net,
         } => {
             let hash: Hash = hash.parse().context("hash non valido")?;
@@ -476,6 +538,7 @@ async fn main() -> Result<()> {
                 max_rounds: 5,
                 wallet: Some(Wallet::load(&net.data)),
                 min_relays_to_spend: latens::credits::MIN_RELAYS_TO_SPEND,
+                hide_sizes,
             };
             let kind = if folder {
                 ContentKind::Folder
@@ -511,6 +574,26 @@ async fn main() -> Result<()> {
             saturated_relays,
             interrupt_ms,
         } => demo_content(providers, saturated_relays, interrupt_ms).await?,
+        Cmd::Simulate {
+            relays,
+            files,
+            downloads,
+            max_file_kib,
+            kill_providers_pct,
+            kill_relays,
+        } => {
+            latens_node::sim::simulate(latens_node::sim::SimConfig {
+                relays,
+                files,
+                downloads,
+                max_file_kib,
+                kill_providers_pct,
+                kill_relays,
+                publishers: files.div_ceil(3).max(1),
+                ..Default::default()
+            })
+            .await?
+        }
         Cmd::Demo {
             size_mb,
             relays,
@@ -519,6 +602,7 @@ async fn main() -> Result<()> {
             kill_provider_ms,
             relay_total_mbit,
             saturated_relays,
+            hide_sizes,
         } => {
             demo(
                 size_mb,
@@ -528,6 +612,7 @@ async fn main() -> Result<()> {
                 kill_provider_ms,
                 relay_total_mbit,
                 saturated_relays,
+                hide_sizes,
             )
             .await?
         }
@@ -557,13 +642,14 @@ async fn relay_book(net: &NetOpts, control: &Control) -> Result<Arc<RelayBook>> 
 }
 
 async fn start_control(net: &NetOpts) -> Result<Control> {
-    start_control_on(net, None, false).await
+    start_control_on(net, None, false, None).await
 }
 
 async fn start_control_on(
     net: &NetOpts,
     listen_port: Option<u16>,
     bootstrap_server: bool,
+    public_host: Option<String>,
 ) -> Result<Control> {
     match &net.network_key {
         None => println!("collegamento alla rete dei messaggi (Veilid pubblica)..."),
@@ -576,7 +662,10 @@ async fn start_control_on(
             network_key: net.network_key.clone(),
             bootstrap: net.bootstrap.clone(),
             listen_port,
+            listen_ip: net.veilid_ip,
             bootstrap_server,
+            bootstrap_records: net.bootstrap_record.clone(),
+            public_host,
         },
     )
     .await?;
@@ -629,6 +718,7 @@ async fn demo(
     kill_provider_ms: Option<u64>,
     relay_total_mbit: Option<u32>,
     saturated_relays: usize,
+    hide_sizes: bool,
 ) -> Result<()> {
     if n_relays == 0 || n_providers == 0 {
         bail!("servono almeno un relay e un fornitore");
@@ -655,7 +745,7 @@ async fn demo(
                 load: None,
             }
         };
-        let (s, url) = data::spawn_relay(([127, 0, 0, 1], 0).into(), None, limits).await?;
+        let (s, url) = data::spawn_relay(([127, 0, 0, 1], 0).into(), vec![], limits).await?;
         if i < saturated_relays {
             println!("relay {url} simulato saturo");
         }
@@ -699,6 +789,7 @@ async fn demo(
         )
         .await?;
         let provider = Arc::new(Provider {
+            kind: ContentKind::File,
             control: control.clone(),
             store: (*store).clone(),
             relays: RelayBook::new(relays.clone()),
@@ -736,6 +827,7 @@ async fn demo(
         max_rounds: 3,
         wallet: None,
         min_relays_to_spend: latens::credits::MIN_RELAYS_TO_SPEND,
+        hide_sizes,
     };
     if let (Some(ms), Some(victim)) = (kill_provider_ms, first_store) {
         tokio::spawn(async move {
@@ -817,7 +909,7 @@ async fn demo_content(
         } else {
             data::RelayLimits::default()
         };
-        let (s, url) = data::spawn_relay(([127, 0, 0, 1], 0).into(), None, limits).await?;
+        let (s, url) = data::spawn_relay(([127, 0, 0, 1], 0).into(), vec![], limits).await?;
         relays.push(url.to_string());
         servers.push(s);
     }
@@ -856,6 +948,7 @@ async fn demo_content(
         )
         .await?;
         let provider = Arc::new(Provider {
+            kind: ContentKind::Folder,
             control: control.clone(),
             store: (*store).clone(),
             relays: RelayBook::new(relays.clone()),
@@ -890,6 +983,7 @@ async fn demo_content(
         max_rounds: 3,
         wallet: None,
         min_relays_to_spend: latens::credits::MIN_RELAYS_TO_SPEND,
+        hide_sizes: false,
     };
     if let Some(ms) = interrupt_ms {
         let first = tokio::time::timeout(
@@ -949,6 +1043,7 @@ async fn demo_content(
     let code = share.share_code().context("codice")?;
     println!("codice privato: {}", share.code);
     let provider = Arc::new(Provider {
+        kind: ContentKind::File,
         control: control.clone(),
         store: (**store_b).clone(),
         relays: RelayBook::new(relays.clone()),
@@ -993,7 +1088,7 @@ async fn demo_credits() -> Result<()> {
     let tmp = std::env::temp_dir().join(format!("latens-demo-credits-{}", std::process::id()));
     std::fs::create_dir_all(&tmp)?;
     let (_server, url) =
-        data::spawn_relay(([127, 0, 0, 1], 0).into(), None, Default::default()).await?;
+        data::spawn_relay(([127, 0, 0, 1], 0).into(), vec![], Default::default()).await?;
     let relays = vec![url.to_string()];
 
     // Un relay della rete con la sua chiave di emissione, come la vedrebbe la directory.
@@ -1015,6 +1110,7 @@ async fn demo_credits() -> Result<()> {
     let sigs = issuer
         .issue(
             "198.51.100.7".parse()?,
+            &[7; 32],
             pending.period(),
             &pending.blinded(),
         )
@@ -1038,6 +1134,7 @@ async fn demo_credits() -> Result<()> {
     book.verifier.update(&[announce]);
     let slots = UploadSlots::new(1);
     let provider = Arc::new(Provider {
+        kind: ContentKind::File,
         control: control.clone(),
         store: (*store).clone(),
         relays: book,
@@ -1072,6 +1169,7 @@ async fn demo_credits() -> Result<()> {
                 max_rounds: 3,
                 wallet: w,
                 min_relays_to_spend: 0,
+                hide_sizes: false,
             };
             fetch(
                 &control,

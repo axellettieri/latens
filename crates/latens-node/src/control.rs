@@ -53,7 +53,10 @@ impl Control {
 
     pub async fn call(&self, route: &[u8], msg: Vec<u8>) -> Result<Vec<u8>> {
         match self {
-            Control::Mem(c) => c.call(route, msg).await,
+            Control::Mem(c) => {
+                c.delay().await;
+                c.call(route, msg).await
+            }
             Control::Veilid(c) => c.call(route, msg).await,
         }
     }
@@ -67,6 +70,7 @@ impl Control {
     ) -> Result<Option<u16>> {
         match self {
             Control::Mem(c) => {
+                c.delay().await;
                 c.publish(file_hash, sealed);
                 Ok(None)
             }
@@ -97,7 +101,10 @@ impl Control {
         slots: u16,
     ) -> Result<Vec<Option<Vec<u8>>>> {
         match self {
-            Control::Mem(c) => Ok(c.read_slots(owner_seed, slots)),
+            Control::Mem(c) => {
+                c.delay().await;
+                Ok(c.read_slots(owner_seed, slots))
+            }
             Control::Veilid(c) => c.read_slots(owner_seed, slots).await,
         }
     }
@@ -112,6 +119,7 @@ impl Control {
     ) -> Result<()> {
         match self {
             Control::Mem(c) => {
+                c.delay().await;
                 c.write_slot(owner_seed, slots, idx, data);
                 Ok(())
             }
@@ -147,6 +155,8 @@ fn random<const N: usize>() -> [u8; N] {
 #[derive(Clone, Default)]
 pub struct MemControl {
     inner: Arc<Mutex<MemState>>,
+    /// Ritardo simulato di ogni operazione (min, max in ms), come la rete multi-hop.
+    latency: Option<(u64, u64)>,
 }
 
 #[derive(Default)]
@@ -158,6 +168,21 @@ struct MemState {
 }
 
 impl MemControl {
+    /// Rete in memoria con un ritardo casuale per operazione (simulazioni).
+    pub fn with_latency(min_ms: u64, max_ms: u64) -> Self {
+        Self {
+            latency: Some((min_ms, max_ms.max(min_ms))),
+            ..Default::default()
+        }
+    }
+
+    async fn delay(&self) {
+        if let Some((a, b)) = self.latency {
+            let r = u64::from_le_bytes(random::<8>());
+            tokio::time::sleep(Duration::from_millis(a + r % (b - a + 1))).await;
+        }
+    }
+
     fn listen(&self) -> Listener {
         let route = random::<16>().to_vec();
         let (tx, rx) = mpsc::channel(16);
@@ -238,9 +263,18 @@ pub struct VeilidSettings {
     /// Porta fissa UDP/TCP del nodo Veilid, da aprire sul router o sul firewall perché il
     /// nodo sia raggiungibile anche in entrata (nodo completo); `None` = scelta automatica.
     pub listen_port: Option<u16>,
+    /// Indirizzo IP su cui ascoltare (più nodi sulla stessa macchina, uno per indirizzo);
+    /// `None` = tutti gli indirizzi.
+    pub listen_ip: Option<std::net::IpAddr>,
     /// Il nodo fa da bootstrap della rete privata: risponde ai nodi nuovi e parte anche se
     /// è il primo della rete.
     pub bootstrap_server: bool,
+    /// Record di bootstrap della rete privata (stampati dal nodo di bootstrap): bastano a
+    /// unirsi senza chiedere niente a nessuno, anche se il bootstrap non conosce ancora
+    /// nessun altro nodo.
+    pub bootstrap_records: Vec<String>,
+    /// Indirizzo pubblico (IP) del nodo di bootstrap, per scriverne il record.
+    pub public_host: Option<String>,
 }
 
 #[derive(Clone)]
@@ -274,6 +308,19 @@ pub struct VeilidTraffic {
     pub peers: usize,
     #[serde(skip)]
     last: Option<std::time::Instant>,
+}
+
+/// Seme dell'identità del nodo di bootstrap, creato una volta e tenuto su file.
+fn bootstrap_seed(path: &Path) -> Result<[u8; 32]> {
+    if let Ok(b) = std::fs::read(path) {
+        if let Ok(seed) = <[u8; 32]>::try_from(b.as_slice()) {
+            return Ok(seed);
+        }
+    }
+    let mut seed = [0u8; 32];
+    getrandom::fill(&mut seed).map_err(|e| anyhow!("{e}"))?;
+    std::fs::write(path, seed)?;
+    Ok(seed)
 }
 
 /// Cartella dello stato Veilid per una rete: ogni chiave di rete ha la sua, così i nodi
@@ -311,18 +358,82 @@ impl VeilidControl {
         }
         let private = settings.network_key.is_some();
         if !settings.bootstrap.is_empty() {
-            config.network.routing_table.bootstrap = settings.bootstrap;
+            config.network.routing_table.bootstrap = settings.bootstrap.clone();
             if private {
                 // Rete privata: i record di bootstrap non sono firmati dalla Veilid Foundation.
                 config.network.routing_table.bootstrap_keys = Vec::new();
             }
         }
-        if let Some(port) = settings.listen_port {
-            config.network.protocol.udp.listen_address = format!(":{port}");
-            config.network.protocol.tcp.listen_address = format!(":{port}");
+        let port = settings.listen_port.unwrap_or(5150);
+        match settings.listen_ip {
+            Some(ip) => {
+                let addr = std::net::SocketAddr::new(ip, port).to_string();
+                config.network.protocol.udp.listen_address = addr.clone();
+                config.network.protocol.tcp.listen_address = addr;
+                // Più nodi sulla stessa macchina: niente WebSocket, che ascolterebbero tutti
+                // sulla porta predefinita.
+                config.network.protocol.ws.listen = false;
+            }
+            None if settings.listen_port.is_some() => {
+                config.network.protocol.udp.listen_address = format!(":{port}");
+                config.network.protocol.tcp.listen_address = format!(":{port}");
+            }
+            None => {}
         }
         if settings.bootstrap_server {
             config.network.routing_table.serve_direct_bootstrap = true;
+        }
+        // Rete privata: un relay che conosce il proprio IP pubblico lo dichiara come
+        // indirizzo fisso. Senza, un nodo aspetta che altri nodi gli confermino l'indirizzo,
+        // e in una rete appena nata nessuno può farlo: nessuno viene presentato agli altri.
+        if private {
+            if let Some(ip) = settings
+                .public_host
+                .as_deref()
+                .and_then(|h| h.parse::<std::net::IpAddr>().ok())
+            {
+                let addr = std::net::SocketAddr::new(ip, port).to_string();
+                config.network.protocol.udp.public_address = Some(addr.clone());
+                config.network.protocol.tcp.public_address = Some(addr);
+                config.network.detect_address_changes = Some(false);
+            }
+        }
+        if !settings.bootstrap_records.is_empty() {
+            config.network.routing_table.bootstrap_records = settings.bootstrap_records.clone();
+            if private {
+                config.network.routing_table.bootstrap_keys = Vec::new();
+                // Solo i record: niente nomi della rete pubblica da interrogare.
+                if settings.bootstrap.is_empty() {
+                    config.network.routing_table.bootstrap = Vec::new();
+                }
+            }
+        }
+        // Il nodo di bootstrap di una rete privata ha un'identità fissa (su file) e scrive il
+        // proprio record: chi lo riceve si unisce direttamente, senza dipendere dalla lista
+        // dei nodi che il bootstrap conosce (vuota quando la rete parte da zero).
+        if settings.bootstrap_server && private {
+            let seed = bootstrap_seed(&data_dir.join("bootstrap-nodo.chiave"))?;
+            let signing = ed25519_dalek::SigningKey::from_bytes(&seed);
+            let public = PublicKey::new(
+                CRYPTO_KIND_VLD0,
+                BarePublicKey::new(&signing.verifying_key().to_bytes()),
+            );
+            let mut pks = veilid_core::PublicKeyGroup::new();
+            pks.add(public.clone());
+            let mut sks = veilid_core::SecretKeyGroup::new();
+            sks.add(veilid_core::SecretKey::new(
+                CRYPTO_KIND_VLD0,
+                BareSecretKey::new(&seed),
+            ));
+            config.network.routing_table.public_keys = pks;
+            config.network.routing_table.secret_keys = sks;
+            if let Some(host) = &settings.public_host {
+                let port = settings.listen_port.unwrap_or(5150);
+                let record = format!("0|0|{public}|{host}|T{port},U{port}");
+                std::fs::write(data_dir.join("record-bootstrap.txt"), &record)?;
+                println!("record di bootstrap: {record}");
+                config.network.routing_table.bootstrap_records.push(record);
+            }
         }
 
         let api = api_startup(callback, config)
@@ -344,11 +455,17 @@ impl VeilidControl {
             let _ = api
                 .wait_for_attachment_condition(Some(ready), Some(Duration::from_secs(20)))
                 .await;
-        } else {
-            if let Err(e) = api
-                .wait_for_attachment_condition(Some(ready), Some(Duration::from_secs(120)))
-                .await
-            {
+        } else if let Err(e) = api
+            .wait_for_attachment_condition(Some(ready), Some(Duration::from_secs(120)))
+            .await
+        {
+            if private {
+                // Rete privata appena nata: i nodi arrivano insieme e si convalidano a
+                // vicenda; ci vuole più di due minuti. Si resta accesi, si completerà.
+                println!(
+                    "rete privata non ancora pronta dopo 120 s: resto acceso, le operazioni ritentano"
+                );
+            } else {
                 api.shutdown().await;
                 bail!("rete Veilid non pronta entro 120 s: {e}");
             }
@@ -552,29 +669,51 @@ impl VeilidControl {
         data: Vec<u8>,
     ) -> Result<()> {
         let key = self.open_shared(owner_seed, slots).await?;
-        self.rc
-            .set_dht_value(key, idx as u32, data, None)
+        self.set_checked(&key, idx as u32, data)
             .await
-            .map_err(|e| anyhow!("scrittura record: {e}"))?;
-        Ok(())
+            .context("scrittura record")
+    }
+
+    /// Scrive una casella e verifica che la scrittura sia passata davvero. Veilid risponde
+    /// `Some(valore)` se nella rete c'è già un valore più recente per quella casella: in quel
+    /// caso la nostra scrittura è stata scartata. Ora conosciamo il numero di versione
+    /// aggiornato, quindi riscrivendo la versione nuova supera quella in rete.
+    async fn set_checked(&self, key: &RecordKey, subkey: u32, data: Vec<u8>) -> Result<()> {
+        for attempt in 0..4 {
+            match self
+                .rc
+                .set_dht_value(key.clone(), subkey, data.clone(), None)
+                .await
+            {
+                Ok(None) => return Ok(()),
+                Ok(Some(newer)) if newer.data() == data.as_slice() => return Ok(()),
+                Ok(Some(newer)) => {
+                    println!(
+                        "casella {subkey} già occupata da una versione più recente (seq {:?}), riscrivo (tentativo {})",
+                        newer.seq(),
+                        attempt + 2
+                    );
+                }
+                Err(e) => bail!("{e}"),
+            }
+        }
+        bail!("la casella {subkey} non accetta la scrittura dopo 4 tentativi")
     }
 
     async fn publish_request(&self, file_hash: &Bytes32, sealed: Vec<u8>) -> Result<u16> {
         let key = self.open_table(file_hash).await?;
         let slot = u16::from_le_bytes(random::<2>()) % REQUEST_SLOTS;
-        self.rc
-            .set_dht_value(key, slot as u32, sealed, None)
+        self.set_checked(&key, slot as u32, sealed)
             .await
-            .map_err(|e| anyhow!("pubblicazione richiesta: {e}"))?;
+            .context("pubblicazione richiesta")?;
         Ok(slot)
     }
 
     async fn clear_request(&self, file_hash: &Bytes32, slot: u16) -> Result<()> {
         let key = self.open_table(file_hash).await?;
-        self.rc
-            .set_dht_value(key, slot as u32, random::<16>().to_vec(), None)
+        self.set_checked(&key, slot as u32, random::<16>().to_vec())
             .await
-            .map_err(|e| anyhow!("rimozione richiesta: {e}"))?;
+            .context("rimozione richiesta")?;
         Ok(())
     }
 

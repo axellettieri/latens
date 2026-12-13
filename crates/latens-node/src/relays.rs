@@ -14,7 +14,7 @@ use ed25519_dalek::{Signer, SigningKey, Verifier, VerifyingKey};
 use latens::{
     directory::{
         canonical, directory_keys, normalize_relays, ProbeCall, ProbeReply, RelayAnnounce,
-        ANNOUNCE_MAX_AGE_SECS, DIRECTORY_SLOTS, DIRECTORY_VERSION, MAX_RELAYS,
+        ANNOUNCE_MAX_AGE_SECS, DIRECTORY_SHARDS, DIRECTORY_SLOTS, DIRECTORY_VERSION,
     },
     pow::{find_id_pow, id_pow_ok, ID_POW_BITS},
     proto::{decode, encode, open, seal, Bytes32},
@@ -24,6 +24,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use crate::{
     control::{Control, IncomingCall},
     credits::{Issuer, PendingTokens, Verifier as TokenVerifier, Wallet},
+    shards::{pick_slot, read_chain, shard_seed},
 };
 
 fn now() -> u64 {
@@ -127,22 +128,36 @@ fn read_announce(seal_key: &Bytes32, data: &[u8], t: u64) -> Option<RelayAnnounc
 /// Annunci validi presenti nella directory: uno per URL (il più recente).
 pub async fn read_directory(control: &Control) -> Result<Vec<RelayAnnounce>> {
     let keys = directory_keys();
-    let slots = control
-        .read_slots(&keys.owner_seed, DIRECTORY_SLOTS)
-        .await?;
     let t = now();
+    let chain = read_chain(
+        control,
+        &keys.owner_seed,
+        DIRECTORY_SLOTS,
+        DIRECTORY_SHARDS,
+        |d| read_announce(&keys.seal_key, d, t),
+    )
+    .await?;
     let mut by_url: HashMap<String, RelayAnnounce> = HashMap::new();
-    for a in slots
-        .iter()
-        .flatten()
-        .filter_map(|d| read_announce(&keys.seal_key, d, t))
+    for a in chain
+        .into_iter()
+        .flat_map(|s| s.slots.into_iter().flatten())
     {
         let url = canonical(&a.url);
         if by_url.get(&url).is_none_or(|old| old.created < a.created) {
             by_url.insert(url, a);
         }
     }
-    Ok(by_url.into_values().collect())
+    // Al massimo un URL per famiglia (IPv4, IPv6) per identità di relay: il più recente.
+    // Chi ha un /64 intero non può riempire la directory con mille indirizzi.
+    let mut by_family: HashMap<(Bytes32, bool), RelayAnnounce> = HashMap::new();
+    for a in by_url.into_values() {
+        let v6 = public_socket(&a.url).map(|s| s.is_ipv6()).unwrap_or(false);
+        let k = (a.node, v6);
+        if by_family.get(&k).is_none_or(|old| old.created < a.created) {
+            by_family.insert(k, a);
+        }
+    }
+    Ok(by_family.into_values().collect())
 }
 
 /// Pubblica l'annuncio del nostro relay. Casella: la nostra precedente, poi una libera
@@ -168,35 +183,32 @@ pub async fn announce(
     };
     a.signature = identity.sign(&a.signing_bytes());
     let keys = directory_keys();
-    let slots = control
-        .read_slots(&keys.owner_seed, DIRECTORY_SLOTS)
-        .await?;
     let t = now();
-    let (mut mine, mut free, mut oldest) = (None, None, None::<(u64, usize)>);
-    for (i, slot) in slots.iter().enumerate() {
-        match slot
-            .as_deref()
-            .and_then(|d| read_announce(&keys.seal_key, d, t))
-        {
-            None => {
-                free.get_or_insert(i);
-            }
-            Some(old) => {
-                if old.node == a.node {
-                    mine.get_or_insert(i);
-                }
-                if oldest.is_none_or(|(c, _)| old.created < c) {
-                    oldest = Some((old.created, i));
-                }
-            }
-        }
-    }
-    let idx = mine.or(free).or(oldest.map(|(_, i)| i)).unwrap_or(0);
+    let chain = read_chain(
+        control,
+        &keys.owner_seed,
+        DIRECTORY_SLOTS,
+        DIRECTORY_SHARDS,
+        |d| read_announce(&keys.seal_key, d, t),
+    )
+    .await?;
+    let (shard, idx) = pick_slot(
+        &chain,
+        DIRECTORY_SLOTS,
+        DIRECTORY_SHARDS,
+        // La nostra casella per questa famiglia (IPv4 o IPv6): se l'IP cambia (dinamico),
+        // l'annuncio nuovo sostituisce il vecchio invece di aggiungersi.
+        |old| {
+            old.node == a.node
+                && latens::directory::is_v6_url(&old.url) == latens::directory::is_v6_url(&a.url)
+        },
+        |old| old.created,
+    );
     control
         .write_slot(
-            &keys.owner_seed,
+            &shard_seed(&keys.owner_seed, shard),
             DIRECTORY_SLOTS,
-            idx as u16,
+            idx,
             seal(&keys.seal_key, &encode(&a), random24()),
         )
         .await
@@ -205,6 +217,70 @@ pub async fn announce(
 // ---------------------------------------------------------------------------
 // Verifica di raggiungibilità
 // ---------------------------------------------------------------------------
+
+static SIMULATION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Solo per la simulazione in un processo: accetta relay su 127.0.0.1. Nessun comando che
+/// parla con la rete vera lo attiva.
+pub fn allow_loopback_relays_for_simulation() {
+    SIMULATION.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Relay ammessi per rete (/24 IPv4, /48 IPv6) nella lista di lavoro.
+pub const RELAYS_PER_NETWORK: usize = 2;
+
+/// Al massimo [`RELAYS_PER_NETWORK`] relay per rete: chi ha una subnet intera (un /48 IPv6
+/// sono 2^80 indirizzi) non può riempire la lista di lavoro di tutti con relay suoi, che
+/// vedrebbero gli IP di entrambe le parti di molti trasferimenti. A parità, restano quelli
+/// in ordine di URL: la scelta è la stessa per tutti i nodi.
+pub fn cap_per_network(mut urls: Vec<String>) -> Vec<String> {
+    if SIMULATION.load(std::sync::atomic::Ordering::Relaxed) {
+        return urls;
+    }
+    urls.sort();
+    urls.dedup();
+    let mut per: HashMap<String, usize> = HashMap::new();
+    urls.retain(|u| match public_socket(u) {
+        Ok(a) => {
+            let n = per
+                .entry(crate::credits::network_prefix(a.ip()))
+                .or_default();
+            *n += 1;
+            *n <= RELAYS_PER_NETWORK
+        }
+        Err(_) => false,
+    });
+    urls
+}
+
+/// IP pubblico: niente reti private, loopback, link-local, CGNAT.
+/// Per IPv6 solo unicast globale (2000::/3), e niente indirizzi che incorporano un IPv4
+/// (::ffff:a.b.c.d, NAT64 64:ff9b::/96 e 6to4 2002::/16): servirebbero a far bussare
+/// gli altri nodi a una rete privata IPv4 passando per IPv6.
+pub fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            !(v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || o[0] == 0
+                || o[0] >= 240
+                || (o[0] == 100 && (64..128).contains(&o[1])))
+        }
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            (s[0] & 0xe000) == 0x2000
+                && s[0] != 0x2002
+                && !(s[0] == 0x2001 && s[1] == 0x0db8)
+                && !(s[0] == 0x0064 && s[1] == 0xff9b)
+                && v6.to_ipv4_mapped().is_none()
+        }
+    }
+}
 
 /// L'URL di un relay dev'essere `http://IP-pubblico:porta`: niente nomi (non si sa dove
 /// puntano), niente indirizzi privati (un nodo non deve poter far bussare gli altri alla
@@ -217,27 +293,9 @@ pub fn public_socket(url: &str) -> Result<SocketAddr> {
     let addr: SocketAddr = rest
         .parse()
         .map_err(|_| anyhow!("serve IP:porta, non un nome"))?;
-    let ok = match addr.ip() {
-        IpAddr::V4(v4) => {
-            let o = v4.octets();
-            !(v4.is_private()
-                || v4.is_loopback()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_broadcast()
-                || v4.is_multicast()
-                || (o[0] == 100 && (64..128).contains(&o[1])))
-        }
-        IpAddr::V6(v6) => {
-            let s = v6.segments()[0];
-            !(v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || (s & 0xfe00) == 0xfc00
-                || (s & 0xffc0) == 0xfe80)
-        }
-    };
-    if !ok || addr.port() == 0 {
+    let loopback_ok =
+        SIMULATION.load(std::sync::atomic::Ordering::Relaxed) && addr.ip().is_loopback();
+    if !(is_public_ip(addr.ip()) || loopback_ok) || addr.port() == 0 {
         bail!("indirizzo non pubblico");
     }
     Ok(addr)
@@ -300,7 +358,9 @@ pub async fn serve_probes(control: &Control, issuer: Arc<Issuer>) -> Result<Vec<
                                         owner = owns_url(&dir, &p);
                                     }
                                     if owner {
-                                        sigs = issuer.issue(addr.ip(), p.period, &p.blinded).await;
+                                        sigs = issuer
+                                            .issue(addr.ip(), &p.node, p.period, &p.blinded)
+                                            .await;
                                         println!(
                                             "verifica di {}: raggiungibile, {} gettoni emessi{}",
                                             p.url,
@@ -414,7 +474,13 @@ struct BookState {
     /// Esito dell'ultimo controllo per URL, con il momento.
     checked: HashMap<String, (bool, Instant)>,
     last_refresh: Option<Instant>,
+    /// Trasferimenti falliti di recente per relay (memoria locale, mai condivisa).
+    failures: HashMap<String, (u32, Instant)>,
 }
+
+/// Dopo tanti fallimenti ravvicinati un relay viene messo da parte per un po'.
+const FAILURES_TO_SKIP: u32 = 2;
+const FAILURE_MEMORY: Duration = Duration::from_secs(30 * 60);
 
 /// Indirizzo locale del relay ospitato da questo nodo, se `url` è il suo URL pubblico.
 fn own_local(url: &str) -> Option<SocketAddr> {
@@ -443,12 +509,56 @@ impl RelayBook {
         *self.configured.lock().unwrap() = normalize_relays(relays);
     }
 
-    /// Lista canonica da usare ora nelle trattative.
+    /// Lista canonica da usare ora nelle trattative. I relay che negli ultimi 30 minuti non
+    /// hanno risposto più volte restano fuori (al massimo un quarto della lista).
     pub fn current(&self) -> Vec<String> {
         let st = self.state.lock().unwrap();
         let mut v = self.configured.lock().unwrap().clone();
         v.extend(st.directory.iter().cloned());
-        normalize_relays(&v)
+        let v = normalize_relays(&v);
+        // Al massimo un quarto della lista messo da parte (i più guasti): nessuno può
+        // svuotarci la lista facendo fallire i relay uno dopo l'altro.
+        let mut bad: Vec<(u32, &String)> = v
+            .iter()
+            .filter_map(|u| {
+                st.failures
+                    .get(u)
+                    .filter(|(n, at)| *n >= FAILURES_TO_SKIP && at.elapsed() <= FAILURE_MEMORY)
+                    .map(|(n, _)| (*n, u))
+            })
+            .collect();
+        bad.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(b.1)));
+        bad.truncate(v.len() / 4);
+        let skip: std::collections::HashSet<&String> = bad.into_iter().map(|(_, u)| u).collect();
+        v.iter().filter(|u| !skip.contains(u)).cloned().collect()
+    }
+
+    /// Il relay non ha risposto (non raggiungibile o pieno).
+    pub fn report_failure(&self, url: &str) {
+        let mut st = self.state.lock().unwrap();
+        let e = st
+            .failures
+            .entry(canonical(url))
+            .or_insert((0, Instant::now()));
+        if e.1.elapsed() > FAILURE_MEMORY {
+            e.0 = 0;
+        }
+        e.0 += 1;
+        e.1 = Instant::now();
+    }
+
+    /// Un trasferimento su questo relay è andato a buon fine: si dimenticano i fallimenti.
+    pub fn report_success(&self, url: &str) {
+        self.state.lock().unwrap().failures.remove(&canonical(url));
+    }
+
+    /// Relay messi da parte ora per fallimenti recenti.
+    pub fn skipped(&self) -> usize {
+        let st = self.state.lock().unwrap();
+        st.failures
+            .values()
+            .filter(|(n, at)| *n >= FAILURES_TO_SKIP && at.elapsed() <= FAILURE_MEMORY)
+            .count()
     }
 
     pub fn directory_len(&self) -> usize {
@@ -500,8 +610,7 @@ impl RelayBook {
                 alive.push(url);
             }
         }
-        alive.sort();
-        alive.truncate(MAX_RELAYS);
+        let alive = normalize_relays(&cap_per_network(alive));
         let mut st = self.state.lock().unwrap();
         st.directory = alive;
         st.last_refresh = Some(Instant::now());
@@ -676,5 +785,78 @@ mod tests {
         let mut forged = call(&owner, "http://203.0.113.9:3340");
         forged.blinded.push(vec![2]);
         assert!(!owns_url(&dir_list, &forged));
+    }
+}
+
+#[cfg(test)]
+mod ipv6_tests {
+    use super::*;
+
+    #[test]
+    fn indirizzi_ipv6_pubblici() {
+        for ok in [
+            "http://[2a02:2479:6f:d00::1]:3340",
+            "http://[2607:b500:404:1c00::1]:3340/",
+            "http://217.160.210.204:3340",
+        ] {
+            assert!(public_socket(ok).is_ok(), "{ok}");
+        }
+        for no in [
+            "http://[::1]:3340",
+            "http://[fe80::1]:3340",
+            "http://[fd00::1]:3340",
+            "http://[::ffff:192.168.1.1]:3340",
+            "http://[64:ff9b::c0a8:101]:3340",
+            "http://[2002:c0a8:101::1]:3340",
+            "http://[2001:db8::1]:3340",
+            "http://[ff02::1]:3340",
+            "http://[2a02:2479:6f:d00::1]:0",
+            "http://2a02:2479:6f:d00::1:3340",
+        ] {
+            assert!(public_socket(no).is_err(), "{no}");
+        }
+    }
+
+    #[test]
+    fn al_massimo_due_relay_per_rete() {
+        let mut urls: Vec<String> = (1..=10)
+            .map(|i| format!("http://[2a02:2479:6f:d00::{i}]:3340"))
+            .collect();
+        urls.push("http://217.160.210.204:3340".into());
+        urls.push("http://217.160.210.9:3340".into());
+        urls.push("http://217.160.210.10:3340".into());
+        urls.push("http://74.208.188.119:3340".into());
+        let kept = cap_per_network(urls);
+        assert_eq!(kept.len(), 2 + 2 + 1);
+    }
+
+    #[tokio::test]
+    async fn un_url_per_famiglia_per_relay() {
+        let control = Control::Mem(crate::control::MemControl::default());
+        let dir = tempfile::tempdir().unwrap();
+        let id = PowIdentity::load_or_create(dir.path(), "relay").unwrap();
+        for url in [
+            "http://217.160.210.204:3340",
+            "http://[2a02:2479:6f:d00::1]:3340",
+            "http://[2a02:2479:6f:d00::2]:3340",
+            "http://[2a02:2479:6f:d00::3]:3340",
+        ] {
+            announce(&control, &id, url, 0, vec![], vec![])
+                .await
+                .unwrap();
+            // Riannunciare lo stesso URL non occupa una casella nuova.
+            announce(&control, &id, url, 0, vec![], vec![])
+                .await
+                .unwrap();
+        }
+        let d = read_directory(&control).await.unwrap();
+        assert_eq!(
+            d.len(),
+            2,
+            "un IPv4 e un IPv6: {:?}",
+            d.iter().map(|a| &a.url).collect::<Vec<_>>()
+        );
+        assert!(d.iter().any(|a| a.url == "http://217.160.210.204:3340"));
+        assert!(d.iter().any(|a| latens::directory::is_v6_url(&a.url)));
     }
 }

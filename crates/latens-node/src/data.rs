@@ -1,6 +1,7 @@
 //! Piano dati: relay iroh e endpoint che passano solo dal relay estratto.
 
 use std::{
+    collections::{HashMap, HashSet},
     net::SocketAddr,
     sync::{Arc, Mutex},
     time::Duration,
@@ -13,7 +14,16 @@ use iroh::{
     protocol::{AcceptError, ProtocolHandler},
     Endpoint, EndpointId, RelayMap, RelayMode, RelayUrl, SecretKey,
 };
-use iroh_blobs::BlobsProtocol;
+use iroh_blobs::{
+    api::Store,
+    format::collection::Collection,
+    hashseq::HashSeq,
+    provider::events::{
+        AbortReason, ConnectMode, EventMask, EventSender, ObserveMode, ProviderMessage,
+        RequestMode, ThrottleMode,
+    },
+    BlobsProtocol, Hash,
+};
 use iroh_relay::server::{RelayConfig, RelayUrls, Server, ServerConfig};
 use tokio::sync::oneshot;
 
@@ -48,16 +58,22 @@ impl RelayHandle {
 /// Avvia un relay. Solo HTTP per ora: il contenuto è comunque cifrato end-to-end da QUIC.
 /// Con un tetto totale il relay ascolta su localhost e davanti c'è un proxy TCP che divide
 /// un'unica quota di banda tra tutte le connessioni.
+/// Più URL pubblici (es. uno IPv4 e uno IPv6) servono lo stesso relay; il primo è quello
+/// restituito.
 pub async fn spawn_relay(
     bind: SocketAddr,
-    public_url: Option<String>,
+    public_urls: Vec<String>,
     limits: RelayLimits,
 ) -> Result<(RelayHandle, RelayUrl)> {
-    let outer = std::net::TcpListener::bind(bind).context("bind del relay")?;
+    let outer = bind_tcp(bind).context("bind del relay")?;
     let outer_addr = outer.local_addr()?;
-    let has_public = public_url.is_some();
-    let url: RelayUrl = match public_url {
-        Some(u) => u.parse().context("URL pubblico del relay non valido")?,
+    let has_public = !public_urls.is_empty();
+    let publics: Vec<RelayUrl> = public_urls
+        .iter()
+        .map(|u| u.parse().context("URL pubblico del relay non valido"))
+        .collect::<Result<_>>()?;
+    let url: RelayUrl = match publics.first() {
+        Some(u) => u.clone(),
         None if outer_addr.ip().is_unspecified() => {
             format!("http://127.0.0.1:{}", outer_addr.port()).parse()?
         }
@@ -88,8 +104,10 @@ pub async fn spawn_relay(
     // la quota del tetto totale).
     let local: RelayUrl = format!("http://127.0.0.1:{local_port}").parse()?;
     if has_public && local != url {
-        relay.relay_urls = Some(RelayUrls::new([url.clone(), local.clone()])?);
-        set_local_alias(Some((url.clone(), local)));
+        let mut all = publics.clone();
+        all.push(local.clone());
+        relay.relay_urls = Some(RelayUrls::new(all)?);
+        set_local_alias(Some((publics, local)));
     } else {
         relay.relay_urls = Some(RelayUrls::new([url.clone()])?);
     }
@@ -204,19 +222,44 @@ async fn pump(
     }
 }
 
-static LOCAL_ALIAS: Mutex<Option<(RelayUrl, RelayUrl)>> = Mutex::new(None);
+static LOCAL_ALIAS: Mutex<Option<(Vec<RelayUrl>, RelayUrl)>> = Mutex::new(None);
 
-/// Registra (o toglie) l'URL locale del relay ospitato da questo nodo.
-pub fn set_local_alias(alias: Option<(RelayUrl, RelayUrl)>) {
+/// Registra (o toglie) l'URL locale del relay ospitato da questo nodo, con i suoi URL
+/// pubblici.
+pub fn set_local_alias(alias: Option<(Vec<RelayUrl>, RelayUrl)>) {
     *LOCAL_ALIAS.lock().unwrap() = alias;
 }
 
 /// URL da comporre davvero per raggiungere `relay`: quello locale se il relay è il nostro.
 pub fn dial_url(relay: &RelayUrl) -> RelayUrl {
     match &*LOCAL_ALIAS.lock().unwrap() {
-        Some((public, local)) if public == relay => local.clone(),
+        Some((publics, local)) if publics.contains(relay) => local.clone(),
         _ => relay.clone(),
     }
+}
+
+/// Ascolto TCP. Su un indirizzo "tutti" (0.0.0.0 o ::) prova prima un socket doppio
+/// IPv6+IPv4 (anche su Windows, dove di norma un socket IPv6 non accetta IPv4); se il
+/// sistema non ha IPv6 ripiega su IPv4.
+pub fn bind_tcp(addr: SocketAddr) -> std::io::Result<std::net::TcpListener> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    if addr.ip().is_unspecified() {
+        let dual = (|| {
+            let s = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP))?;
+            s.set_only_v6(false)?;
+            s.set_reuse_address(true)?;
+            let any: SocketAddr = (std::net::Ipv6Addr::UNSPECIFIED, addr.port()).into();
+            s.bind(&any.into())?;
+            s.listen(1024)?;
+            std::io::Result::Ok(std::net::TcpListener::from(s))
+        })();
+        match dual {
+            Ok(l) => return Ok(l),
+            Err(e) => println!("IPv6 non disponibile per il relay ({e}): solo IPv4"),
+        }
+        return std::net::TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, addr.port()));
+    }
+    std::net::TcpListener::bind(addr)
 }
 
 /// Il relay accetta connessioni nuove? Un relay saturo risponde subito 503 (vedi
@@ -264,7 +307,7 @@ pub async fn relay_only_endpoint(
         .await?;
     tokio::time::timeout(Duration::from_secs(20), ep.online())
         .await
-        .context("relay non raggiungibile entro 20 s")?;
+        .with_context(|| format!("{} entro 20 s", crate::session::RELAY_DOWN))?;
     Ok(ep)
 }
 
@@ -297,12 +340,135 @@ pub struct GatedBlobs {
     done: Arc<Mutex<Option<oneshot::Sender<ServeOutcome>>>>,
 }
 
+/// Dimensione del blocco di trasferimento e del blocco di riempimento: ogni connessione
+/// verso un fornitore trasferisce un multiplo esatto di questa quantità.
+pub const BLOCK_LEN: usize = 4 << 20;
+
+/// Hash del blocco di riempimento standard (4 MiB di zeri), lo stesso per tutti i nodi.
+pub fn padding_hash() -> Hash {
+    static H: std::sync::OnceLock<Hash> = std::sync::OnceLock::new();
+    *H.get_or_init(|| Hash::new(vec![0u8; BLOCK_LEN]))
+}
+
+/// Mette nello store il blocco di riempimento, se non c'è già.
+pub async fn ensure_padding(store: &Store) -> Result<()> {
+    let have = store
+        .remote()
+        .local(padding_hash())
+        .await
+        .map(|l| l.is_complete())
+        .unwrap_or(false);
+    if !have {
+        store.add_bytes(vec![0u8; BLOCK_LEN]).await?;
+    }
+    Ok(())
+}
+
+/// Hash che un fornitore serve per un contenuto: il file stesso oppure, per una cartella,
+/// l'indice, i nomi e i suoi file. Nient'altro del suo store.
+pub async fn allowed_hashes(
+    store: &Store,
+    root: Hash,
+    kind: latens::catalog::ContentKind,
+) -> HashSet<Hash> {
+    let mut set = HashSet::from([root]);
+    // Solo per una cartella: un file che per caso (o ad arte) ha la forma di un indice non
+    // deve aprire l'accesso ad altri blob dello store.
+    if kind != latens::catalog::ContentKind::Folder {
+        return set;
+    }
+    if let Ok(c) = Collection::load(root, store).await {
+        if let Ok(links) = store.get_bytes(root).await.map(HashSeq::try_from) {
+            if let Ok(links) = links {
+                set.extend(links.iter());
+            }
+        }
+        set.extend(c.iter().map(|(_, h)| *h));
+    }
+    set
+}
+
+/// Chunk (da 1 KiB) di un blocco.
+const BLOCK_CHUNKS: u64 = (BLOCK_LEN / 1024) as u64;
+
+/// Riempimento ammesso per connessione, in chunk: due blocchi per arrotondare più un
+/// ottavo dei dati veri chiesti (la scala a gradini costa al massimo il 12,5%). Oltre, si
+/// rifiuta: nessuno può usare il riempimento per far lavorare il fornitore più del dovuto.
+fn padding_allowed(real_chunks: u64, pad_chunks: u64) -> bool {
+    pad_chunks <= 2 * BLOCK_CHUNKS + real_chunks / 8
+}
+
+/// Chunk chiesti da una richiesta di un blob singolo (un intervallo aperto conta come un
+/// blocco: i pezzi veri e il riempimento hanno sempre una fine).
+fn requested_chunks(ranges: &iroh_blobs::protocol::ChunkRanges) -> u64 {
+    let b = ranges.boundaries();
+    let mut n = 0u64;
+    for pair in b.chunks(2) {
+        n += match pair {
+            [start, end] => end.0.saturating_sub(start.0),
+            _ => BLOCK_CHUNKS,
+        };
+    }
+    n
+}
+
+/// Filtro delle richieste: solo blob singoli (niente figli di una sequenza di hash), solo
+/// gli hash del contenuto, e il blocco di riempimento entro il limite.
+fn gated_events(allowed: Arc<HashSet<Hash>>) -> EventSender {
+    let mask = EventMask {
+        connected: ConnectMode::None,
+        get: RequestMode::Intercept,
+        get_many: RequestMode::Disabled,
+        push: RequestMode::Disabled,
+        observe: ObserveMode::Disabled,
+        throttle: ThrottleMode::None,
+    };
+    let (sender, mut rx) = EventSender::channel(32, mask);
+    tokio::spawn(async move {
+        // Per connessione: (chunk veri chiesti, chunk di riempimento chiesti).
+        let mut counts: HashMap<u64, (u64, u64)> = HashMap::new();
+        while let Some(msg) = rx.recv().await {
+            if let ProviderMessage::GetRequestReceived(m) = msg {
+                let r = &m.inner.request;
+                let c = counts.entry(m.inner.connection_id).or_default();
+                let chunks = r
+                    .ranges
+                    .as_single()
+                    .filter(|(offset, _)| *offset == 0)
+                    .map(|(_, cr)| requested_chunks(cr));
+                let ok = match chunks {
+                    None => false,
+                    Some(n) if allowed.contains(&r.hash) => {
+                        c.0 += n;
+                        true
+                    }
+                    Some(n) if r.hash == padding_hash() => {
+                        c.1 += n.min(BLOCK_CHUNKS);
+                        padding_allowed(c.0, c.1)
+                    }
+                    Some(_) => false,
+                };
+                let answer = if ok {
+                    Ok(())
+                } else {
+                    Err(AbortReason::Permission)
+                };
+                m.tx.send(answer).await.ok();
+            }
+        }
+    });
+    sender
+}
+
 impl GatedBlobs {
-    /// Restituisce il gestore, il segnale "A è arrivato" e l'esito finale.
+    /// Restituisce il gestore, il segnale "A è arrivato" e l'esito finale. Serve solo gli
+    /// hash in `allowed` (e il riempimento).
     pub fn new(
-        blobs: BlobsProtocol,
+        store: &Store,
         expected: EndpointId,
+        allowed: Arc<HashSet<Hash>>,
     ) -> (Self, oneshot::Receiver<()>, oneshot::Receiver<ServeOutcome>) {
+        let blobs = BlobsProtocol::new(store, Some(gated_events(allowed)));
         let (ctx, crx) = oneshot::channel();
         let (dtx, drx) = oneshot::channel();
         (
@@ -340,5 +506,96 @@ impl ProtocolHandler for GatedBlobs {
             let _ = tx.send(outcome);
         }
         res
+    }
+}
+
+#[cfg(test)]
+mod gate_tests {
+    use super::*;
+    use iroh::{protocol::Router, EndpointAddr, TransportAddr};
+    use iroh_blobs::{
+        protocol::{ChunkRanges, GetRequest},
+        store::mem::MemStore,
+    };
+
+    #[test]
+    fn conto_dei_chunk() {
+        use bao_tree::ChunkNum;
+        let r = iroh_blobs::protocol::ChunkRanges::from(ChunkNum(0)..ChunkNum(100))
+            | iroh_blobs::protocol::ChunkRanges::from(ChunkNum(200)..ChunkNum(250));
+        assert_eq!(requested_chunks(&r), 150);
+        assert_eq!(
+            requested_chunks(&iroh_blobs::protocol::ChunkRanges::all()),
+            BLOCK_CHUNKS
+        );
+        assert!(padding_allowed(0, 2 * BLOCK_CHUNKS));
+        assert!(!padding_allowed(0, 2 * BLOCK_CHUNKS + 1));
+        assert!(padding_allowed(80 * BLOCK_CHUNKS, 12 * BLOCK_CHUNKS));
+    }
+
+    /// Il fornitore serve solo gli hash ammessi e il riempimento entro il limite.
+    #[tokio::test]
+    async fn il_fornitore_serve_solo_il_contenuto_richiesto() {
+        let (relay, url) = spawn_relay(
+            "127.0.0.1:0".parse().unwrap(),
+            vec![],
+            RelayLimits::default(),
+        )
+        .await
+        .unwrap();
+        let provider_store = MemStore::new();
+        let ammesso = provider_store
+            .add_bytes(vec![1u8; 1000])
+            .await
+            .unwrap()
+            .hash;
+        let segreto = provider_store
+            .add_bytes(vec![2u8; 1000])
+            .await
+            .unwrap()
+            .hash;
+        ensure_padding(&provider_store).await.unwrap();
+
+        let a_secret = new_secret();
+        let b = relay_only_endpoint(new_secret(), url.clone(), vec![iroh_blobs::ALPN.to_vec()])
+            .await
+            .unwrap();
+        let b_id = b.id();
+        let (gate, _c, _d) = GatedBlobs::new(
+            &provider_store,
+            a_secret.public(),
+            Arc::new(HashSet::from([ammesso])),
+        );
+        let _router = Router::builder(b).accept(iroh_blobs::ALPN, gate).spawn();
+
+        let a = relay_only_endpoint(a_secret, url.clone(), vec![])
+            .await
+            .unwrap();
+        let addr = EndpointAddr::from_parts(b_id, [TransportAddr::Relay(dial_url(&url))]);
+        let conn = a.connect(addr, iroh_blobs::ALPN).await.unwrap();
+        let mine = MemStore::new();
+        let get = |h: Hash| GetRequest::blob_ranges(h, ChunkRanges::all());
+
+        assert!(mine
+            .remote()
+            .execute_get(conn.clone(), get(ammesso))
+            .await
+            .is_ok());
+        assert!(mine
+            .remote()
+            .execute_get(conn.clone(), get(segreto))
+            .await
+            .is_err());
+        // Dati veri chiesti: un blocco (intervallo aperto). Ammessi 2 blocchi + 1/8 di
+        // riempimento: i primi due passano, il terzo viene rifiutato.
+        for n in 0..3 {
+            let pad = MemStore::new();
+            let r = pad
+                .remote()
+                .execute_get(conn.clone(), get(padding_hash()))
+                .await;
+            assert_eq!(r.is_ok(), n < 2, "riempimento {n}: {r:?}");
+        }
+        relay.shutdown().await;
     }
 }
