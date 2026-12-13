@@ -327,7 +327,7 @@
  "gui.sf.remove_title": "Smetti di condividere i file di questa cartella",
  "gui.sf.title": "Condividi i file di una cartella",
  "gui.shares.count": "{0} file nelle cartelle condivise",
- "gui.shares.none": "Nessun file: aggiungi una cartella nelle impostazioni",
+ "gui.shares.none": "Nessun file: aggiungi una cartella qui sopra",
  "gui.shares.rescan": "Riscandisci ora",
  "gui.st.checking": "verifica in corso...",
  "gui.st.downloads": "Download attivi",

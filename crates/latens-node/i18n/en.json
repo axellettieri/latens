@@ -327,7 +327,7 @@
  "gui.sf.remove_title": "Stop sharing the files in this folder",
  "gui.sf.title": "Share the files in a folder",
  "gui.shares.count": "{0} files in the shared folders",
- "gui.shares.none": "No files: add a folder in the settings",
+ "gui.shares.none": "No files: add a folder above",
  "gui.shares.rescan": "Rescan now",
  "gui.st.checking": "checking...",
  "gui.st.downloads": "Active downloads",
