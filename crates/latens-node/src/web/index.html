@@ -50,6 +50,7 @@
   .code { font-family: ui-monospace, Consolas, monospace; font-size: 12px; word-break: break-all; color: var(--muted); }
   h2 { font-size: 15px; margin: 0 0 4px; } .hint { color: var(--muted); font-size: 12px; margin: 6px 0 0; }
   dl { display: grid; grid-template-columns: 220px 1fr; gap: 8px 16px; margin: 0; } dt { color: var(--muted); } dd { margin: 0; }
+label.check { display: flex; gap: .5em; align-items: baseline; } label.check input { width: auto; }
 </style>
 </head>
 <body>
@@ -147,6 +148,7 @@
       <input type="number" name="max_sources" min="1" max="16">
       <label>Upload contemporanei <small>oltre, gli altri aspettano in coda; chi ha un gettone di contributo passa davanti</small></label>
       <input type="number" name="max_uploads" min="1" max="32">
+      <label class="check"><input type="checkbox" name="hide_sizes"> Nascondi la dimensione dei download <small>fino a +12% di traffico: il relay vede solo un gradino approssimativo, non il numero di blocchi</small></label>
       <p><button class="main" type="submit">Salva</button> <span class="muted" id="cfg-info"></span></p>
       <p class="muted">Rete, bootstrap, relay integrato e numero di upload si applicano al prossimo avvio.</p>
     </form>
@@ -250,7 +252,7 @@ async function loadConfig() {
   f.shared_folders.value = lines(c.shared_folders); f.download_folder.value = c.download_folder;
   f.relays.value = lines(c.relays); f.network_key.value = c.network_key || ""; f.bootstrap.value = lines(c.bootstrap);
   f.relay_port.value = c.relay_port; f.veilid_port.value = c.veilid_port; f.relay_limit_mbit.value = c.relay_limit_mbit; f.relay_total_mbit.value = c.relay_total_mbit || "";
-  f.relay_public_url.value = c.relay_public_url || ""; f.max_sources.value = c.max_sources; f.max_uploads.value = c.max_uploads;
+  f.relay_public_url.value = c.relay_public_url || ""; f.max_sources.value = c.max_sources; f.max_uploads.value = c.max_uploads; f.hide_sizes.checked = !!c.hide_sizes;
   f.dataset.gui = c.gui_port;
 }
 $("#cfg").onsubmit = async (e) => {
@@ -259,7 +261,7 @@ $("#cfg").onsubmit = async (e) => {
     shared_folders: unlines(f.shared_folders.value), download_folder: f.download_folder.value.trim(),
     relays: unlines(f.relays.value), network_key: f.network_key.value.trim() || null, bootstrap: unlines(f.bootstrap.value),
     relay_port: +f.relay_port.value, veilid_port: +f.veilid_port.value, relay_limit_mbit: +f.relay_limit_mbit.value, relay_total_mbit: f.relay_total_mbit.value ? +f.relay_total_mbit.value : null,
-    relay_public_url: f.relay_public_url.value.trim() || null, gui_port: +(f.dataset.gui || 0), max_sources: +f.max_sources.value, max_uploads: +f.max_uploads.value,
+    relay_public_url: f.relay_public_url.value.trim() || null, gui_port: +(f.dataset.gui || 0), max_sources: +f.max_sources.value, max_uploads: +f.max_uploads.value, hide_sizes: f.hide_sizes.checked,
   };
   try { await api("/config", { method: "POST", body: JSON.stringify(cfg) }); $("#cfg-info").textContent = "Salvato."; loadConfig(); refresh(); }
   catch (err) { $("#cfg-info").textContent = "Errore: " + err.message; }

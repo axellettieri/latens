@@ -22,7 +22,7 @@ use iroh_blobs::{
     format::collection::Collection,
     hashseq::HashSeq,
     protocol::{ChunkRanges, GetRequest},
-    BlobsProtocol, Hash,
+    Hash,
 };
 use latens::catalog::ContentKind;
 #[allow(unused_imports)]
@@ -113,6 +113,9 @@ impl Provider {
     pub async fn serve(self: Arc<Self>) -> Result<()> {
         let file_hash: Bytes32 = *self.hash.as_bytes();
         let keys = table_keys(&file_hash);
+        // Serviamo solo il contenuto annunciato (e il riempimento), non tutto lo store.
+        crate::data::ensure_padding(&self.store).await.ok();
+        let allowed = Arc::new(crate::data::allowed_hashes(&self.store, self.hash).await);
         let mut requests = self.control.watch_requests(&file_hash).await?;
         while let Some(sealed) = requests.recv().await {
             let Some(req) = open(&keys.seal_key, &sealed).and_then(|pt| decode::<Request>(&pt))
@@ -125,9 +128,10 @@ impl Provider {
                 continue;
             }
             let me = self.clone();
+            let allowed = allowed.clone();
             tokio::spawn(async move {
                 let tag = hex(&req.session[..4]);
-                match me.handle(req).await {
+                match me.handle(req, allowed).await {
                     Ok(Some(t)) => println!("[{tag}] fornitura conclusa ({t})"),
                     Ok(None) => println!("[{tag}] il richiedente ha già abbastanza fornitori"),
                     Err(e) => println!("[{tag}] sessione fallita: {e:#}"),
@@ -137,7 +141,7 @@ impl Provider {
         Ok(())
     }
 
-    async fn handle(&self, req: Request) -> Result<Option<String>> {
+    async fn handle(&self, req: Request, allowed: Arc<HashSet<Hash>>) -> Result<Option<String>> {
         let session = req.session;
         let offer: OfferId = random16();
         let ctx = pair_context(&session, &offer);
@@ -290,8 +294,7 @@ impl Provider {
                     continue;
                 }
             };
-            let (gate, connected, done) =
-                GatedBlobs::new(BlobsProtocol::new(&self.store, None), expected);
+            let (gate, connected, done) = GatedBlobs::new(&self.store, expected, allowed.clone());
             let router = Router::builder(ep).accept(iroh_blobs::ALPN, gate).spawn();
             let t = Instant::now();
             let outcome = match tokio::time::timeout(CONNECT_WAIT, connected).await {
@@ -406,6 +409,30 @@ impl Pieces {
     }
 }
 
+/// Byte di un blocco di trasferimento (uguale ai pezzi e al riempimento).
+const BLOCK: usize = crate::data::BLOCK_LEN;
+
+/// Gradino della scala: fino a 16 blocchi esatti, poi si tengono i 4 bit più significativi
+/// (17→18, 33→36, 65→72 blocchi…). Il costo resta entro il 12,5%.
+pub fn scale_blocks(n: u64) -> u64 {
+    if n <= 16 {
+        return n;
+    }
+    let e = 63 - n.leading_zeros() as u64;
+    let step = 1u64 << (e - 3);
+    n.div_ceil(step) * step
+}
+
+/// Volume finale di una connessione che ha trasferito `bytes` byte veri.
+pub fn padded_total(bytes: u64, scale: bool) -> u64 {
+    if bytes == 0 {
+        return 0;
+    }
+    let blocks = bytes.div_ceil(BLOCK as u64);
+    let blocks = if scale { scale_blocks(blocks) } else { blocks };
+    blocks * BLOCK as u64
+}
+
 /// Coda per un file: solo i pezzi che lo store locale non ha già completi.
 async fn init_pieces(store: &Store, hash: Hash, size: u64) -> Result<Pieces> {
     let mut pieces = Pieces::empty();
@@ -510,6 +537,9 @@ pub struct FetchOptions {
     /// Relay verificati necessari nella directory per spendere un gettone: con meno, il
     /// gettone basterebbe a riconoscere chi lo spende (vedi [`MIN_RELAYS_TO_SPEND`]).
     pub min_relays_to_spend: usize,
+    /// Nasconde anche il numero di blocchi: volume per connessione arrotondato a una scala
+    /// a gradini (fino a +12,5% di traffico). I blocchi interi ci sono sempre.
+    pub hide_sizes: bool,
     /// Quante volte ripubblicare la richiesta se restano pezzi e nessun fornitore attivo.
     pub max_rounds: usize,
 }
@@ -666,7 +696,7 @@ pub async fn fetch(
                                         first_negotiation.get_or_insert(t0.elapsed());
                                         transfer_start.get_or_insert_with(Instant::now);
                                         println!("fornitore {} su {} ({:.1} s)", hex(&offer[..3]), order[0], t0.elapsed().as_secs_f64());
-                                        let pieces = Source { queue: queue.clone(), root: hash, kind };
+                                        let pieces = Source { queue: queue.clone(), root: hash, kind, pad_scale: opts.hide_sizes };
                                         progress.active_sources.fetch_add(1, Ordering::Relaxed);
                                         let (tx, rx) = tokio::sync::watch::channel(0usize);
                                         switchers.insert(offer, tx);
@@ -710,10 +740,22 @@ pub async fn fetch(
 
         // File completo: le connessioni rimaste (es. a metà di un cambio di relay) non
         // servono più. Altrimenti, fine giro: chi lavora ancora finisce i suoi pezzi.
-        if queue.get().is_some_and(|p| p.lock().unwrap().complete()) {
-            workers.abort_all();
-        }
-        while let Some(res) = workers.join_next().await {
+        // Prima si lascia qualche secondo a chi sta chiudendo (riempimento compreso).
+        let complete = queue.get().is_some_and(|p| p.lock().unwrap().complete());
+        let grace = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let next = if complete {
+                match tokio::time::timeout_at(grace, workers.join_next()).await {
+                    Ok(n) => n,
+                    Err(_) => {
+                        workers.abort_all();
+                        workers.join_next().await
+                    }
+                }
+            } else {
+                workers.join_next().await
+            };
+            let Some(res) = next else { break };
             progress.active_sources.fetch_sub(1, Ordering::Relaxed);
             if let Ok(r) = res {
                 sources.push(r);
@@ -772,6 +814,8 @@ struct Source {
     queue: Arc<tokio::sync::OnceCell<Arc<Mutex<Pieces>>>>,
     root: Hash,
     kind: ContentKind,
+    /// Arrotonda il volume della connessione al gradino successivo (non solo al blocco).
+    pad_scale: bool,
 }
 
 /// Pezzo in lavorazione: se il tentativo viene interrotto (cambio di relay, errore) torna
@@ -832,6 +876,14 @@ async fn source_worker(
         let next = match announced {
             Some(n) => n,
             None if attempt + 1 >= relays.len() => break,
+            // File già completo grazie alle altre fonti: inutile aspettare un nuovo relay.
+            None if source
+                .queue
+                .get()
+                .is_some_and(|p| p.lock().unwrap().complete()) =>
+            {
+                break
+            }
             // Il fornitore decide il relay successivo e ce lo annuncia; se tace, è sparito.
             None => match tokio::time::timeout(SWITCH_WAIT, switch.changed()).await {
                 Ok(Ok(())) => *switch.borrow_and_update(),
@@ -898,6 +950,7 @@ async fn attempt_source(
         })
         .await?
         .clone();
+    let mut conn_bytes = 0u64;
     loop {
         let next = {
             let mut p = pieces.lock().unwrap();
@@ -912,6 +965,7 @@ async fn attempt_source(
         match tokio::time::timeout(PIECE_STALL, get).await {
             Ok(Ok(stats)) => {
                 guard.piece = None;
+                conn_bytes += stats.payload_bytes_read;
                 bytes.fetch_add(stats.payload_bytes_read, Ordering::Relaxed);
                 progress
                     .bytes
@@ -936,7 +990,67 @@ async fn attempt_source(
             }
         }
     }
+    // Riempimento: il volume di questa connessione diventa un multiplo esatto del blocco
+    // (o il gradino successivo della scala), così il relay non ne ricava la dimensione.
+    let target = padded_total(conn_bytes, source.pad_scale);
+    let mut missing = target - conn_bytes;
+    let padding = crate::data::padding_hash();
+    while missing > 0 {
+        let n = missing.min(BLOCK as u64);
+        let chunks = n.div_ceil(CHUNK);
+        let req = GetRequest::blob_ranges(
+            padding,
+            ChunkRanges::from(bao_tree::ChunkNum(0)..bao_tree::ChunkNum(chunks)),
+        );
+        match store
+            .remote()
+            .execute_get(conn.clone(), req)
+            .complete()
+            .await
+        {
+            Ok(_) => missing -= n,
+            Err(e) => {
+                println!("riempimento interrotto ({e}): il fornitore non lo serve");
+                break;
+            }
+        }
+    }
+    if conn_bytes > 0 {
+        println!(
+            "connessione chiusa: {:.1} MiB di dati, {:.1} MiB di riempimento",
+            conn_bytes as f64 / 1048576.0,
+            (target - conn_bytes - missing) as f64 / 1048576.0
+        );
+    }
     conn.close(0u32.into(), b"fatto");
     ep.close().await;
     Ok(())
+}
+
+#[cfg(test)]
+mod padding_tests {
+    use super::*;
+
+    #[test]
+    fn scala_a_gradini() {
+        for n in 1..=16 {
+            assert_eq!(scale_blocks(n), n);
+        }
+        assert_eq!(scale_blocks(17), 18);
+        assert_eq!(scale_blocks(33), 36);
+        assert_eq!(scale_blocks(65), 72);
+        for n in 1..5000u64 {
+            let s = scale_blocks(n);
+            assert!(s >= n && (s - n) * 8 <= n, "n={n} s={s}");
+        }
+    }
+
+    #[test]
+    fn volume_a_blocchi_interi() {
+        let b = BLOCK as u64;
+        assert_eq!(padded_total(0, false), 0);
+        assert_eq!(padded_total(1, false), b);
+        assert_eq!(padded_total(b, false), b);
+        assert_eq!(padded_total(17 * b - 5, true), 18 * b);
+    }
 }

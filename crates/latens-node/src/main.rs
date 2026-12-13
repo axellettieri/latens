@@ -122,6 +122,9 @@ enum Cmd {
         /// Fornitori in parallelo al massimo
         #[arg(long, default_value_t = 4)]
         max_sources: usize,
+        /// Arrotonda il volume di ogni connessione a una scala a gradini (fino a +12,5%)
+        #[arg(long)]
+        hide_sizes: bool,
         #[command(flatten)]
         net: NetOpts,
     },
@@ -150,6 +153,9 @@ enum Cmd {
     Demo {
         #[arg(long, default_value_t = 256)]
         size_mb: u64,
+        /// Scala a gradini sul volume delle connessioni
+        #[arg(long)]
+        hide_sizes: bool,
         #[arg(long, default_value_t = 5)]
         relays: usize,
         /// Quanti fornitori hanno il file
@@ -415,6 +421,7 @@ async fn main() -> Result<()> {
                 max_rounds: 5,
                 wallet: Some(Wallet::load(&net.data)),
                 min_relays_to_spend: latens::credits::MIN_RELAYS_TO_SPEND,
+                hide_sizes: false,
             };
             let res = fetch(
                 &control,
@@ -465,6 +472,7 @@ async fn main() -> Result<()> {
             out,
             folder,
             max_sources,
+            hide_sizes,
             net,
         } => {
             let hash: Hash = hash.parse().context("hash non valido")?;
@@ -476,6 +484,7 @@ async fn main() -> Result<()> {
                 max_rounds: 5,
                 wallet: Some(Wallet::load(&net.data)),
                 min_relays_to_spend: latens::credits::MIN_RELAYS_TO_SPEND,
+                hide_sizes,
             };
             let kind = if folder {
                 ContentKind::Folder
@@ -519,6 +528,7 @@ async fn main() -> Result<()> {
             kill_provider_ms,
             relay_total_mbit,
             saturated_relays,
+            hide_sizes,
         } => {
             demo(
                 size_mb,
@@ -528,6 +538,7 @@ async fn main() -> Result<()> {
                 kill_provider_ms,
                 relay_total_mbit,
                 saturated_relays,
+                hide_sizes,
             )
             .await?
         }
@@ -629,6 +640,7 @@ async fn demo(
     kill_provider_ms: Option<u64>,
     relay_total_mbit: Option<u32>,
     saturated_relays: usize,
+    hide_sizes: bool,
 ) -> Result<()> {
     if n_relays == 0 || n_providers == 0 {
         bail!("servono almeno un relay e un fornitore");
@@ -736,6 +748,7 @@ async fn demo(
         max_rounds: 3,
         wallet: None,
         min_relays_to_spend: latens::credits::MIN_RELAYS_TO_SPEND,
+        hide_sizes,
     };
     if let (Some(ms), Some(victim)) = (kill_provider_ms, first_store) {
         tokio::spawn(async move {
@@ -890,6 +903,7 @@ async fn demo_content(
         max_rounds: 3,
         wallet: None,
         min_relays_to_spend: latens::credits::MIN_RELAYS_TO_SPEND,
+        hide_sizes: false,
     };
     if let Some(ms) = interrupt_ms {
         let first = tokio::time::timeout(
@@ -1072,6 +1086,7 @@ async fn demo_credits() -> Result<()> {
                 max_rounds: 3,
                 wallet: w,
                 min_relays_to_spend: 0,
+                hide_sizes: false,
             };
             fetch(
                 &control,

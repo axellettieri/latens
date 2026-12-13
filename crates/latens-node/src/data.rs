@@ -1,6 +1,7 @@
 //! Piano dati: relay iroh e endpoint che passano solo dal relay estratto.
 
 use std::{
+    collections::{HashMap, HashSet},
     net::SocketAddr,
     sync::{Arc, Mutex},
     time::Duration,
@@ -13,7 +14,16 @@ use iroh::{
     protocol::{AcceptError, ProtocolHandler},
     Endpoint, EndpointId, RelayMap, RelayMode, RelayUrl, SecretKey,
 };
-use iroh_blobs::BlobsProtocol;
+use iroh_blobs::{
+    api::Store,
+    format::collection::Collection,
+    hashseq::HashSeq,
+    provider::events::{
+        AbortReason, ConnectMode, EventMask, EventSender, ObserveMode, ProviderMessage,
+        RequestMode, ThrottleMode,
+    },
+    BlobsProtocol, Hash,
+};
 use iroh_relay::server::{RelayConfig, RelayUrls, Server, ServerConfig};
 use tokio::sync::oneshot;
 
@@ -297,12 +307,103 @@ pub struct GatedBlobs {
     done: Arc<Mutex<Option<oneshot::Sender<ServeOutcome>>>>,
 }
 
+/// Dimensione del blocco di trasferimento e del blocco di riempimento: ogni connessione
+/// verso un fornitore trasferisce un multiplo esatto di questa quantità.
+pub const BLOCK_LEN: usize = 4 << 20;
+
+/// Hash del blocco di riempimento standard (4 MiB di zeri), lo stesso per tutti i nodi.
+pub fn padding_hash() -> Hash {
+    static H: std::sync::OnceLock<Hash> = std::sync::OnceLock::new();
+    *H.get_or_init(|| Hash::new(vec![0u8; BLOCK_LEN]))
+}
+
+/// Mette nello store il blocco di riempimento, se non c'è già.
+pub async fn ensure_padding(store: &Store) -> Result<()> {
+    let have = store
+        .remote()
+        .local(padding_hash())
+        .await
+        .map(|l| l.is_complete())
+        .unwrap_or(false);
+    if !have {
+        store.add_bytes(vec![0u8; BLOCK_LEN]).await?;
+    }
+    Ok(())
+}
+
+/// Hash che un fornitore serve per un contenuto: il file stesso oppure, per una cartella,
+/// l'indice, i nomi e i suoi file. Nient'altro del suo store.
+pub async fn allowed_hashes(store: &Store, root: Hash) -> HashSet<Hash> {
+    let mut set = HashSet::from([root]);
+    if let Ok(c) = Collection::load(root, store).await {
+        if let Ok(links) = store.get_bytes(root).await.map(HashSeq::try_from) {
+            if let Ok(links) = links {
+                set.extend(links.iter());
+            }
+        }
+        set.extend(c.iter().map(|(_, h)| *h));
+    }
+    set
+}
+
+/// Riempimento ammesso per connessione: un blocco per arrotondare più un ottavo dei blocchi
+/// reali (la scala a gradini costa al massimo il 12,5%). Oltre, si rifiuta: nessuno può
+/// usare il riempimento per sprecare la banda del fornitore.
+fn padding_allowed(real: usize, pad: usize) -> bool {
+    pad <= 1 + real / 8
+}
+
+/// Filtro delle richieste: solo blob singoli (niente figli di una sequenza di hash), solo
+/// gli hash del contenuto, e il blocco di riempimento entro il limite.
+fn gated_events(allowed: Arc<HashSet<Hash>>) -> EventSender {
+    let mask = EventMask {
+        connected: ConnectMode::None,
+        get: RequestMode::Intercept,
+        get_many: RequestMode::Disabled,
+        push: RequestMode::Disabled,
+        observe: ObserveMode::Disabled,
+        throttle: ThrottleMode::None,
+    };
+    let (sender, mut rx) = EventSender::channel(32, mask);
+    tokio::spawn(async move {
+        // Per connessione: (richieste di dati veri, richieste di riempimento).
+        let mut counts: HashMap<u64, (usize, usize)> = HashMap::new();
+        while let Some(msg) = rx.recv().await {
+            if let ProviderMessage::GetRequestReceived(m) = msg {
+                let r = &m.inner.request;
+                let c = counts.entry(m.inner.connection_id).or_default();
+                let ok = if !r.ranges.is_blob() {
+                    false
+                } else if allowed.contains(&r.hash) {
+                    c.0 += 1;
+                    true
+                } else if r.hash == padding_hash() {
+                    c.1 += 1;
+                    padding_allowed(c.0, c.1)
+                } else {
+                    false
+                };
+                let answer = if ok {
+                    Ok(())
+                } else {
+                    Err(AbortReason::Permission)
+                };
+                m.tx.send(answer).await.ok();
+            }
+        }
+    });
+    sender
+}
+
 impl GatedBlobs {
-    /// Restituisce il gestore, il segnale "A è arrivato" e l'esito finale.
+    /// Restituisce il gestore, il segnale "A è arrivato" e l'esito finale. Serve solo gli
+    /// hash in `allowed` (e il riempimento).
     pub fn new(
-        blobs: BlobsProtocol,
+        store: &Store,
         expected: EndpointId,
+        allowed: Arc<HashSet<Hash>>,
     ) -> (Self, oneshot::Receiver<()>, oneshot::Receiver<ServeOutcome>) {
+        let blobs = BlobsProtocol::new(store, Some(gated_events(allowed)));
         let (ctx, crx) = oneshot::channel();
         let (dtx, drx) = oneshot::channel();
         (
@@ -340,5 +441,91 @@ impl ProtocolHandler for GatedBlobs {
             let _ = tx.send(outcome);
         }
         res
+    }
+}
+
+#[cfg(test)]
+mod gate_tests {
+    use super::*;
+    use iroh::{protocol::Router, EndpointAddr, TransportAddr};
+    use iroh_blobs::{
+        protocol::{ChunkRanges, GetRequest},
+        store::mem::MemStore,
+    };
+
+    /// Il fornitore serve solo gli hash ammessi e il riempimento entro il limite.
+    #[tokio::test]
+    async fn il_fornitore_serve_solo_il_contenuto_richiesto() {
+        let (relay, url) =
+            spawn_relay("127.0.0.1:0".parse().unwrap(), None, RelayLimits::default())
+                .await
+                .unwrap();
+        let provider_store = MemStore::new();
+        let ammesso = provider_store
+            .add_bytes(vec![1u8; 1000])
+            .await
+            .unwrap()
+            .hash;
+        let segreto = provider_store
+            .add_bytes(vec![2u8; 1000])
+            .await
+            .unwrap()
+            .hash;
+        ensure_padding(&provider_store).await.unwrap();
+
+        let a_secret = new_secret();
+        let b = relay_only_endpoint(new_secret(), url.clone(), vec![iroh_blobs::ALPN.to_vec()])
+            .await
+            .unwrap();
+        let b_id = b.id();
+        let (gate, _c, _d) = GatedBlobs::new(
+            &provider_store,
+            a_secret.public(),
+            Arc::new(HashSet::from([ammesso])),
+        );
+        let _router = Router::builder(b).accept(iroh_blobs::ALPN, gate).spawn();
+
+        let a = relay_only_endpoint(a_secret, url.clone(), vec![])
+            .await
+            .unwrap();
+        let addr = EndpointAddr::from_parts(b_id, [TransportAddr::Relay(dial_url(&url))]);
+        let conn = a.connect(addr, iroh_blobs::ALPN).await.unwrap();
+        let mine = MemStore::new();
+        let get = |h: Hash| GetRequest::blob_ranges(h, ChunkRanges::all());
+
+        assert!(mine
+            .remote()
+            .execute_get(conn.clone(), get(ammesso))
+            .await
+            .is_ok());
+        assert!(mine
+            .remote()
+            .execute_get(conn.clone(), get(segreto))
+            .await
+            .is_err());
+        // 1 blocco reale: ammessi 1 + 1/8 = 1 riempimento, il secondo viene rifiutato.
+        let conn = a
+            .connect(
+                EndpointAddr::from_parts(b_id, [TransportAddr::Relay(dial_url(&url))]),
+                iroh_blobs::ALPN,
+            )
+            .await
+            .unwrap_or(conn);
+        let pad = MemStore::new();
+        let r1 = pad
+            .remote()
+            .execute_get(conn.clone(), get(padding_hash()))
+            .await;
+        let pad2 = MemStore::new();
+        let r2 = pad2
+            .remote()
+            .execute_get(conn.clone(), get(padding_hash()))
+            .await;
+        assert!(r1.is_ok(), "{r1:?}");
+        assert!(
+            r2.is_err(),
+            "il secondo riempimento doveva essere rifiutato"
+        );
+        relay.shutdown().await;
     }
 }

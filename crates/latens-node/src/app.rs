@@ -930,9 +930,9 @@ impl App {
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
         };
-        let (max_sources, folder) = {
+        let (max_sources, folder, hide_sizes) = {
             let c = self.config.lock().unwrap();
-            (c.max_sources, c.download_folder.clone())
+            (c.max_sources, c.download_folder.clone(), c.hide_sizes)
         };
         let relays = self.relays.clone();
         let progress = self.set_state(hash, DlState::Cerca, None);
@@ -941,6 +941,7 @@ impl App {
             max_rounds: 5,
             wallet: Some(self.wallet.clone()),
             min_relays_to_spend: latens::credits::MIN_RELAYS_TO_SPEND,
+            hide_sizes,
         };
         let result: Result<PathBuf> = async {
             anyhow::ensure!(
