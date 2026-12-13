@@ -440,11 +440,17 @@ impl VeilidControl {
             let _ = api
                 .wait_for_attachment_condition(Some(ready), Some(Duration::from_secs(20)))
                 .await;
-        } else {
-            if let Err(e) = api
-                .wait_for_attachment_condition(Some(ready), Some(Duration::from_secs(120)))
-                .await
-            {
+        } else if let Err(e) = api
+            .wait_for_attachment_condition(Some(ready), Some(Duration::from_secs(120)))
+            .await
+        {
+            if private {
+                // Rete privata appena nata: i nodi arrivano insieme e si convalidano a
+                // vicenda; ci vuole più di due minuti. Si resta accesi, si completerà.
+                println!(
+                    "rete privata non ancora pronta dopo 120 s: resto acceso, le operazioni ritentano"
+                );
+            } else {
                 api.shutdown().await;
                 bail!("rete Veilid non pronta entro 120 s: {e}");
             }
