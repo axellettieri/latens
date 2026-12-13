@@ -265,15 +265,25 @@ async fn main() -> Result<()> {
                     }
                 }
                 if let Some(t) = control.traffic().filter(|t| t.seconds > 0) {
-                    let day = 86_400.0 / t.seconds as f64;
+                    // La stima giornaliera solo dopo 10 minuti: all'avvio Veilid riempie la sua
+                    // tabella e il traffico dei primi secondi, moltiplicato per un giorno,
+                    // darebbe numeri senza senso.
+                    let stima = if t.seconds >= 600 {
+                        let day = 86_400.0 / t.seconds as f64;
+                        format!(
+                            " (≈ {:.0} MB al giorno)",
+                            (t.total_down + t.total_up) as f64 / 1e6 * day
+                        )
+                    } else {
+                        String::new()
+                    };
                     println!(
-                        "traffico Veilid: {:.1}/{:.1} KB/s adesso, {:.1} MB scaricati / {:.1} MB inviati in {} min (≈ {:.0} MB al giorno), {} nodi",
+                        "traffico Veilid: {:.1}/{:.1} KB/s adesso, {:.1} MB scaricati / {:.1} MB inviati in {} min{stima}, {} nodi",
                         t.bps_down as f64 / 1e3,
                         t.bps_up as f64 / 1e3,
                         t.total_down as f64 / 1e6,
                         t.total_up as f64 / 1e6,
                         t.seconds / 60,
-                        (t.total_down + t.total_up) as f64 / 1e6 * day,
                         t.peers
                     );
                 }

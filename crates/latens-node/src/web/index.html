@@ -170,7 +170,7 @@ function byteStr(b) {
 }
 function traffico(t) {
   const now = "adesso ↓ " + byteStr(t.bps_down) + "/s ↑ " + byteStr(t.bps_up) + "/s, " + t.peers + " nodi";
-  if (t.seconds < 60) return now;
+  if (t.seconds < 600) return now;  // la stima al giorno solo dopo 10 minuti: all'avvio c'è un picco
   const day = 86400 / t.seconds;
   return now + "; dall'avvio ↓ " + byteStr(t.total_down) + " ↑ " + byteStr(t.total_up) +
     " (≈ " + byteStr((t.total_down + t.total_up) * day) + " al giorno)";
