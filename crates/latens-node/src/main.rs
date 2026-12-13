@@ -23,9 +23,9 @@ use latens_node::{
     about = "Latens: file sharing P2P difficile da monitorare"
 )]
 struct Cli {
-    /// Lingua dei messaggi (it, en, es, fr, de, pt, nl, pl, ru, uk, ja, zh); predefinita: quella del sistema
+    /// Lingua dei messaggi (en, it, es, fr, de, pt, nl, pl, ru, uk, ja, zh); predefinita: inglese, o LATENS_LANG
     #[arg(long, global = true)]
-    lingua: Option<String>,
+    language: Option<String>,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -34,13 +34,17 @@ struct Cli {
 fn early_language() -> &'static str {
     let args: Vec<String> = std::env::args().collect();
     let requested = args.iter().enumerate().find_map(|(i, a)| {
-        a.strip_prefix("--lingua=").map(str::to_string).or_else(|| {
-            (a == "--lingua")
-                .then(|| args.get(i + 1).cloned())
-                .flatten()
-        })
+        a.strip_prefix("--language=")
+            .map(str::to_string)
+            .or_else(|| {
+                (a == "--language")
+                    .then(|| args.get(i + 1).cloned())
+                    .flatten()
+            })
     });
-    latens_node::i18n::set_language(requested.as_deref())
+    // La riga di comando è in inglese, salvo --language o LATENS_LANG.
+    let env = std::env::var("LATENS_LANG").ok();
+    latens_node::i18n::set_language(requested.or(env).as_deref().or(Some("en")))
 }
 
 /// Testi di aiuto: chiave per il comando principale, i sottocomandi e le opzioni.
@@ -268,7 +272,9 @@ async fn main() -> Result<()> {
     early_language();
     let matches = translate_help(<Cli as clap::CommandFactory>::command()).get_matches();
     let cli = <Cli as clap::FromArgMatches>::from_arg_matches(&matches)?;
-    latens_node::i18n::set_language(cli.lingua.as_deref());
+    if cli.language.is_some() {
+        latens_node::i18n::set_language(cli.language.as_deref());
+    }
     match cli.cmd {
         Cmd::Relay {
             bind,
