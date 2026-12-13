@@ -18,6 +18,9 @@ pub const DIRECTORY_VERSION: u8 = 2;
 /// Caselle del record della directory.
 pub const DIRECTORY_SLOTS: u16 = 64;
 
+/// Record al massimo della directory (catena di shard): fino a 1024 relay.
+pub const DIRECTORY_SHARDS: u16 = 16;
+
 /// Un annuncio più vecchio di così è scaduto.
 pub const ANNOUNCE_MAX_AGE_SECS: u64 = 30 * 60;
 

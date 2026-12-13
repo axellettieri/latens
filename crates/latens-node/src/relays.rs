@@ -14,7 +14,7 @@ use ed25519_dalek::{Signer, SigningKey, Verifier, VerifyingKey};
 use latens::{
     directory::{
         canonical, directory_keys, normalize_relays, ProbeCall, ProbeReply, RelayAnnounce,
-        ANNOUNCE_MAX_AGE_SECS, DIRECTORY_SLOTS, DIRECTORY_VERSION, MAX_RELAYS,
+        ANNOUNCE_MAX_AGE_SECS, DIRECTORY_SHARDS, DIRECTORY_SLOTS, DIRECTORY_VERSION, MAX_RELAYS,
     },
     pow::{find_id_pow, id_pow_ok, ID_POW_BITS},
     proto::{decode, encode, open, seal, Bytes32},
@@ -24,6 +24,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use crate::{
     control::{Control, IncomingCall},
     credits::{Issuer, PendingTokens, Verifier as TokenVerifier, Wallet},
+    shards::{pick_slot, read_chain, shard_seed},
 };
 
 fn now() -> u64 {
@@ -127,15 +128,19 @@ fn read_announce(seal_key: &Bytes32, data: &[u8], t: u64) -> Option<RelayAnnounc
 /// Annunci validi presenti nella directory: uno per URL (il più recente).
 pub async fn read_directory(control: &Control) -> Result<Vec<RelayAnnounce>> {
     let keys = directory_keys();
-    let slots = control
-        .read_slots(&keys.owner_seed, DIRECTORY_SLOTS)
-        .await?;
     let t = now();
+    let chain = read_chain(
+        control,
+        &keys.owner_seed,
+        DIRECTORY_SLOTS,
+        DIRECTORY_SHARDS,
+        |d| read_announce(&keys.seal_key, d, t),
+    )
+    .await?;
     let mut by_url: HashMap<String, RelayAnnounce> = HashMap::new();
-    for a in slots
-        .iter()
-        .flatten()
-        .filter_map(|d| read_announce(&keys.seal_key, d, t))
+    for a in chain
+        .into_iter()
+        .flat_map(|s| s.slots.into_iter().flatten())
     {
         let url = canonical(&a.url);
         if by_url.get(&url).is_none_or(|old| old.created < a.created) {
@@ -168,35 +173,27 @@ pub async fn announce(
     };
     a.signature = identity.sign(&a.signing_bytes());
     let keys = directory_keys();
-    let slots = control
-        .read_slots(&keys.owner_seed, DIRECTORY_SLOTS)
-        .await?;
     let t = now();
-    let (mut mine, mut free, mut oldest) = (None, None, None::<(u64, usize)>);
-    for (i, slot) in slots.iter().enumerate() {
-        match slot
-            .as_deref()
-            .and_then(|d| read_announce(&keys.seal_key, d, t))
-        {
-            None => {
-                free.get_or_insert(i);
-            }
-            Some(old) => {
-                if old.node == a.node {
-                    mine.get_or_insert(i);
-                }
-                if oldest.is_none_or(|(c, _)| old.created < c) {
-                    oldest = Some((old.created, i));
-                }
-            }
-        }
-    }
-    let idx = mine.or(free).or(oldest.map(|(_, i)| i)).unwrap_or(0);
+    let chain = read_chain(
+        control,
+        &keys.owner_seed,
+        DIRECTORY_SLOTS,
+        DIRECTORY_SHARDS,
+        |d| read_announce(&keys.seal_key, d, t),
+    )
+    .await?;
+    let (shard, idx) = pick_slot(
+        &chain,
+        DIRECTORY_SLOTS,
+        DIRECTORY_SHARDS,
+        |old| old.node == a.node,
+        |old| old.created,
+    );
     control
         .write_slot(
-            &keys.owner_seed,
+            &shard_seed(&keys.owner_seed, shard),
             DIRECTORY_SLOTS,
-            idx as u16,
+            idx,
             seal(&keys.seal_key, &encode(&a), random24()),
         )
         .await

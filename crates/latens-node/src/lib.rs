@@ -11,5 +11,6 @@ pub mod data;
 pub mod load;
 pub mod relays;
 pub mod session;
+pub mod shards;
 pub mod upnp;
 pub mod web;
