@@ -11,12 +11,23 @@ import threading
 import time
 
 
+def presa(tipo, porta):
+    """Socket doppio IPv6+IPv4; se il sistema non ha IPv6, solo IPv4."""
+    try:
+        s = socket.socket(socket.AF_INET6, tipo)
+        s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+        indirizzo = "::"
+    except OSError:
+        s = socket.socket(socket.AF_INET, tipo)
+        indirizzo = "0.0.0.0"
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind((indirizzo, porta))
+    return s
+
+
 def ascolta(porta, secondi):
     def tcp():
-        s = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
-        s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
-        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        s.bind(("::", porta))
+        s = presa(socket.SOCK_STREAM, porta)
         s.listen(16)
         while True:
             c, a = s.accept()
@@ -25,9 +36,7 @@ def ascolta(porta, secondi):
             c.close()
 
     def udp():
-        s = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
-        s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
-        s.bind(("::", porta))
+        s = presa(socket.SOCK_DGRAM, porta)
         while True:
             d, a = s.recvfrom(2048)
             print(f"UDP da {a[0]}", flush=True)
