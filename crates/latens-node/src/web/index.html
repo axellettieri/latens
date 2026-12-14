@@ -101,6 +101,12 @@ label.check { display: flex; gap: .5em; align-items: baseline; } label.check inp
   </section>
 
   <section id="condivisi">
+    <div class="panel" id="review" hidden>
+      <h2 data-i18n="gui.review.title"></h2>
+      <div id="review-names"></div>
+      <div id="review-packs"></div>
+      <p class="hint" id="review-info"></p>
+    </div>
     <div class="panel">
       <h2 data-i18n="gui.sf.title"></h2>
       <p class="hint" style="margin:0 0 8px" data-i18n="gui.sf.hint"></p>
@@ -342,6 +348,7 @@ async function refresh() {
   try {
     const [st, dls, shares, folders, privates, sfolders] = await Promise.all([api("/status"), api("/downloads"), api("/shares"), api("/folders"), api("/private"), api("/shared-folders")]);
 
+    renderReview(await api("/review"));
     const sfb = $("#sfolders tbody");
     sfb.innerHTML = sfolders.length ? "" : `<tr><td colspan="4" class="empty">${esc(T("gui.sf.none"))}</td></tr>`;
     for (const f of sfolders) sfb.insertAdjacentHTML("beforeend", `<tr${f.exists ? "" : ' class="bad"'}><td>${esc(f.path)}${f.exists ? "" : ` <span class="tag sospetto">${esc(T("gui.sf.missing"))}</span>`}</td><td class="num">${f.files}</td><td class="num">${mib(f.size)}</td><td class="num"><button class="small" title="${esc(T("gui.sf.remove_title"))}" aria-label="${esc(T("gui.sf.remove_title"))}" data-unshare="${esc(f.path)}">✕</button></td></tr>`);
@@ -442,6 +449,27 @@ async function refresh() {
   }
 }
 let lastSharesHtml = null;
+let lastReview = null;
+const nameBytes = (v) => new TextEncoder().encode(v.normalize("NFC").trim()).length;
+function renderReview(rv) {
+  const key = JSON.stringify(rv);
+  const box = $("#review");
+  // Non si ridisegna mentre l'utente sta scrivendo in un campo del riquadro.
+  if (key === lastReview || box.contains(document.activeElement)) return;
+  lastReview = key;
+  box.hidden = !rv.names.length && !rv.packs.length;
+  $("#review-names").innerHTML = rv.names.length ? `<p class="hint" style="margin:0 0 8px">${esc(T("gui.review.names_hint"))}</p><table><tbody>${rv.names.map((n) => `<tr><td><div class="row"><input type="text" data-rname="${n.hash}" value="${esc(n.announced)}"><span class="muted" data-rcount style="white-space:nowrap"></span><button class="small" data-rsave="${n.hash}">${esc(T("gui.review.save"))}</button></div><div class="muted" style="font-size:12px">${esc(T("gui.review.original", n.original))}</div><div class="hash">${esc(n.path)}</div></td></tr>`).join("")}</tbody></table>` : "";
+  $("#review-packs").innerHTML = rv.packs.length ? `<p class="hint" style="margin:12px 0 8px">${esc(T("gui.review.packs_hint"))}</p><table><tbody>${rv.packs.map((p) => `<tr><td>${esc(p.path)}<div class="muted" style="font-size:12px">${esc(T("gui.review.pack_v", p.files, mib(p.size)))}</div></td><td><div class="actions"><button class="small" data-rpub="${esc(p.path)}">${esc(T("gui.review.publish"))}</button><button class="small" data-rign="${esc(p.path)}">${esc(T("gui.review.ignore"))}</button></div></td></tr>`).join("")}</tbody></table>` : "";
+  box.querySelectorAll("[data-rname]").forEach((inp) => {
+    const tr = inp.closest(".row"), count = tr.querySelector("[data-rcount]"), btn = tr.querySelector("[data-rsave]");
+    const upd = () => { const n = nameBytes(inp.value); count.textContent = `${n} / ${rv.max_bytes}`; count.style.color = n > rv.max_bytes ? "var(--bad)" : ""; btn.disabled = !n || n > rv.max_bytes; };
+    inp.oninput = upd; upd();
+  });
+  const done = (p) => p.then(() => { lastReview = null; $("#review-info").textContent = ""; refresh(); }).catch((e) => { $("#review-info").textContent = T("gui.error", e.message); });
+  box.querySelectorAll("[data-rsave]").forEach((b) => b.onclick = () => { b.disabled = true; done(post("/review/name", { hash: b.dataset.rsave, name: box.querySelector(`[data-rname="${b.dataset.rsave}"]`).value })); });
+  box.querySelectorAll("[data-rpub]").forEach((b) => b.onclick = () => { b.disabled = true; done(post("/folders", { path: b.dataset.rpub })); });
+  box.querySelectorAll("[data-rign]").forEach((b) => b.onclick = () => { b.disabled = true; done(post("/review/ignore", { path: b.dataset.rign })); });
+}
 function ago(now, t) { if (!t) return "—"; const m = Math.max(0, Math.round((now - t) / 60)); return T("gui.st.minutes_ago", m); }
 function catalogLine(st) {
   const c = st.catalog;

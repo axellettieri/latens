@@ -2,6 +2,7 @@
 //! fa da relay se può, e si comanda dall'interfaccia web su localhost.
 
 pub mod feed_sync;
+pub mod review;
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -297,6 +298,8 @@ pub struct App {
     pub catalog_db: Mutex<crate::catalog_db::CatalogDb>,
     /// Il nostro registro nel catalogo locale.
     feed: Mutex<feed_sync::LocalFeed>,
+    /// Nomi scelti a mano e proposte ignorate (riquadro "Release da rivedere").
+    review: Mutex<review::ReviewState>,
     /// Stato del catalogo locale per la scheda Stato.
     pub catalog_status: Mutex<feed_sync::CatalogStatus>,
 }
@@ -350,6 +353,7 @@ impl App {
                 &data_dir_for_private.join(feed_sync::CATALOG_DB_FILE),
             )?),
             feed: Mutex::new(feed_sync::LocalFeed::load(&data_dir_for_private)),
+            review: Mutex::new(review::ReviewState::load(&data_dir_for_private)),
             catalog_status: Mutex::new(Default::default()),
             scan_lock: tokio::sync::Mutex::new(()),
         });
@@ -1038,6 +1042,10 @@ impl App {
         for f in &folders {
             collect_files(f, &mut files, 0);
         }
+        // I file di una cartella pubblicata come release unica non si condividono anche uno
+        // per uno.
+        let published = self.config.lock().unwrap().published_folders.clone();
+        files.retain(|(p, _, _)| !published.iter().any(|f| p.starts_with(f)));
         // File spariti, spostati o di cartelle tolte: fuori dall'elenco. Le voci si ritirano
         // dopo, quando nessun altro file ha lo stesso contenuto.
         {

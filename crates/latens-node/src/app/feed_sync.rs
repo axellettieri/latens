@@ -108,7 +108,9 @@ impl App {
             .filter_map(|(h, p)| {
                 let kind = p.announced.as_ref()?;
                 let (size, name) = p.meta.clone()?;
-                Some((h.to_hex().to_string(), (kind_code(kind), size, name)))
+                let hex = h.to_hex().to_string();
+                let name = self.announced_name(&hex, &name);
+                Some((hex, (kind_code(kind), size, name)))
             })
             .collect();
         let mut feed = self.feed.lock().unwrap().clone();

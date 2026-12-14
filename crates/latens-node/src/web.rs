@@ -59,6 +59,9 @@ pub async fn serve(app: Arc<App>) -> Result<String> {
         .route("/private", get(private_list).post(add_private))
         .route("/private/remove", post(remove_private))
         .route("/shares/rescan", post(rescan))
+        .route("/review", get(review))
+        .route("/review/name", post(review_name))
+        .route("/review/ignore", post(review_ignore))
         .route("/config", get(get_config).post(set_config))
         .route("/i18n", get(i18n))
         .route("/pick", get(pick_available).post(pick))
@@ -516,6 +519,35 @@ async fn remove_private(
 
 async fn shares(State(ctx): State<Ctx>) -> Json<Vec<crate::app::ShareInfo>> {
     Json(ctx.app.shares.lock().unwrap().values().cloned().collect())
+}
+
+async fn review(State(ctx): State<Ctx>) -> Json<crate::app::review::ReviewView> {
+    Json(ctx.app.review_view())
+}
+
+#[derive(Deserialize)]
+struct ReviewName {
+    hash: String,
+    name: String,
+}
+
+async fn review_name(
+    State(ctx): State<Ctx>,
+    Json(b): Json<ReviewName>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let hash: Hash = b.hash.parse().map_err(err)?;
+    ctx.app
+        .set_release_name(&hash.to_hex().to_string(), &b.name)
+        .map_err(err)?;
+    Ok(StatusCode::OK)
+}
+
+async fn review_ignore(
+    State(ctx): State<Ctx>,
+    Json(b): Json<PathBody>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    ctx.app.ignore_pack(b.path.trim().into()).map_err(err)?;
+    Ok(StatusCode::OK)
 }
 
 async fn rescan(State(ctx): State<Ctx>) -> StatusCode {
