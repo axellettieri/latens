@@ -110,7 +110,36 @@ pub fn normalize_keywords(text: &str) -> Vec<String> {
         "fra", "e", "ed", "the", "of", "and", "an", "to", "a",
     ];
     const TECH: &[&str] = &[
-        "mkv", "mp4", "avi", "mp3", "flac", "zip", "rar", "7z", "pdf", "epub", "iso", "bin",
+        "mkv", "mp4", "avi", "mp3", "flac", "zip", "rar", "7z", "pdf", "epub", "iso", "bin", "m4a",
+        "wav", "ogg", "opus", "aac", "wma", "mov", "webm", "wmv", "jpg", "jpeg", "png", "gif",
+        "txt", "nfo", "doc", "docx", "tar", "gz", "xz", "img",
+    ];
+    // Parole che compaiono in migliaia di titoli e non aiutano a cercare: riempirebbero le
+    // stesse caselle del catalogo, che si scavalcherebbero a vicenda.
+    const COMMON: &[&str] = &[
+        "feat",
+        "ft",
+        "featuring",
+        "remix",
+        "mix",
+        "edit",
+        "version",
+        "remastered",
+        "remaster",
+        "live",
+        "original",
+        "radio",
+        "official",
+        "audio",
+        "video",
+        "lyrics",
+        "hd",
+        "hq",
+        "cd",
+        "disc",
+        "track",
+        "part",
+        "vol",
     ];
     let mut out: Vec<String> = Vec::new();
     for word in text.split(|c: char| !c.is_alphanumeric()) {
@@ -119,7 +148,14 @@ pub fn normalize_keywords(text: &str) -> Vec<String> {
             .flat_map(fold_char)
             .collect::<String>()
             .to_lowercase();
-        if w.chars().count() < 2 || STOP.contains(&w.as_str()) || TECH.contains(&w.as_str()) {
+        // Numeri brevi (numeri di traccia "01", "12"): uno per ogni album, nessun aiuto a cercare.
+        let short_number = w.len() < 3 && w.chars().all(|c| c.is_ascii_digit());
+        if w.chars().count() < 2
+            || short_number
+            || STOP.contains(&w.as_str())
+            || TECH.contains(&w.as_str())
+            || COMMON.contains(&w.as_str())
+        {
             continue;
         }
         if !out.contains(&w) {
@@ -151,6 +187,10 @@ mod tests {
 
     #[test]
     fn parole_chiave_da_nome_file() {
+        assert_eq!(
+            normalize_keywords("01 - Artista feat. Altro - Canzone (Radio Edit).m4a"),
+            vec!["artista", "altro", "canzone"]
+        );
         let k = normalize_keywords("La.Città.Incantata.2001.1080p.ITA-ENG.mkv");
         assert_eq!(k, vec!["citta", "incantata", "2001", "1080p", "ita", "eng"]);
     }

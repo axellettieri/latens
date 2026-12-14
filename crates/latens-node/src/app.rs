@@ -41,7 +41,7 @@ const RESCAN_EVERY: Duration = Duration::from_secs(10 * 60);
 const REANNOUNCE_EVERY: Duration = Duration::from_secs(latens::catalog::REANNOUNCE_SECS);
 /// Annunci nel catalogo in corso contemporaneamente: con migliaia di file condivisi non si
 /// inonda la rete dei messaggi.
-static ANNOUNCE_LIMIT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+static ANNOUNCE_LIMIT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
 /// File con gli hash già calcolati dei file condivisi: al riavvio si ricalcola solo ciò che è
 /// cambiato (dimensione o data di modifica diverse).
@@ -202,6 +202,9 @@ struct Provided {
 pub struct Announced {
     pub hash: String,
     pub name: String,
+    /// Caselle del catalogo in cui sta la voce, per ripubblicarla senza rileggere tutto.
+    #[serde(default)]
+    pub hints: catalog::SlotHints,
 }
 
 /// Una cartella dei cui file si condivide ciascuno come voce a sé.
@@ -269,6 +272,9 @@ pub struct App {
     announced: Mutex<Vec<Announced>>,
     /// Contenuti il cui ultimo annuncio nel catalogo è riuscito.
     pub announced_ok: Mutex<std::collections::HashSet<Hash>>,
+    /// L'elenco delle voci annunciate è cambiato e va salvato (lo si salva a ogni scansione e
+    /// alla chiusura, non a ogni file: con migliaia di file sarebbero troppe scritture).
+    announced_dirty: std::sync::atomic::AtomicBool,
     /// Una scansione delle condivisioni alla volta.
     scan_lock: tokio::sync::Mutex<()>,
 }
@@ -316,6 +322,7 @@ impl App {
             publishers: Mutex::new(HashMap::new()),
             announced: Mutex::new(load_announced(&data_dir_for_private)),
             announced_ok: Mutex::new(Default::default()),
+            announced_dirty: Default::default(),
             scan_lock: tokio::sync::Mutex::new(()),
         });
 
@@ -613,6 +620,7 @@ impl App {
         self.scan_shares().await;
         self.scan_folders().await;
         self.withdraw_stale().await;
+        self.save_announced_if_dirty();
     }
 
     /// Ritira le voci annunciate che non corrispondono più a un contenuto servito.
@@ -647,7 +655,7 @@ impl App {
         let Some(hash) = unhex32(&a.hash) else {
             return true;
         };
-        catalog::withdraw(control, &self.identity, hash, &a.name, &[])
+        catalog::withdraw_hinted(control, &self.identity, hash, &a.name, &[], &a.hints)
             .await
             .is_ok()
     }
@@ -661,14 +669,53 @@ impl App {
         list.push(Announced {
             hash,
             name: name.to_string(),
+            hints: Default::default(),
         });
-        save_announced(&self.data_dir, &list);
+        self.mark_announced_dirty();
+    }
+
+    fn mark_announced_dirty(&self) {
+        self.announced_dirty
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn save_announced_if_dirty(&self) {
+        if self
+            .announced_dirty
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
+            save_announced(&self.data_dir, &self.announced.lock().unwrap());
+        }
+    }
+
+    fn hints_for(&self, hash: &str) -> catalog::SlotHints {
+        self.announced
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|a| a.hash == hash)
+            .map(|a| a.hints.clone())
+            .unwrap_or_default()
+    }
+
+    fn set_hints(&self, hash: &str, hints: catalog::SlotHints) {
+        if let Some(a) = self
+            .announced
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .find(|a| a.hash == hash)
+        {
+            if a.hints != hints {
+                a.hints = hints;
+                self.mark_announced_dirty();
+            }
+        }
     }
 
     fn forget_announced(&self, hash: &str) {
-        let mut list = self.announced.lock().unwrap();
-        list.retain(|a| a.hash != hash);
-        save_announced(&self.data_dir, &list);
+        self.announced.lock().unwrap().retain(|a| a.hash != hash);
+        self.mark_announced_dirty();
     }
 
     /// Chiusura ordinata: ritira dal catalogo tutte le nostre voci, perché da spenti non
@@ -680,9 +727,12 @@ impl App {
         let all = self.announced.lock().unwrap().clone();
         // In parallelo: con molti file il tempo a disposizione è poco.
         let mut jobs = tokio::task::JoinSet::new();
+        // Molte voci in parallelo, ma non migliaia insieme.
+        let limit = Arc::new(tokio::sync::Semaphore::new(16));
         for a in all {
-            let (me, control) = (self.clone(), control.clone());
+            let (me, control, limit) = (self.clone(), control.clone(), limit.clone());
             jobs.spawn(async move {
+                let _permit = limit.acquire().await;
                 if me.withdraw_one(&control, &a).await {
                     me.forget_announced(&a.hash);
                 }
@@ -692,6 +742,7 @@ impl App {
             while jobs.join_next().await.is_some() {}
         })
         .await;
+        self.save_announced_if_dirty();
     }
 
     /// Cartelle condivise file per file, con quanti file contengono.
@@ -1165,7 +1216,9 @@ impl App {
             me.remember_announced(hash, &name);
             loop {
                 let permit = ANNOUNCE_LIMIT.acquire().await;
-                let published = catalog::publish_kind(
+                let hex = hash.to_hex().to_string();
+                let hints = me.hints_for(&hex);
+                let published = catalog::publish_hinted(
                     &control,
                     &identity,
                     *hash.as_bytes(),
@@ -1173,8 +1226,15 @@ impl App {
                     size,
                     &name,
                     &[],
+                    &hints,
                 )
-                .await;
+                .await
+                .map(|(n, used)| {
+                    if n > 0 {
+                        me.set_hints(&hex, used);
+                    }
+                    n
+                });
                 drop(permit);
                 let (state, ok) = match published {
                     Ok(0) => (

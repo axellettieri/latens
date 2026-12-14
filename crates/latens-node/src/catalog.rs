@@ -95,13 +95,48 @@ pub async fn withdraw(
     name: &str,
     extra_keywords: &[String],
 ) -> Result<usize> {
+    withdraw_hinted(
+        control,
+        identity,
+        hash,
+        name,
+        extra_keywords,
+        &SlotHints::new(),
+    )
+    .await
+}
+
+/// Come [`withdraw`], ma dove sappiamo in quale casella sta la voce svuota direttamente
+/// quella (dopo aver controllato che sia ancora nostra).
+pub async fn withdraw_hinted(
+    control: &Control,
+    identity: &Identity,
+    hash: Bytes32,
+    name: &str,
+    extra_keywords: &[String],
+    hints: &SlotHints,
+) -> Result<usize> {
     let publisher = identity.public();
     let mut jobs = tokio::task::JoinSet::new();
     for kw in entry_keywords(name, extra_keywords) {
         let control = control.clone();
+        let hint = hints.get(&kw).copied();
         jobs.spawn(async move {
             let keys = keyword_keys(&kw);
             let t = now();
+            if let Some((shard, idx)) = hint {
+                let seed = shard_seed(&keys.owner_seed, shard);
+                let current = control.read_slot(&seed, CATALOG_SLOTS, idx).await?;
+                if current
+                    .and_then(|d| read_entry(&keys.seal_key, &d, t))
+                    .is_some_and(|e| e.hash == hash && e.publisher == publisher)
+                {
+                    control
+                        .write_slot(&seed, CATALOG_SLOTS, idx, EMPTY_SLOT.to_vec())
+                        .await?;
+                    return anyhow::Ok(1);
+                }
+            }
             let chain = read_chain(
                 &control,
                 &keys.owner_seed,
@@ -179,9 +214,40 @@ pub async fn publish_kind(
     name: &str,
     extra_keywords: &[String],
 ) -> Result<usize> {
+    publish_hinted(
+        control,
+        identity,
+        hash,
+        kind,
+        size,
+        name,
+        extra_keywords,
+        &SlotHints::new(),
+    )
+    .await
+    .map(|(n, _)| n)
+}
+
+/// Dove abbiamo scritto la voce di un contenuto, per parola chiave: (pezzo, casella).
+pub type SlotHints = std::collections::HashMap<String, (u16, u16)>;
+
+/// Come [`publish_kind`], ma per ripubblicare: se sappiamo già in quale casella sta la nostra
+/// voce, controlla e riscrive solo quella invece di rileggere tutta la parola chiave. Rilegge
+/// tutto solo se la casella è stata presa da un altro. Restituisce le caselle usate.
+#[allow(clippy::too_many_arguments)]
+pub async fn publish_hinted(
+    control: &Control,
+    identity: &Identity,
+    hash: Bytes32,
+    kind: ContentKind,
+    size: u64,
+    name: &str,
+    extra_keywords: &[String],
+    hints: &SlotHints,
+) -> Result<(usize, SlotHints)> {
     let keywords = entry_keywords(name, extra_keywords);
     if keywords.is_empty() {
-        return Ok(0);
+        return Ok((0, SlotHints::new()));
     }
 
     let mut entry = CatalogEntry {
@@ -202,9 +268,30 @@ pub async fn publish_kind(
     let mut jobs = tokio::task::JoinSet::new();
     for kw in keywords {
         let (control, plain, publisher) = (control.clone(), plain.clone(), entry.publisher);
+        let hint = hints.get(&kw).copied();
         jobs.spawn(async move {
             let keys = keyword_keys(&kw);
             let t = now();
+            // Casella nota: se è ancora nostra (o vuota, o scaduta) la riscriviamo e basta.
+            if let Some((shard, idx)) = hint {
+                let seed = shard_seed(&keys.owner_seed, shard);
+                let current = control.read_slot(&seed, CATALOG_SLOTS, idx).await?;
+                let usable = match current.and_then(|d| read_entry(&keys.seal_key, &d, t)) {
+                    None => true,
+                    Some(e) => e.hash == hash && e.publisher == publisher,
+                };
+                if usable {
+                    control
+                        .write_slot(
+                            &seed,
+                            CATALOG_SLOTS,
+                            idx,
+                            seal(&keys.seal_key, &plain, random24()),
+                        )
+                        .await?;
+                    return anyhow::Ok((kw, (shard, idx)));
+                }
+            }
             let chain = read_chain(
                 &control,
                 &keys.owner_seed,
@@ -229,21 +316,23 @@ pub async fn publish_kind(
                     seal(&keys.seal_key, &plain, random24()),
                 )
                 .await?;
-            anyhow::Ok(())
+            anyhow::Ok((kw, (shard, idx)))
         });
     }
-    let mut ok = 0;
+    let mut used = SlotHints::new();
     let mut last_err = None;
     while let Some(res) = jobs.join_next().await {
         match res {
-            Ok(Ok(())) => ok += 1,
+            Ok(Ok((kw, at))) => {
+                used.insert(kw, at);
+            }
             Ok(Err(e)) => last_err = Some(e),
             Err(e) => last_err = Some(anyhow::anyhow!("{e}")),
         }
     }
-    match (ok, last_err) {
+    match (used.len(), last_err) {
         (0, Some(e)) => Err(e),
-        (n, _) => Ok(n),
+        (n, _) => Ok((n, used)),
     }
 }
 
@@ -412,6 +501,87 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(search(&c, "prova").await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn ripubblicazione_con_casella_nota() {
+        let c = Control::Mem(MemControl::default());
+        let (a, b) = (ident(), ident());
+        let (n, hints) = publish_hinted(
+            &c,
+            &a,
+            [5; 32],
+            ContentKind::File,
+            1 << 20,
+            "casella nota.bin",
+            &[],
+            &SlotHints::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(n, 2);
+        assert_eq!(hints.len(), 2);
+        // Ripubblicata con le caselle note: stesse caselle, una sola voce trovata.
+        let (_, again) = publish_hinted(
+            &c,
+            &a,
+            [5; 32],
+            ContentKind::File,
+            1 << 20,
+            "casella nota.bin",
+            &[],
+            &hints,
+        )
+        .await
+        .unwrap();
+        assert_eq!(again, hints);
+        assert_eq!(search(&c, "casella nota").await.unwrap().len(), 1);
+        // Un altro scrive nella nostra casella: alla ripubblicazione si sceglie un'altra
+        // casella invece di cancellare la sua voce.
+        let keys = keyword_keys("casella");
+        let (shard, idx) = hints["casella"];
+        let mut other = CatalogEntry {
+            version: CATALOG_VERSION,
+            hash: [6; 32],
+            kind: ContentKind::File,
+            size_mib: 1,
+            name: "casella altro.bin".into(),
+            keywords: vec!["casella".into(), "altro".into()],
+            created: now(),
+            publisher: b.public(),
+            id_pow: b.0.pow,
+            signature: Vec::new(),
+        };
+        other.signature = b.0.sign(&other.signing_bytes());
+        c.write_slot(
+            &shard_seed(&keys.owner_seed, shard),
+            CATALOG_SLOTS,
+            idx,
+            seal(&keys.seal_key, &encode(&other), random24()),
+        )
+        .await
+        .unwrap();
+        let (_, moved) = publish_hinted(
+            &c,
+            &a,
+            [5; 32],
+            ContentKind::File,
+            1 << 20,
+            "casella nota.bin",
+            &[],
+            &hints,
+        )
+        .await
+        .unwrap();
+        assert_ne!(moved["casella"], hints["casella"]);
+        assert_eq!(search(&c, "casella").await.unwrap().len(), 2);
+        // Il ritiro con le caselle note tocca solo le nostre.
+        withdraw_hinted(&c, &a, [5; 32], "casella nota.bin", &[], &moved)
+            .await
+            .unwrap();
+        let left = search(&c, "casella").await.unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].hash, [6; 32]);
     }
 
     #[tokio::test]

@@ -109,6 +109,25 @@ impl Control {
         }
     }
 
+    /// Legge una sola casella di un record condiviso.
+    pub async fn read_slot(
+        &self,
+        owner_seed: &Bytes32,
+        slots: u16,
+        idx: u16,
+    ) -> Result<Option<Vec<u8>>> {
+        match self {
+            Control::Mem(c) => {
+                c.delay().await;
+                Ok(c.read_slots(owner_seed, slots)
+                    .get(idx as usize)
+                    .cloned()
+                    .flatten())
+            }
+            Control::Veilid(c) => c.read_slot(owner_seed, slots, idx).await,
+        }
+    }
+
     /// Scrive una casella di un record condiviso.
     pub async fn write_slot(
         &self,
@@ -688,6 +707,21 @@ impl VeilidControl {
             }
         }
         Ok(out)
+    }
+
+    async fn read_slot(
+        &self,
+        owner_seed: &Bytes32,
+        slots: u16,
+        idx: u16,
+    ) -> Result<Option<Vec<u8>>> {
+        let key = self.open_shared(owner_seed, slots).await?;
+        Ok(self
+            .rc
+            .get_dht_value(key, idx as u32, true)
+            .await
+            .map_err(|e| anyhow!("{e}"))?
+            .map(|v| v.data().to_vec()))
     }
 
     async fn write_slot(
