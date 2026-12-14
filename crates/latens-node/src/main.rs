@@ -30,20 +30,101 @@ struct Cli {
     cmd: Cmd,
 }
 
-/// Alla chiusura la voce sparisce dal catalogo: da spenti non possiamo servirla.
-async fn withdraw_on_exit(
-    control: &latens_node::control::Control,
-    identity: &catalog::Identity,
+/// Mette un contenuto nel catalogo locale replicato (fase 10): un registro di un solo
+/// blocco firmato con l'identità della cartella dati, servito come una release, e la sua
+/// testa nella directory con il segnale di vita. Restituisce la casella della testa.
+async fn announce_in_feed(
+    control: &Control,
+    store: &FsStore,
+    relays: Arc<RelayBook>,
+    identity: &Arc<catalog::Identity>,
     hash: [u8; 32],
+    kind: ContentKind,
+    size: u64,
     name: &str,
-    keywords: &[String],
-) {
-    println!("{}", latens_node::tr!("cli.app.withdrawing"));
-    let _ = tokio::time::timeout(
-        std::time::Duration::from_secs(20),
-        catalog::withdraw(control, identity, hash, name, keywords),
-    )
-    .await;
+) -> Result<Arc<FeedHead>> {
+    use latens_node::feed::{build_blocks, Op};
+    let now = latens_node::app::now_secs();
+    // La sequenza è l'ora: sempre più alta di quella di un avvio precedente.
+    let seq = now;
+    let ops = vec![Op::Add {
+        hash,
+        kind: u8::from(kind == ContentKind::Folder),
+        size,
+        name: name.to_string(),
+    }];
+    let block = build_blocks(identity, seq, None, now, true, ops)?
+        .pop()
+        .context("blocco")?;
+    let bytes = block.encode();
+    let tag = store.add_bytes(bytes.clone()).await?;
+    let provider = Arc::new(Provider {
+        kind: ContentKind::File,
+        control: control.clone(),
+        store: (**store).clone(),
+        relays,
+        hash: tag.hash,
+        size: bytes.len() as u64,
+        slots: UploadSlots::new(4),
+    });
+    tokio::spawn(provider.serve());
+    let fh = Arc::new(FeedHead {
+        seq,
+        block: block.hash(),
+        slot: std::sync::Mutex::new(None),
+    });
+    let (c, id, f) = (control.clone(), identity.clone(), fh.clone());
+    tokio::spawn(async move {
+        loop {
+            match f.publish(&c, &id, true).await {
+                Ok(()) => println!("{}", latens_node::tr!("cli.main.in_catalog")),
+                Err(e) => println!(
+                    "{}",
+                    latens_node::tr!("cli.main.annuncio_nel_catalogo_fallito", format!("{e:#}"))
+                ),
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(
+                latens_node::heads::HEARTBEAT_SECS,
+            ))
+            .await;
+        }
+    });
+    Ok(fh)
+}
+
+/// La testa del registro di un solo blocco di `share` e `publish`.
+struct FeedHead {
+    seq: u64,
+    block: [u8; 32],
+    slot: std::sync::Mutex<Option<(u16, u16)>>,
+}
+
+impl FeedHead {
+    async fn publish(&self, control: &Control, identity: &catalog::Identity, online: bool) -> Result<()> {
+        let now = latens_node::app::now_secs();
+        let head = latens_node::heads::Head::new(
+            identity,
+            self.seq,
+            Some(self.block),
+            Some((self.seq, self.block)),
+            now,
+            online,
+        );
+        let hint = *self.slot.lock().unwrap();
+        let slot = latens_node::heads::publish_head(control, &head, hint, now).await?;
+        *self.slot.lock().unwrap() = Some(slot);
+        Ok(())
+    }
+
+    /// Alla chiusura: segnale "spento", le nostre release risultano subito non scaricabili.
+    async fn offline(&self, control: &Control, identity: &catalog::Identity) {
+        println!("{}", latens_node::tr!("cli.app.withdrawing"));
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            self.publish(control, identity, false),
+        )
+        .await;
+    }
 }
 
 /// Lingua scelta prima di leggere gli argomenti (serve anche per tradurre l'aiuto).
@@ -166,9 +247,6 @@ enum Cmd {
     /// Condivide un file, lo annuncia nel catalogo e serve le richieste finché non si preme Ctrl+C
     Share {
         file: PathBuf,
-        /// Parole chiave aggiuntive oltre a quelle ricavate dal nome del file
-        #[arg(long, value_delimiter = ',')]
-        keywords: Vec<String>,
         #[command(flatten)]
         net: NetOpts,
     },
@@ -193,7 +271,12 @@ enum Cmd {
         #[command(flatten)]
         net: NetOpts,
     },
-    /// Cerca nel catalogo i file che contengono tutte le parole indicate
+    /// Elenca le teste dei registri del catalogo locale presenti nella rete (fase 10)
+    Heads {
+        #[command(flatten)]
+        net: NetOpts,
+    },
+    /// Cerca nel catalogo locale della cartella dati (lo tiene aggiornato un nodo completo, `latens app`) i file che contengono tutte le parole indicate
     Search {
         /// Parole da cercare (anche senza virgolette)
         #[arg(required = true, num_args = 1..)]
@@ -458,7 +541,6 @@ async fn main() -> Result<()> {
         }
         Cmd::Share {
             file,
-            keywords,
             net,
         } => {
             let store = FsStore::load(net.data.join("blobs")).await?;
@@ -483,38 +565,18 @@ async fn main() -> Result<()> {
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_default();
-            // Annuncio nel catalogo ora e poi a intervalli, finché il file resta condiviso.
-            {
-                let (control, hash, name) = (control.clone(), *tag.hash.as_bytes(), name.clone());
-                let (identity, keywords) = (identity.clone(), keywords.clone());
-                tokio::spawn(async move {
-                    loop {
-                        match catalog::publish(&control, &identity, hash, size, &name, &keywords)
-                            .await
-                        {
-                            Ok(n) => println!(
-                                "{}",
-                                latens_node::tr!(
-                                    "cli.main.annunciato_nel_catalogo_sotto_parole",
-                                    n
-                                )
-                            ),
-                            Err(e) => println!(
-                                "{}",
-                                latens_node::tr!(
-                                    "cli.main.annuncio_nel_catalogo_fallito",
-                                    format!("{e:#}")
-                                )
-                            ),
-                        }
-                        tokio::time::sleep(std::time::Duration::from_secs(
-                            latens::catalog::REANNOUNCE_SECS,
-                        ))
-                        .await;
-                    }
-                });
-            }
             let book = relay_book(&net, &control).await?;
+            let fh = announce_in_feed(
+                &control,
+                &store,
+                book.clone(),
+                &identity,
+                *tag.hash.as_bytes(),
+                ContentKind::File,
+                size,
+                &name,
+            )
+            .await?;
             println!(
                 "{}",
                 latens_node::tr!("cli.main.in_ascolto_delle_richieste_ctrl")
@@ -532,7 +594,7 @@ async fn main() -> Result<()> {
                 r = provider.serve() => r?,
                 _ = latens_node::app::shutdown_signal() => {}
             }
-            withdraw_on_exit(&control, &identity, *tag.hash.as_bytes(), &name, &keywords).await;
+            fh.offline(&control, &identity).await;
             control.shutdown().await;
         }
         Cmd::Publish { dir, net } => {
@@ -558,45 +620,18 @@ async fn main() -> Result<()> {
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_else(|| "cartella".into());
-            {
-                let (control, hash, size) = (control.clone(), *built.root.as_bytes(), built.size);
-                let (identity, name) = (identity.clone(), name.clone());
-                tokio::spawn(async move {
-                    loop {
-                        match catalog::publish_kind(
-                            &control,
-                            &identity,
-                            hash,
-                            ContentKind::Folder,
-                            size,
-                            &name,
-                            &[],
-                        )
-                        .await
-                        {
-                            Ok(n) => println!(
-                                "{}",
-                                latens_node::tr!(
-                                    "cli.main.annunciata_nel_catalogo_sotto_parole",
-                                    n
-                                )
-                            ),
-                            Err(e) => println!(
-                                "{}",
-                                latens_node::tr!(
-                                    "cli.main.annuncio_nel_catalogo_fallito",
-                                    format!("{e:#}")
-                                )
-                            ),
-                        }
-                        tokio::time::sleep(std::time::Duration::from_secs(
-                            latens::catalog::REANNOUNCE_SECS,
-                        ))
-                        .await;
-                    }
-                });
-            }
             let book = relay_book(&net, &control).await?;
+            let fh = announce_in_feed(
+                &control,
+                &store,
+                book.clone(),
+                &identity,
+                *built.root.as_bytes(),
+                ContentKind::Folder,
+                built.size,
+                &name,
+            )
+            .await?;
             println!(
                 "{}",
                 latens_node::tr!("cli.main.in_ascolto_delle_richieste_ctrl")
@@ -614,7 +649,7 @@ async fn main() -> Result<()> {
                 r = provider.serve() => r?,
                 _ = latens_node::app::shutdown_signal() => {}
             }
-            withdraw_on_exit(&control, &identity, *built.root.as_bytes(), &name, &[]).await;
+            fh.offline(&control, &identity).await;
             drop(built.tag);
             control.shutdown().await;
         }
@@ -690,12 +725,43 @@ async fn main() -> Result<()> {
                 latens_node::tr!("cli.main.decifrato_e_salvato_in", saved.display())
             );
         }
-        Cmd::Search { query, net } => {
+        Cmd::Heads { net } => {
             let control = start_control(&net).await?;
             let t = Instant::now();
-            let res = catalog::search(&control, &query.join(" ")).await;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_secs();
+            let (heads, failed) = latens_node::heads::read_all(&control, now, 8).await;
             control.shutdown().await;
-            let hits = res?;
+            println!(
+                "{}",
+                latens_node::tr!(
+                    "cli.main.heads_read",
+                    heads.len(),
+                    failed,
+                    format!("{:.1}", t.elapsed().as_secs_f64())
+                )
+            );
+            for h in &heads {
+                println!(
+                    "{}  seq {:>5}  {:>6} min  {}",
+                    &session::hex(&h.publisher)[..12],
+                    h.seq,
+                    now.saturating_sub(h.time) / 60,
+                    if h.online { "online" } else { "offline" }
+                );
+            }
+        }
+        Cmd::Search { query, net } => {
+            // Fase 10: si cerca nel catalogo locale della cartella dati, che tiene aggiornato
+            // un nodo completo (`latens app`) avviato su quella cartella.
+            let path = net.data.join("catalogo.sqlite");
+            if !path.exists() {
+                bail!("{}", latens_node::tr!("cli.main.no_local_catalog", net.data.display()));
+            }
+            let db = latens_node::catalog_db::CatalogDb::open(&path)?;
+            let t = Instant::now();
+            let hits = db.search(&query.join(" "), latens_node::app::now_secs(), 200)?;
             println!(
                 "{}",
                 latens_node::tr!(
@@ -708,11 +774,12 @@ async fn main() -> Result<()> {
                 println!(
                     "{}",
                     latens_node::tr!(
-                        "cli.main.mib_fonti",
+                        "cli.main.search_hit",
                         session::hex(&h.hash),
-                        format!("{:>7}", h.size_mib),
-                        format!("{:>2}", h.publishers),
-                        if h.kind == ContentKind::Folder {
+                        format!("{:>7}", h.size.div_ceil(1 << 20)),
+                        format!("{:>2}", h.sources),
+                        format!("{:>3}", h.confidence),
+                        if h.kind == 1 {
                             latens_node::tr!("cli.main.folder_tag")
                         } else {
                             String::new()

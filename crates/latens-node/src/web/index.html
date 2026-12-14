@@ -84,7 +84,7 @@ label.check { display: flex; gap: .5em; align-items: baseline; } label.check inp
       </form>
       <p class="muted" id="search-info" style="margin:10px 0 0" data-i18n="gui.search.hint"></p>
     </div>
-    <div class="panel"><table id="results"><thead><tr><th data-i18n="gui.col.name"></th><th class="num" data-i18n="gui.col.size"></th><th class="num" data-i18n="gui.col.sources"></th><th></th></tr></thead><tbody></tbody></table></div>
+    <div class="panel"><table id="results"><thead><tr><th data-i18n="gui.col.name"></th><th class="num" data-i18n="gui.col.size"></th><th class="num" data-i18n="gui.col.sources"></th><th class="num" data-i18n="gui.col.confidence" data-i18n-title="gui.col.confidence_title"></th><th></th></tr></thead><tbody></tbody></table></div>
   </section>
 
   <section id="download">
@@ -101,6 +101,12 @@ label.check { display: flex; gap: .5em; align-items: baseline; } label.check inp
   </section>
 
   <section id="condivisi">
+    <div class="panel" id="review" hidden>
+      <h2 data-i18n="gui.review.title"></h2>
+      <div id="review-names"></div>
+      <div id="review-packs"></div>
+      <p class="hint" id="review-info"></p>
+    </div>
     <div class="panel">
       <h2 data-i18n="gui.sf.title"></h2>
       <p class="hint" style="margin:0 0 8px" data-i18n="gui.sf.hint"></p>
@@ -210,6 +216,7 @@ async function api(path, opts = {}) {
 }
 const $ = (s) => document.querySelector(s);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const durata = (s) => s < 60 ? `${Math.max(1, s)} s` : s < 3600 ? `${Math.round(s / 60)} min` : `${Math.floor(s / 3600)} h ${Math.round((s % 3600) / 60)} min`;
 const mib = (b) => b >= 1 << 30 ? (b / (1 << 30)).toFixed(2) + " GiB" : b >= 1 << 20 ? (b / (1 << 20)).toFixed(1) + " MiB" : b ? Math.max(1, Math.round(b / 1024)) + " KiB" : "0";
 const stato = (s) => T("gui.dl.state." + s);
 const kindName = (k) => T("gui.kind." + k);
@@ -254,7 +261,7 @@ $("#search-form").onsubmit = async (e) => {
     const t = performance.now();
     const hits = await api("/search?q=" + encodeURIComponent(q));
     $("#search-info").textContent = T("gui.search.results", hits.length, ((performance.now() - t) / 1000).toFixed(1));
-    if (!hits.length) body.innerHTML = `<tr><td colspan="4" class="empty">${esc(T("gui.search.none"))}</td></tr>`;
+    if (!hits.length) body.innerHTML = `<tr><td colspan="5" class="empty">${esc(T("gui.search.none"))}</td></tr>`;
     const flagged = hits.filter((h) => h.verdict === "segnalato").length;
     if (flagged) $("#search-info").innerHTML += ` · ${esc(T("gui.search.hidden", flagged))} <a href="#" id="show-flagged">${esc(T("gui.search.show"))}</a>`;
     for (const h of hits) {
@@ -267,7 +274,7 @@ $("#search-form").onsubmit = async (e) => {
           : "";
       if (h.verdict !== "ok") tr.className = h.verdict === "segnalato" ? "bad hidden" : "bad";
       const already = DLS.find((d) => d.hash === h.hash);
-      tr.innerHTML = `<td>${esc(h.name)}${kindTag}${repTag}<div class="hash">${h.hash}</div></td><td class="num">${h.size_mib} MiB</td><td class="num">${h.sources}</td><td class="num"><button class="small"${already ? " disabled" : ""}>${esc(already ? stato(already.state) : T("gui.code.button"))}</button></td>`;
+      tr.innerHTML = `<td>${esc(h.name)}${kindTag}${repTag}<div class="hash">${h.hash}</div></td><td class="num">${mib(h.size)}</td><td class="num">${h.sources}</td><td class="num">${h.confidence}%</td><td class="num"><button class="small"${already ? " disabled" : ""}>${esc(already ? stato(already.state) : T("gui.code.button"))}</button></td>`;
       tr.querySelector("button").onclick = async (ev) => {
         await api("/downloads", { method: "POST", body: JSON.stringify({ hash: h.hash, name: h.name, kind: h.kind }) });
         ev.target.textContent = T("gui.search.queued"); ev.target.disabled = true; refresh();
@@ -341,6 +348,7 @@ async function refresh() {
   try {
     const [st, dls, shares, folders, privates, sfolders] = await Promise.all([api("/status"), api("/downloads"), api("/shares"), api("/folders"), api("/private"), api("/shared-folders")]);
 
+    renderReview(await api("/review"));
     const sfb = $("#sfolders tbody");
     sfb.innerHTML = sfolders.length ? "" : `<tr><td colspan="4" class="empty">${esc(T("gui.sf.none"))}</td></tr>`;
     for (const f of sfolders) sfb.insertAdjacentHTML("beforeend", `<tr${f.exists ? "" : ' class="bad"'}><td>${esc(f.path)}${f.exists ? "" : ` <span class="tag sospetto">${esc(T("gui.sf.missing"))}</span>`}</td><td class="num">${f.files}</td><td class="num">${mib(f.size)}</td><td class="num"><button class="small" title="${esc(T("gui.sf.remove_title"))}" aria-label="${esc(T("gui.sf.remove_title"))}" data-unshare="${esc(f.path)}">✕</button></td></tr>`);
@@ -367,7 +375,8 @@ async function refresh() {
       [T("gui.st.veilid_port"), st.veilid_port ? T("gui.st.veilid_port_v", st.veilid_port) : T("gui.st.random")],
       [T("gui.st.tokens"), T("gui.st.tokens_v", st.tokens[0], st.tokens[1])],
       [T("gui.st.uploads"), T("gui.st.uploads_v", st.uploads[0], st.uploads[1]) + (st.uploads[2] + st.uploads[3] ? T("gui.st.uploads_queue", st.uploads[2] + st.uploads[3], st.uploads[2]) : "")],
-      [T("gui.st.shares"), T("gui.st.shares_v", st.shares, st.announced)], [T("gui.st.downloads"), st.downloads_active],
+      [T("gui.st.shares"), T("gui.st.shares_v2", st.shares, st.announced)],
+      [T("gui.st.catalog"), catalogLine(st)], [T("gui.st.downloads"), st.downloads_active],
     ].map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("");
 
     const db = $("#downloads tbody");
@@ -378,7 +387,7 @@ async function refresh() {
       const detail = d.state === "completato" ? esc(d.path || "")
         : d.state === "errore" ? esc(d.error)
         : d.state === "fonti" ? esc(T("gui.dl.waiting", quando(d.retry_in || 0)) + (d.bytes ? T("gui.dl.partial", pct) : ""))
-        : `${pct}% · ${mib(d.bytes)}`;
+        : `${pct}% · ${mib(d.bytes)}` + (d.state === "scarica" && d.rate_bps ? ` · ${mib(d.rate_bps)}/s` + (d.eta_secs != null ? " · " + T("gui.dl.eta", durata(d.eta_secs)) : "") : "");
       const active = d.state !== "completato" && d.state !== "errore";
       const kindTag = d.kind !== "file" ? ` <span class="tag ${d.kind}">${esc(kindName(d.kind))}</span>` : "";
       let acts = "";
@@ -389,7 +398,9 @@ async function refresh() {
       if (d.state === "errore") acts += `<button class="small" data-retry="${d.hash}">${esc(T("gui.dl.retry"))}</button>`;
       if (d.state === "fonti") acts += `<button class="small" data-retry="${d.hash}" title="${esc(d.error || "")}">${esc(T("gui.dl.retry_now"))}</button>`;
       acts += `<button class="small" data-remove="${d.hash}" data-active="${active ? 1 : 0}">${esc(active ? T("gui.dl.cancel") : T("gui.dl.remove"))}</button>`;
-      db.insertAdjacentHTML("beforeend", `<tr><td>${esc(d.name)}${kindTag}<div class="hash">${d.hash}</div></td><td><span class="tag ${d.state}">${esc(stato(d.state))}</span></td><td><div class="bar"><b style="width:${d.state === "completato" ? 100 : pct}%"></b></div><div class="muted" style="font-size:12px;margin-top:4px">${detail}</div></td><td class="num">${d.sources}</td><td><div class="actions">${acts}</div></td></tr>`);
+      const others = (d.names || []).filter(([n]) => n !== d.name);
+      const namesLine = others.length ? `<div class="muted" style="font-size:12px">${esc(T("gui.dl.other_names", (d.names || []).map(([n, c]) => `${n} (${c})`).join(", ")))}</div>` : "";
+      db.insertAdjacentHTML("beforeend", `<tr><td>${esc(d.name)}${kindTag}${namesLine}<div class="hash">${d.hash}</div></td><td><span class="tag ${d.state}">${esc(stato(d.state))}</span></td><td><div class="bar"><b style="width:${d.state === "completato" ? 100 : pct}%"></b></div><div class="muted" style="font-size:12px;margin-top:4px">${detail}</div></td><td class="num">${d.sources}</td><td><div class="actions">${acts}</div></td></tr>`);
     }
     db.querySelectorAll("[data-report]").forEach((b) => b.onclick = async () => {
       if (!confirm(T("gui.dl.report_confirm"))) return;
@@ -429,7 +440,7 @@ async function refresh() {
     // Con migliaia di file: ordine stabile e una sola scrittura della tabella, solo se cambia.
     shares.sort((a, b) => a.path.localeCompare(b.path));
     const sharesHtml = shares.length
-      ? shares.map((s) => `<tr><td>${esc(s.name)}<div class="hash">${esc(s.path)}</div></td><td class="num">${mib(s.size)}</td><td>${esc(s.state)}</td></tr>`).join("")
+      ? shares.map((s) => `<tr><td>${esc(s.name)}${s.catalog_name ? `<div class="muted" style="font-size:12px">${esc(T("gui.shares.catalog_name", s.catalog_name))}</div>` : ""}<div class="hash">${esc(s.path)}</div></td><td class="num">${mib(s.size)}</td><td>${esc(s.state)}</td></tr>`).join("")
       : `<tr><td colspan="3" class="empty">${esc(T("gui.shares.none"))}</td></tr>`;
     const sb = $("#shares tbody");
     if (lastSharesHtml !== sharesHtml) { sb.innerHTML = sharesHtml; lastSharesHtml = sharesHtml; }
@@ -438,6 +449,36 @@ async function refresh() {
   }
 }
 let lastSharesHtml = null;
+let lastReview = null;
+const nameBytes = (v) => new TextEncoder().encode(v.normalize("NFC").trim()).length;
+function renderReview(rv) {
+  const key = JSON.stringify(rv);
+  const box = $("#review");
+  // Non si ridisegna mentre l'utente sta scrivendo in un campo del riquadro.
+  if (key === lastReview || box.contains(document.activeElement)) return;
+  lastReview = key;
+  box.hidden = !rv.names.length && !rv.packs.length;
+  $("#review-names").innerHTML = rv.names.length ? `<p class="hint" style="margin:0 0 8px">${esc(T("gui.review.names_hint"))}</p><table><tbody>${rv.names.map((n) => `<tr><td><div class="row"><input type="text" data-rname="${n.hash}" value="${esc(n.announced)}"><span class="muted" data-rcount style="white-space:nowrap"></span><button class="small" data-rsave="${n.hash}">${esc(T("gui.review.save"))}</button></div><div class="muted" style="font-size:12px">${esc(T("gui.review.original", n.original))}</div><div class="hash">${esc(n.path)}</div></td></tr>`).join("")}</tbody></table>` : "";
+  $("#review-packs").innerHTML = rv.packs.length ? `<p class="hint" style="margin:12px 0 8px">${esc(T("gui.review.packs_hint"))}</p><table><tbody>${rv.packs.map((p) => `<tr><td>${esc(p.path)}<div class="muted" style="font-size:12px">${esc(T("gui.review.pack_v", p.files, mib(p.size)))}</div></td><td><div class="actions"><button class="small" data-rpub="${esc(p.path)}">${esc(T("gui.review.publish"))}</button><button class="small" data-rign="${esc(p.path)}">${esc(T("gui.review.ignore"))}</button></div></td></tr>`).join("")}</tbody></table>` : "";
+  box.querySelectorAll("[data-rname]").forEach((inp) => {
+    const tr = inp.closest(".row"), count = tr.querySelector("[data-rcount]"), btn = tr.querySelector("[data-rsave]");
+    const upd = () => { const n = nameBytes(inp.value); count.textContent = `${n} / ${rv.max_bytes}`; count.style.color = n > rv.max_bytes ? "var(--bad)" : ""; btn.disabled = !n || n > rv.max_bytes; };
+    inp.oninput = upd; upd();
+  });
+  const done = (p) => p.then(() => { lastReview = null; $("#review-info").textContent = ""; refresh(); }).catch((e) => { $("#review-info").textContent = T("gui.error", e.message); });
+  box.querySelectorAll("[data-rsave]").forEach((b) => b.onclick = () => { b.disabled = true; done(post("/review/name", { hash: b.dataset.rsave, name: box.querySelector(`[data-rname="${b.dataset.rsave}"]`).value })); });
+  box.querySelectorAll("[data-rpub]").forEach((b) => b.onclick = () => { b.disabled = true; done(post("/folders", { path: b.dataset.rpub })); });
+  box.querySelectorAll("[data-rign]").forEach((b) => b.onclick = () => { b.disabled = true; done(post("/review/ignore", { path: b.dataset.rign })); });
+}
+function ago(now, t) { if (!t) return "—"; const m = Math.max(0, Math.round((now - t) / 60)); return T("gui.st.minutes_ago", m); }
+function catalogLine(st) {
+  const c = st.catalog;
+  let s = T("gui.st.catalog_own", c.own_seq, ago(st.now, c.head_published));
+  if (c.head_error) s += " — " + T("gui.error", c.head_error);
+  s += "; " + T("gui.st.catalog_sync2", ago(st.now, c.last_sync), c.heads_seen, c.feeds_copied, c.feeds_failed, c.groups_failed, c.feeds_copied_total);
+  s += "; " + T("gui.st.catalog_db", c.releases, c.sources, c.publishers);
+  return s;
+}
 api("/pick").then((r) => { if (r && r.available) document.body.classList.add("can-pick"); }).catch(() => {});
 loadI18n().catch(() => refresh()); setInterval(refresh, 2000);
 </script>

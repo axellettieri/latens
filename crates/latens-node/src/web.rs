@@ -59,6 +59,9 @@ pub async fn serve(app: Arc<App>) -> Result<String> {
         .route("/private", get(private_list).post(add_private))
         .route("/private/remove", post(remove_private))
         .route("/shares/rescan", post(rescan))
+        .route("/review", get(review))
+        .route("/review/name", post(review_name))
+        .route("/review/ignore", post(review_ignore))
         .route("/config", get(get_config).post(set_config))
         .route("/i18n", get(i18n))
         .route("/pick", get(pick_available).post(pick))
@@ -136,6 +139,8 @@ struct StatusView {
     uploads: (usize, usize, usize, usize),
     veilid_traffic: Option<crate::control::VeilidTraffic>,
     shares: usize,
+    catalog: crate::app::feed_sync::CatalogStatus,
+    now: u64,
     /// Contenuti (file e cartelle) annunciati con successo nel catalogo.
     announced: usize,
     downloads_active: usize,
@@ -194,6 +199,8 @@ async fn pick(Json(b): Json<PickBody>) -> Result<Json<serde_json::Value>, (Statu
             crate::tr!("cli.pick.file")
         };
         let path = tokio::task::spawn_blocking(move || {
+            // La finestra deve comparire davanti al browser.
+            crate::foreground::Guard::new().release_after(std::time::Duration::from_millis(800));
             let d = rfd::FileDialog::new().set_title(title);
             if folder {
                 d.pick_folder()
@@ -263,7 +270,9 @@ async fn status(State(ctx): State<Ctx>) -> Json<StatusView> {
         uploads: app.slots.status(),
         veilid_traffic: app.control.get().and_then(|c| c.traffic()),
         shares: app.shares.lock().unwrap().len(),
-        announced: app.announced_ok.lock().unwrap().len(),
+        catalog: app.catalog_status.lock().unwrap().clone(),
+        now: crate::app::now_secs(),
+        announced: app.feed_entries(),
         downloads_active,
         warnings,
     })
@@ -279,8 +288,10 @@ struct HitView {
     hash: String,
     kind: &'static str,
     name: String,
-    size_mib: u64,
-    sources: usize,
+    size: u64,
+    sources: u64,
+    /// Percentuale di fonti il cui nome contiene le parole cercate.
+    confidence: u8,
     verdict: crate::reputation::Verdict,
 }
 
@@ -288,20 +299,16 @@ async fn search(
     State(ctx): State<Ctx>,
     Query(q): Query<SearchQuery>,
 ) -> Result<Json<Vec<HitView>>, (StatusCode, String)> {
-    let hits = ctx.app.search(&q.q).await.map_err(err)?;
+    let hits = ctx.app.search(&q.q).map_err(err)?;
     Ok(Json(
         hits.into_iter()
-            .take(200)
             .map(|(h, verdict)| HitView {
                 hash: hex(&h.hash),
-                kind: if h.kind == latens::catalog::ContentKind::Folder {
-                    "cartella"
-                } else {
-                    "file"
-                },
+                kind: if h.kind == 1 { "cartella" } else { "file" },
                 name: h.name,
-                size_mib: h.size_mib,
-                sources: h.publishers,
+                size: h.size,
+                sources: h.sources,
+                confidence: h.confidence,
                 verdict,
             })
             .collect(),
@@ -511,7 +518,36 @@ async fn remove_private(
 }
 
 async fn shares(State(ctx): State<Ctx>) -> Json<Vec<crate::app::ShareInfo>> {
-    Json(ctx.app.shares.lock().unwrap().values().cloned().collect())
+    Json(ctx.app.shares_view())
+}
+
+async fn review(State(ctx): State<Ctx>) -> Json<crate::app::review::ReviewView> {
+    Json(ctx.app.review_view())
+}
+
+#[derive(Deserialize)]
+struct ReviewName {
+    hash: String,
+    name: String,
+}
+
+async fn review_name(
+    State(ctx): State<Ctx>,
+    Json(b): Json<ReviewName>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let hash: Hash = b.hash.parse().map_err(err)?;
+    ctx.app
+        .set_release_name(&hash.to_hex().to_string(), &b.name)
+        .map_err(err)?;
+    Ok(StatusCode::OK)
+}
+
+async fn review_ignore(
+    State(ctx): State<Ctx>,
+    Json(b): Json<PathBody>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    ctx.app.ignore_pack(b.path.trim().into()).map_err(err)?;
+    Ok(StatusCode::OK)
 }
 
 async fn rescan(State(ctx): State<Ctx>) -> StatusCode {

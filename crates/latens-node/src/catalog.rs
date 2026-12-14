@@ -43,6 +43,16 @@ impl Identity {
         self.0.public()
     }
 
+    /// Prova di lavoro dello pseudonimo.
+    pub fn pow(&self) -> u64 {
+        self.0.pow
+    }
+
+    /// Firma con lo pseudonimo.
+    pub fn sign(&self, msg: &[u8]) -> Vec<u8> {
+        self.0.sign(msg)
+    }
+
     pub fn from_pow(id: PowIdentity) -> Self {
         Self(id)
     }

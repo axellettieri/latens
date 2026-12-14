@@ -42,6 +42,8 @@ blind-rsa-signatures = "0.19"
 sysinfo = { version = "0.40", default-features = false, features = ["network"] }
 socket2 = { version = "0.6", features = ["all"] }
 sys-locale = "0.3"
+rusqlite = { version = "0.39", features = ["bundled"] }
+unicode-normalization = "0.1.26"
 
 [target.'cfg(windows)'.dependencies]
 tray-icon = "0.28"
