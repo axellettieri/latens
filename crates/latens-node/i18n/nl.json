@@ -260,6 +260,7 @@
  "gui.disconnected": "interface losgekoppeld: {0}",
  "gui.dl.cancel": "Annuleren",
  "gui.dl.cancel_confirm": "Download stoppen? Al gedownloade stukken blijven bewaard: voeg je hem opnieuw toe, dan gaat hij daar verder.",
+ "gui.dl.eta": "{0} left",
  "gui.dl.none": "Geen downloads",
  "gui.dl.open": "Map openen",
  "gui.dl.other_names": "Names used by the sources: {0}",

@@ -177,6 +177,9 @@ pub struct DownloadView {
     pub retry_in: Option<u64>,
     /// Nomi usati dalle fonti nel catalogo locale, con quante fonti usano ciascuno.
     pub names: Vec<(String, u64)>,
+    /// Velocità attuale (byte al secondo, media mobile) e tempo stimato alla fine.
+    pub rate_bps: u64,
+    pub eta_secs: Option<u64>,
 }
 
 /// Download da riprendere al prossimo avvio.
@@ -278,6 +281,8 @@ pub struct App {
     pub reputation: Reputation,
     /// Pseudonimi visti per contenuto nelle ricerche (e nei download in corso).
     publishers: Mutex<HashMap<Hash, Vec<Bytes32>>>,
+    /// Per la velocità dei download: ultima lettura (istante, byte) e media mobile.
+    dl_rates: Mutex<HashMap<String, (std::time::Instant, u64, f64)>>,
     /// Voci del vecchio catalogo sulla DHT ancora da ritirare o da lasciar scadere (salvate
     /// su disco): dalla fase 10 non se ne aggiungono più.
     announced: Mutex<Vec<Announced>>,
@@ -337,6 +342,7 @@ impl App {
             slots,
             reputation: Reputation::load(&data_dir_for_private),
             publishers: Mutex::new(HashMap::new()),
+            dl_rates: Mutex::new(HashMap::new()),
             announced: Mutex::new(load_announced(&data_dir_for_private)),
             announced_dirty: Default::default(),
             started_at: std::time::Instant::now(),
@@ -1591,15 +1597,42 @@ impl App {
                 reported: self.reputation.is_reported(d.hash.as_bytes()),
                 retry_in: d.retry_at.map(|t| t.saturating_sub(now())),
                 names: Vec::new(),
+                rate_bps: 0,
+                eta_secs: None,
             })
             .collect();
         v.reverse();
+        self.fill_rates(&mut v);
         for d in v.iter_mut().filter(|d| d.kind != "privato") {
             if let Ok(h) = d.hash.parse::<Hash>() {
                 d.names = self.source_names(h);
             }
         }
         v
+    }
+
+    /// Velocità e tempo stimato dei download in corso, dai byte ricevuti tra una lettura e
+    /// l'altra (l'interfaccia legge ogni 2 secondi).
+    fn fill_rates(&self, views: &mut [DownloadView]) {
+        let mut rates = self.dl_rates.lock().unwrap();
+        let t = std::time::Instant::now();
+        rates.retain(|h, _| views.iter().any(|d| &d.hash == h && d.state == DlState::Scarica));
+        for d in views.iter_mut().filter(|d| d.state == DlState::Scarica) {
+            let e = rates.entry(d.hash.clone()).or_insert((t, d.bytes, 0.0));
+            let dt = t.duration_since(e.0).as_secs_f64();
+            if dt >= 1.0 {
+                let now_rate = d.bytes.saturating_sub(e.1) as f64 / dt;
+                // Media mobile: il valore non salta a ogni lettura.
+                e.2 = if e.2 == 0.0 { now_rate } else { e.2 * 0.7 + now_rate * 0.3 };
+                e.0 = t;
+                e.1 = d.bytes;
+            }
+            d.rate_bps = e.2 as u64;
+            if e.2 > 0.0 && d.pieces_done > 0 && d.pieces_total > d.pieces_done {
+                let total = d.bytes as f64 * d.pieces_total as f64 / d.pieces_done as f64;
+                d.eta_secs = Some(((total - d.bytes as f64).max(0.0) / e.2) as u64);
+            }
+        }
     }
 
     fn save_downloads(&self) {
@@ -1665,6 +1698,8 @@ fn reveal_in_file_manager(path: &Path) -> Result<()> {
     #[cfg(windows)]
     {
         // explorer vuole "/select," attaccato al percorso, come argomento unico.
+        // Davanti al browser, non dietro.
+        let _front = crate::foreground::Guard::new();
         let mut arg = std::ffi::OsString::from("/select,");
         arg.push(path.as_os_str());
         std::process::Command::new("explorer.exe")

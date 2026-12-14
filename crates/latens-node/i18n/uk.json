@@ -260,6 +260,7 @@
  "gui.disconnected": "інтерфейс відключено: {0}",
  "gui.dl.cancel": "Скасувати",
  "gui.dl.cancel_confirm": "Зупинити завантаження? Уже завантажені частини зберігаються: якщо додати його знову, воно продовжиться з того ж місця.",
+ "gui.dl.eta": "{0} left",
  "gui.dl.none": "Немає завантажень",
  "gui.dl.open": "Відкрити теку",
  "gui.dl.other_names": "Names used by the sources: {0}",

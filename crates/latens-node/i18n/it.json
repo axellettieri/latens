@@ -260,6 +260,7 @@
  "gui.disconnected": "interfaccia scollegata: {0}",
  "gui.dl.cancel": "Annulla",
  "gui.dl.cancel_confirm": "Interrompere il download? I pezzi già scaricati restano: riaggiungendolo riparte da lì.",
+ "gui.dl.eta": "ancora {0}",
  "gui.dl.none": "Nessun download",
  "gui.dl.open": "Apri cartella",
  "gui.dl.other_names": "Nomi usati dalle fonti: {0}",

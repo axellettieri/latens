@@ -260,6 +260,7 @@
  "gui.disconnected": "Oberfläche getrennt: {0}",
  "gui.dl.cancel": "Abbrechen",
  "gui.dl.cancel_confirm": "Download stoppen? Bereits heruntergeladene Teile bleiben erhalten: fügst du ihn erneut hinzu, geht es dort weiter.",
+ "gui.dl.eta": "{0} left",
  "gui.dl.none": "Keine Downloads",
  "gui.dl.open": "Ordner öffnen",
  "gui.dl.other_names": "Names used by the sources: {0}",

@@ -260,6 +260,7 @@
  "gui.disconnected": "interface desconectada: {0}",
  "gui.dl.cancel": "Cancelar",
  "gui.dl.cancel_confirm": "Parar o download? As partes já baixadas são mantidas: ao adicioná-lo de novo, ele continua de onde parou.",
+ "gui.dl.eta": "{0} left",
  "gui.dl.none": "Nenhum download",
  "gui.dl.open": "Abrir pasta",
  "gui.dl.other_names": "Names used by the sources: {0}",

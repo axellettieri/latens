@@ -260,6 +260,7 @@
  "gui.disconnected": "interfaz desconectada: {0}",
  "gui.dl.cancel": "Cancelar",
  "gui.dl.cancel_confirm": "¿Detener la descarga? Las piezas ya descargadas se conservan: si la vuelves a añadir, se reanuda desde ahí.",
+ "gui.dl.eta": "{0} left",
  "gui.dl.none": "Ninguna descarga",
  "gui.dl.open": "Abrir carpeta",
  "gui.dl.other_names": "Names used by the sources: {0}",

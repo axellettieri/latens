@@ -260,6 +260,7 @@
  "gui.disconnected": "interface déconnectée : {0}",
  "gui.dl.cancel": "Annuler",
  "gui.dl.cancel_confirm": "Arrêter le téléchargement ? Les morceaux déjà téléchargés sont conservés : en le rajoutant, il reprend à partir de là.",
+ "gui.dl.eta": "{0} left",
  "gui.dl.none": "Aucun téléchargement",
  "gui.dl.open": "Ouvrir le dossier",
  "gui.dl.other_names": "Names used by the sources: {0}",

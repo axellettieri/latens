@@ -260,6 +260,7 @@
  "gui.disconnected": "界面已断开：{0}",
  "gui.dl.cancel": "取消",
  "gui.dl.cancel_confirm": "停止下载？已下载的分块会保留：再次添加后会从那里继续。",
+ "gui.dl.eta": "{0} left",
  "gui.dl.none": "没有下载",
  "gui.dl.open": "打开文件夹",
  "gui.dl.other_names": "Names used by the sources: {0}",

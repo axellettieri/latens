@@ -210,6 +210,7 @@ async function api(path, opts = {}) {
 }
 const $ = (s) => document.querySelector(s);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const durata = (s) => s < 60 ? `${Math.max(1, s)} s` : s < 3600 ? `${Math.round(s / 60)} min` : `${Math.floor(s / 3600)} h ${Math.round((s % 3600) / 60)} min`;
 const mib = (b) => b >= 1 << 30 ? (b / (1 << 30)).toFixed(2) + " GiB" : b >= 1 << 20 ? (b / (1 << 20)).toFixed(1) + " MiB" : b ? Math.max(1, Math.round(b / 1024)) + " KiB" : "0";
 const stato = (s) => T("gui.dl.state." + s);
 const kindName = (k) => T("gui.kind." + k);
@@ -379,7 +380,7 @@ async function refresh() {
       const detail = d.state === "completato" ? esc(d.path || "")
         : d.state === "errore" ? esc(d.error)
         : d.state === "fonti" ? esc(T("gui.dl.waiting", quando(d.retry_in || 0)) + (d.bytes ? T("gui.dl.partial", pct) : ""))
-        : `${pct}% · ${mib(d.bytes)}`;
+        : `${pct}% · ${mib(d.bytes)}` + (d.state === "scarica" && d.rate_bps ? ` · ${mib(d.rate_bps)}/s` + (d.eta_secs != null ? " · " + T("gui.dl.eta", durata(d.eta_secs)) : "") : "");
       const active = d.state !== "completato" && d.state !== "errore";
       const kindTag = d.kind !== "file" ? ` <span class="tag ${d.kind}">${esc(kindName(d.kind))}</span>` : "";
       let acts = "";

@@ -260,6 +260,7 @@
  "gui.disconnected": "インターフェースが切断されました: {0}",
  "gui.dl.cancel": "キャンセル",
  "gui.dl.cancel_confirm": "ダウンロードを停止しますか? ダウンロード済みのピースは残ります: 再追加するとそこから再開します。",
+ "gui.dl.eta": "{0} left",
  "gui.dl.none": "ダウンロードはありません",
  "gui.dl.open": "フォルダーを開く",
  "gui.dl.other_names": "Names used by the sources: {0}",

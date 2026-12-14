@@ -196,6 +196,8 @@ async fn pick(Json(b): Json<PickBody>) -> Result<Json<serde_json::Value>, (Statu
             crate::tr!("cli.pick.file")
         };
         let path = tokio::task::spawn_blocking(move || {
+            // La finestra deve comparire davanti al browser.
+            crate::foreground::Guard::new().release_after(std::time::Duration::from_millis(800));
             let d = rfd::FileDialog::new().set_title(title);
             if folder {
                 d.pick_folder()

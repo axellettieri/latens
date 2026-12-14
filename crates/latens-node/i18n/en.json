@@ -260,6 +260,7 @@
  "gui.disconnected": "interface disconnected: {0}",
  "gui.dl.cancel": "Cancel",
  "gui.dl.cancel_confirm": "Stop the download? The pieces already downloaded are kept: adding it again resumes from there.",
+ "gui.dl.eta": "{0} left",
  "gui.dl.none": "No downloads",
  "gui.dl.open": "Open folder",
  "gui.dl.other_names": "Names used by the sources: {0}",

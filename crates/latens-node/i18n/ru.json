@@ -260,6 +260,7 @@
  "gui.disconnected": "интерфейс отключён: {0}",
  "gui.dl.cancel": "Отменить",
  "gui.dl.cancel_confirm": "Остановить загрузку? Уже загруженные части сохраняются: если добавить её снова, она продолжится с того же места.",
+ "gui.dl.eta": "{0} left",
  "gui.dl.none": "Нет загрузок",
  "gui.dl.open": "Открыть папку",
  "gui.dl.other_names": "Names used by the sources: {0}",

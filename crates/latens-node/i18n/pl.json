@@ -260,6 +260,7 @@
  "gui.disconnected": "interfejs rozłączony: {0}",
  "gui.dl.cancel": "Anuluj",
  "gui.dl.cancel_confirm": "Zatrzymać pobieranie? Pobrane już części zostają: po ponownym dodaniu pobieranie wznowi się od tego miejsca.",
+ "gui.dl.eta": "{0} left",
  "gui.dl.none": "Brak pobierań",
  "gui.dl.open": "Otwórz folder",
  "gui.dl.other_names": "Names used by the sources: {0}",
