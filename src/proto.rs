@@ -20,7 +20,7 @@
 use serde::{Deserialize, Serialize};
 
 /// Versione del protocollo di trattativa.
-pub const VERSION: u8 = 5;
+pub const VERSION: u8 = 6;
 
 /// Relay provati al massimo per una coppia, nell'ordine estratto: il primo più due riserve.
 pub const MAX_RELAY_ATTEMPTS: usize = 3;
@@ -28,9 +28,19 @@ pub const MAX_RELAY_ATTEMPTS: usize = 3;
 /// Codice di chiusura QUIC con cui A chiede a B di passare al relay successivo.
 pub const SWITCH_CODE: u32 = 0x5357;
 
-/// Numero di sottochiavi del record DHT che fa da Tabella 2 per un file:
-/// ogni richiesta finisce in una sottochiave a caso.
-pub const REQUEST_SLOTS: u16 = 32;
+/// Numero di sottochiavi di ogni tabella delle richieste: ogni richiesta finisce in una
+/// sottochiave a caso.
+pub const REQUEST_SLOTS: u16 = 64;
+
+/// Le richieste non hanno una tabella per file ma una per gruppo: il gruppo di un file è dato
+/// dai primi 6 bit del suo hash. Chi serve migliaia di file osserva al massimo 64 tabelle, e chi
+/// guarda la rete vede solo il gruppo, non il file.
+pub const REQUEST_BUCKETS: u16 = 64;
+
+/// Gruppo delle richieste di un file (0..[`REQUEST_BUCKETS`]).
+pub fn request_bucket(file_hash: &Bytes32) -> u8 {
+    file_hash[0] >> 2
+}
 
 pub type Bytes32 = [u8; 32];
 pub type SessionId = [u8; 16];
@@ -175,7 +185,11 @@ pub struct TableKeys {
 
 pub fn table_keys(file_hash: &Bytes32) -> TableKeys {
     TableKeys {
-        owner_seed: blake3::derive_key("latens v1 request table owner", file_hash),
+        // Tabella del gruppo; la cifratura resta legata al file: solo chi conosce l'hash legge.
+        owner_seed: blake3::derive_key(
+            "latens v2 request bucket owner",
+            &[request_bucket(file_hash)],
+        ),
         seal_key: blake3::derive_key("latens v1 request table seal", file_hash),
     }
 }

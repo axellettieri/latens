@@ -109,6 +109,25 @@ impl Control {
         }
     }
 
+    /// Legge una sola casella di un record condiviso.
+    pub async fn read_slot(
+        &self,
+        owner_seed: &Bytes32,
+        slots: u16,
+        idx: u16,
+    ) -> Result<Option<Vec<u8>>> {
+        match self {
+            Control::Mem(c) => {
+                c.delay().await;
+                Ok(c.read_slots(owner_seed, slots)
+                    .get(idx as usize)
+                    .cloned()
+                    .flatten())
+            }
+            Control::Veilid(c) => c.read_slot(owner_seed, slots, idx).await,
+        }
+    }
+
     /// Scrive una casella di un record condiviso.
     pub async fn write_slot(
         &self,
@@ -198,14 +217,14 @@ impl MemControl {
             .routes
             .get(route)
             .cloned()
-            .ok_or_else(|| anyhow!("route sconosciuta"))?;
+            .ok_or_else(|| anyhow!(crate::tr!("cli.control.route_sconosciuta")))?;
         let (reply_tx, reply_rx) = oneshot::channel();
         tx.send(IncomingCall {
             msg,
             reply: reply_tx,
         })
         .await
-        .map_err(|_| anyhow!("destinatario non in ascolto"))?;
+        .map_err(|_| anyhow!(crate::tr!("cli.control.destinatario_non_in_ascolto")))?;
         Ok(tokio::time::timeout(CALL_TIMEOUT, reply_rx).await??)
     }
 
@@ -290,6 +309,9 @@ struct VeilidState {
     routes: HashMap<String, mpsc::Sender<IncomingCall>>,
     /// Record osservati -> canale delle notifiche di cambiamento.
     watches: HashMap<String, mpsc::Sender<Vec<u32>>>,
+    /// Tabelle delle richieste osservate -> chi serve file di quel gruppo. Un solo
+    /// osservatore per tabella, che si ferma quando nessuno la usa più.
+    request_subs: HashMap<String, Vec<mpsc::Sender<Vec<u8>>>>,
     traffic: VeilidTraffic,
 }
 
@@ -309,6 +331,16 @@ pub struct VeilidTraffic {
     #[serde(skip)]
     last: Option<std::time::Instant>,
 }
+
+/// La rete Veilid non è diventata pronta in tempo (riconosciuto per tipo, non dal testo).
+#[derive(Debug)]
+pub struct NotReady(pub String);
+impl std::fmt::Display for NotReady {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&crate::tr!("cli.err.not_ready", &self.0))
+    }
+}
+impl std::error::Error for NotReady {}
 
 /// Seme dell'identità del nodo di bootstrap, creato una volta e tenuto su file.
 fn bootstrap_seed(path: &Path) -> Result<[u8; 32]> {
@@ -347,7 +379,11 @@ impl VeilidControl {
             "latens",
             "latens",
             "net",
-            Some(data_dir.to_str().context("percorso dati non UTF-8")?),
+            Some(
+                data_dir
+                    .to_str()
+                    .with_context(|| crate::tr!("cli.control.percorso_dati_non_utf"))?,
+            ),
             None,
         );
         // Chiavi del nodo su file nella cartella dati (funziona anche su VPS senza portachiavi).
@@ -431,17 +467,17 @@ impl VeilidControl {
                 let port = settings.listen_port.unwrap_or(5150);
                 let record = format!("0|0|{public}|{host}|T{port},U{port}");
                 std::fs::write(data_dir.join("record-bootstrap.txt"), &record)?;
-                println!("record di bootstrap: {record}");
+                println!("{}", crate::tr!("cli.control.record_di_bootstrap", record));
                 config.network.routing_table.bootstrap_records.push(record);
             }
         }
 
         let api = api_startup(callback, config)
             .await
-            .map_err(|e| anyhow!("avvio Veilid: {e}"))?;
+            .map_err(|e| anyhow!(crate::tr!("cli.control.avvio_veilid", e)))?;
         if let Err(e) = api.attach().await {
             api.shutdown().await;
-            bail!("attach Veilid: {e}");
+            bail!("{}", crate::tr!("cli.control.attach_veilid", e));
         }
         let ready = VeilidStateAttachmentCondition {
             opt_min_state: Some(AttachmentState::AttachedWeak),
@@ -463,18 +499,19 @@ impl VeilidControl {
                 // Rete privata appena nata: i nodi arrivano insieme e si convalidano a
                 // vicenda; ci vuole più di due minuti. Si resta accesi, si completerà.
                 println!(
-                    "rete privata non ancora pronta dopo 120 s: resto acceso, le operazioni ritentano"
+                    "{}",
+                    crate::tr!("cli.control.rete_privata_non_ancora_pronta")
                 );
             } else {
                 api.shutdown().await;
-                bail!("rete Veilid non pronta entro 120 s: {e}");
+                return Err(anyhow::Error::new(NotReady(e.to_string())));
             }
         }
 
         let rc = api
             .routing_context()
             .and_then(|rc| rc.with_default_safety())
-            .map_err(|e| anyhow!("routing context: {e}"))?;
+            .map_err(|e| anyhow!(crate::tr!("cli.control.routing_context", e)))?;
         let state = Arc::new(Mutex::new(VeilidState::default()));
 
         // Smista gli aggiornamenti di Veilid: chiamate in arrivo e cambi nei record osservati.
@@ -541,7 +578,7 @@ impl VeilidControl {
     async fn listen(&self) -> Result<Listener> {
         let blob = retry(|| self.api.new_private_route())
             .await
-            .context("creazione private route")?;
+            .with_context(|| crate::tr!("cli.control.creazione_private_route"))?;
         let (tx, rx) = mpsc::channel(16);
         self.state
             .lock()
@@ -558,7 +595,7 @@ impl VeilidControl {
         let route_id: RouteId = self
             .api
             .import_remote_private_route(route.to_vec())
-            .map_err(|e| anyhow!("route non valida: {e}"))?;
+            .map_err(|e| anyhow!(crate::tr!("cli.control.route_non_valida", e)))?;
         let res = tokio::time::timeout(
             CALL_TIMEOUT,
             self.rc.app_call(Target::RouteId(route_id.clone()), msg),
@@ -566,10 +603,18 @@ impl VeilidControl {
         .await;
         let _ = self.api.release_private_route(route_id);
         let reply = res
-            .map_err(|_| anyhow!("nessuna risposta entro {} s", CALL_TIMEOUT.as_secs()))?
-            .map_err(|e| anyhow!("chiamata fallita: {e}"))?;
+            .map_err(|_| {
+                anyhow!(crate::tr!(
+                    "cli.control.nessuna_risposta_entro_s",
+                    CALL_TIMEOUT.as_secs()
+                ))
+            })?
+            .map_err(|e| anyhow!(crate::tr!("cli.control.chiamata_fallita", e)))?;
         if reply.is_empty() {
-            bail!("il destinatario non conosce più questa route");
+            bail!(
+                "{}",
+                crate::tr!("cli.control.il_destinatario_non_conosce_piu")
+            );
         }
         Ok(reply)
     }
@@ -599,7 +644,7 @@ impl VeilidControl {
                 None,
             )
             .await
-            .map_err(|e| anyhow!("chiave record: {e}"))?;
+            .map_err(|e| anyhow!(crate::tr!("cli.control.chiave_record", e)))?;
 
         for _ in 0..30 {
             match self
@@ -618,22 +663,26 @@ impl VeilidControl {
                         Ok(desc) => {
                             let _ = self.rc.close_dht_record(desc.key()).await;
                         }
-                        Err(e) => tracing_note(&format!("creazione record: {e}")),
+                        Err(e) => tracing_note(&crate::tr!("cli.control.creazione_record", e)),
                     }
                 }
                 Err(VeilidAPIError::TryAgain { .. }) => {
                     tokio::time::sleep(Duration::from_secs(2)).await
                 }
-                Err(e) => bail!("apertura record: {e}"),
+                Err(e) => bail!("{}", crate::tr!("cli.control.apertura_record", e)),
             }
         }
-        bail!("record non disponibile dopo 60 s")
+        bail!(
+            "{}",
+            crate::tr!("cli.control.record_non_disponibile_dopo_s")
+        )
     }
 
     async fn read_slots(&self, owner_seed: &Bytes32, slots: u16) -> Result<Vec<Option<Vec<u8>>>> {
         let key = self.open_shared(owner_seed, slots).await?;
-        // Un giro per sapere quali caselle esistono in rete, poi le leggiamo in parallelo.
-        let present: Vec<u32> = match self
+        // Un giro per sapere quali caselle esistono in rete e quali abbiamo già uguali in
+        // copia locale: dalla rete scarichiamo solo quelle cambiate, le altre le legge la copia.
+        let present: Vec<(u32, bool)> = match self
             .rc
             .inspect_dht_record(key.clone(), None, DHTReportScope::SyncGet)
             .await
@@ -641,16 +690,20 @@ impl VeilidControl {
             Ok(report) => report
                 .network_seqs()
                 .iter()
+                .zip(report.local_seqs())
                 .enumerate()
-                .filter(|(_, seq)| Option::<u32>::from(**seq).is_some())
-                .map(|(i, _)| i as u32)
+                .filter_map(|(i, (net, local))| {
+                    let net = Option::<u32>::from(*net)?;
+                    let fresh = Option::<u32>::from(*local).is_some_and(|l| l >= net);
+                    Some((i as u32, !fresh))
+                })
                 .collect(),
-            Err(_) => (0..slots as u32).collect(),
+            Err(_) => (0..slots as u32).map(|i| (i, true)).collect(),
         };
         let mut reads = tokio::task::JoinSet::new();
-        for subkey in present {
+        for (subkey, refresh) in present {
             let (rc, key) = (self.rc.clone(), key.clone());
-            reads.spawn(async move { (subkey, rc.get_dht_value(key, subkey, true).await) });
+            reads.spawn(async move { (subkey, rc.get_dht_value(key, subkey, refresh).await) });
         }
         let mut out = vec![None; slots as usize];
         while let Some(res) = reads.join_next().await {
@@ -659,6 +712,21 @@ impl VeilidControl {
             }
         }
         Ok(out)
+    }
+
+    async fn read_slot(
+        &self,
+        owner_seed: &Bytes32,
+        slots: u16,
+        idx: u16,
+    ) -> Result<Option<Vec<u8>>> {
+        let key = self.open_shared(owner_seed, slots).await?;
+        Ok(self
+            .rc
+            .get_dht_value(key, idx as u32, true)
+            .await
+            .map_err(|e| anyhow!("{e}"))?
+            .map(|v| v.data().to_vec()))
     }
 
     async fn write_slot(
@@ -671,7 +739,7 @@ impl VeilidControl {
         let key = self.open_shared(owner_seed, slots).await?;
         self.set_checked(&key, idx as u32, data)
             .await
-            .context("scrittura record")
+            .with_context(|| crate::tr!("cli.control.scrittura_record"))
     }
 
     /// Scrive una casella e verifica che la scrittura sia passata davvero. Veilid risponde
@@ -689,15 +757,22 @@ impl VeilidControl {
                 Ok(Some(newer)) if newer.data() == data.as_slice() => return Ok(()),
                 Ok(Some(newer)) => {
                     println!(
-                        "casella {subkey} già occupata da una versione più recente (seq {:?}), riscrivo (tentativo {})",
-                        newer.seq(),
-                        attempt + 2
+                        "{}",
+                        crate::tr!(
+                            "cli.control.casella_gia_occupata_da_una",
+                            subkey,
+                            format!("{:?}", newer.seq()),
+                            attempt + 2
+                        )
                     );
                 }
                 Err(e) => bail!("{e}"),
             }
         }
-        bail!("la casella {subkey} non accetta la scrittura dopo 4 tentativi")
+        bail!(
+            "{}",
+            crate::tr!("cli.control.la_casella_non_accetta_la", subkey)
+        )
     }
 
     async fn publish_request(&self, file_hash: &Bytes32, sealed: Vec<u8>) -> Result<u16> {
@@ -705,7 +780,7 @@ impl VeilidControl {
         let slot = u16::from_le_bytes(random::<2>()) % REQUEST_SLOTS;
         self.set_checked(&key, slot as u32, sealed)
             .await
-            .context("pubblicazione richiesta")?;
+            .with_context(|| crate::tr!("cli.control.pubblicazione_richiesta"))?;
         Ok(slot)
     }
 
@@ -713,77 +788,123 @@ impl VeilidControl {
         let key = self.open_table(file_hash).await?;
         self.set_checked(&key, slot as u32, random::<16>().to_vec())
             .await
-            .context("rimozione richiesta")?;
+            .with_context(|| crate::tr!("cli.control.rimozione_richiesta"))?;
         Ok(())
     }
 
     async fn watch_requests(&self, file_hash: &Bytes32) -> Result<mpsc::Receiver<Vec<u8>>> {
         let key = self.open_table(file_hash).await?;
+        let id = format!("{:?}", key.opaque());
+        let (out_tx, out_rx) = mpsc::channel(64);
+        let first = {
+            let mut st = self.state.lock().unwrap();
+            let subs = st.request_subs.entry(id.clone()).or_default();
+            subs.push(out_tx);
+            subs.len() == 1
+        };
+        if first {
+            let me = self.clone();
+            tokio::spawn(async move { me.watch_bucket(key, id).await });
+        }
+        Ok(out_rx)
+    }
+}
+
+impl VeilidControl {
+    /// Osserva una tabella delle richieste e ne passa il contenuto nuovo a tutti quelli che
+    /// servono file del suo gruppo (ognuno tiene solo ciò che sa decifrare). Termina quando
+    /// non ci sono più interessati.
+    async fn watch_bucket(&self, key: RecordKey, id: String) {
         let (change_tx, mut change_rx) = mpsc::channel::<Vec<u32>>(64);
         self.state
             .lock()
             .unwrap()
             .watches
-            .insert(format!("{:?}", key.opaque()), change_tx);
+            .insert(id.clone(), change_tx);
         if let Err(e) = self
             .rc
             .watch_dht_values(key.clone(), None, None, None)
             .await
         {
-            tracing_note(&format!(
-                "watch non attivo ({e}), uso solo la scansione periodica"
-            ));
+            tracing_note(&crate::tr!("cli.control.watch_non_attivo_uso_solo", e));
         }
-
-        let (out_tx, out_rx) = mpsc::channel(64);
-        let rc = self.rc.clone();
-        tokio::spawn(async move {
-            let mut seen: HashSet<Bytes32> = HashSet::new();
-            let all: Vec<u32> = (0..REQUEST_SLOTS as u32).collect();
-            let mut next: Vec<u32> = all.clone();
-            loop {
-                // Legge tutte le caselle richieste in parallelo: un giro di rete invece di 32.
-                let mut reads = tokio::task::JoinSet::new();
-                for subkey in next.drain(..) {
-                    let (rc, key) = (rc.clone(), key.clone());
-                    reads.spawn(async move { rc.get_dht_value(key, subkey, true).await });
+        let mut seen: HashSet<Bytes32> = HashSet::new();
+        let all: Vec<u32> = (0..REQUEST_SLOTS as u32).collect();
+        let mut next: Vec<u32> = all.clone();
+        loop {
+            // Nessuno serve più file di questo gruppo: si smette di osservare.
+            let (alive, buckets) = {
+                let mut st = self.state.lock().unwrap();
+                let alive = match st.request_subs.get_mut(&id) {
+                    Some(subs) => {
+                        subs.retain(|s| !s.is_closed());
+                        !subs.is_empty()
+                    }
+                    None => false,
+                };
+                if !alive {
+                    st.request_subs.remove(&id);
+                    st.watches.remove(&id);
                 }
-                while let Some(res) = reads.join_next().await {
-                    if let Ok(Ok(Some(v))) = res {
-                        let data = v.data().to_vec();
-                        if seen.insert(*blake3::hash(&data).as_bytes())
-                            && out_tx.send(data).await.is_err()
-                        {
-                            return;
+                (alive, st.request_subs.len())
+            };
+            if !alive {
+                let _ = self.rc.cancel_dht_watch(key.clone(), None).await;
+                return;
+            }
+            // Legge le caselle indicate in parallelo: un giro di rete invece di uno per casella.
+            let mut reads = tokio::task::JoinSet::new();
+            for subkey in next.drain(..) {
+                let (rc, key) = (self.rc.clone(), key.clone());
+                reads.spawn(async move { rc.get_dht_value(key, subkey, true).await });
+            }
+            while let Some(res) = reads.join_next().await {
+                if let Ok(Ok(Some(v))) = res {
+                    let data = v.data().to_vec();
+                    if seen.insert(*blake3::hash(&data).as_bytes()) {
+                        let subs = self
+                            .state
+                            .lock()
+                            .unwrap()
+                            .request_subs
+                            .get(&id)
+                            .cloned()
+                            .unwrap_or_default();
+                        for s in subs {
+                            let _ = s.try_send(data.clone());
                         }
                     }
                 }
-                // Attende una notifica di cambiamento, oppure ogni 3 s confronta la copia locale
-                // della tabella con la rete (solo numeri di versione, un giro) e scarica le caselle nuove.
-                tokio::select! {
-                    changed = change_rx.recv() => match changed {
-                        Some(subkeys) if !subkeys.is_empty() => next = subkeys,
-                        Some(_) => next = all.clone(),
-                        None => return,
-                    },
-                    _ = tokio::time::sleep(Duration::from_secs(3)) => {
-                        next = match rc.inspect_dht_record(key.clone(), None, DHTReportScope::UpdateGet).await {
-                            Ok(report) => {
-                                let newer = report.newer_online_subkeys();
-                                (0..newer.len() as usize).filter_map(|i| newer.nth_subkey(i)).collect()
-                            }
-                            Err(_) => all.clone(),
-                        };
-                    }
+            }
+            if seen.len() > 4096 {
+                seen.clear(); // le richieste vecchie scadono comunque da sole
+            }
+            // Attende una notifica di cambiamento oppure, come riserva se le notifiche non
+            // arrivano, confronta la tabella con la rete (solo numeri di versione). Con molte
+            // tabelle osservate il confronto si dirada: al massimo uno al secondo in tutto.
+            let fallback = Duration::from_secs((buckets as u64).clamp(3, 30));
+            tokio::select! {
+                changed = change_rx.recv() => match changed {
+                    Some(subkeys) if !subkeys.is_empty() => next = subkeys,
+                    Some(_) => next = all.clone(),
+                    None => next = Vec::new(),
+                },
+                _ = tokio::time::sleep(fallback) => {
+                    next = match self.rc.inspect_dht_record(key.clone(), None, DHTReportScope::UpdateGet).await {
+                        Ok(report) => {
+                            let newer = report.newer_online_subkeys();
+                            (0..newer.len() as usize).filter_map(|i| newer.nth_subkey(i)).collect()
+                        }
+                        Err(_) => all.clone(),
+                    };
                 }
             }
-        });
-        Ok(out_rx)
+        }
     }
 }
 
 fn tracing_note(msg: &str) {
-    eprintln!("[veilid] {msg}");
+    eprintln!("{}", crate::tr!("cli.control.veilid", msg));
 }
 
 /// Ritenta le operazioni Veilid che rispondono TryAgain, per circa 60 s.
@@ -803,7 +924,10 @@ where
             Err(e) => return Err(anyhow!("{e}")),
         }
     }
-    Err(anyhow!("ancora TryAgain dopo 60 s: {last}"))
+    Err(anyhow!(crate::tr!(
+        "cli.control.ancora_tryagain_dopo_s",
+        last
+    )))
 }
 
 #[cfg(test)]

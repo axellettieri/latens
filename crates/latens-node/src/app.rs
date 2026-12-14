@@ -31,14 +31,53 @@ use crate::{
     data,
     relays::{self, PowIdentity, RelayBook},
     reputation::{Reputation, Verdict},
-    session::{fetch, hex, FetchOptions, Progress, Provider, NO_PROVIDER},
+    session::{fetch, hex, is_error, FetchOptions, NoProvider, Progress, Provider},
     upnp::{self, Reachability},
 };
 
 /// Ogni quanto si riscandiscono le cartelle condivise.
 const RESCAN_EVERY: Duration = Duration::from_secs(10 * 60);
 /// Ogni quanto si riannunciano i file nel catalogo.
-const REANNOUNCE_EVERY: Duration = Duration::from_secs(6 * 3600);
+const REANNOUNCE_EVERY: Duration = Duration::from_secs(latens::catalog::REANNOUNCE_SECS);
+/// Annunci nel catalogo in corso contemporaneamente: con migliaia di file condivisi non si
+/// inonda la rete dei messaggi.
+static ANNOUNCE_LIMIT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
+/// Gli annunci si mettono in pausa finché il traffico della rete dei messaggi (in + out)
+/// supera questa soglia: il primo annuncio di una grande libreria richiede più tempo, ma
+/// non satura la linea né i nodi vicini.
+const ANNOUNCE_TRAFFIC_CAP: u64 = 120 * 1024;
+
+/// File con gli hash già calcolati dei file condivisi: al riavvio si ricalcola solo ciò che è
+/// cambiato (dimensione o data di modifica diverse).
+const HASH_CACHE_FILE: &str = "hash-condivisi.json";
+
+/// Una riga della cache degli hash.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedHash {
+    path: PathBuf,
+    size: u64,
+    modified: u64,
+    hash: String,
+}
+
+/// Cartelle pubblicate già preparate: impronta del contenuto e hash, per non ricalcolarle al
+/// riavvio se nulla è cambiato.
+const FOLDER_CACHE_FILE: &str = "hash-cartelle.json";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedFolder {
+    path: PathBuf,
+    fingerprint: String,
+    hash: String,
+    files: usize,
+    size: u64,
+}
+
+/// File con le voci che abbiamo annunciato: servono a ritirarle anche dopo un riavvio.
+const ANNOUNCED_FILE: &str = "annunci.json";
+/// Tempo massimo per ritirare le voci alla chiusura.
+const SHUTDOWN_WITHDRAW: Duration = Duration::from_secs(20);
 /// Ogni quanto si ricontrollano router, indirizzo pubblico e relay (il lease UPnP dura 2 ore).
 const REACH_EVERY: Duration = Duration::from_secs(5 * 60);
 /// Ogni quanto si rilegge la directory dei relay.
@@ -159,6 +198,27 @@ struct SavedDownload {
 struct Provided {
     main: AbortHandle,
     serve: Arc<Mutex<Option<AbortHandle>>>,
+    /// Annunciato nel catalogo (file delle cartelle condivise o cartella pubblicata).
+    announced: Option<ContentKind>,
+}
+
+/// Una voce che abbiamo annunciato nel catalogo: basta a ritirarla.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Announced {
+    pub hash: String,
+    pub name: String,
+    /// Caselle del catalogo in cui sta la voce, per ripubblicarla senza rileggere tutto.
+    #[serde(default)]
+    pub hints: catalog::SlotHints,
+}
+
+/// Una cartella dei cui file si condivide ciascuno come voce a sé.
+#[derive(Debug, Clone, Serialize)]
+pub struct SharedFolderView {
+    pub path: String,
+    pub files: usize,
+    pub size: u64,
+    pub exists: bool,
 }
 
 /// Una cartella pubblicata come collezione.
@@ -213,12 +273,24 @@ pub struct App {
     pub reputation: Reputation,
     /// Pseudonimi visti per contenuto nelle ricerche (e nei download in corso).
     publishers: Mutex<HashMap<Hash, Vec<Bytes32>>>,
+    /// Voci annunciate da ritirare quando non le serviamo più (salvate su disco).
+    announced: Mutex<Vec<Announced>>,
+    /// Contenuti il cui ultimo annuncio nel catalogo è riuscito.
+    pub announced_ok: Mutex<std::collections::HashSet<Hash>>,
+    /// L'elenco delle voci annunciate è cambiato e va salvato (lo si salva a ogni scansione e
+    /// alla chiusura, non a ogni file: con migliaia di file sarebbero troppe scritture).
+    announced_dirty: std::sync::atomic::AtomicBool,
+    /// Avvio dell'app (per non allarmare nei primi minuti, quando i relay arrivano ancora).
+    pub started_at: std::time::Instant,
+    /// Una scansione delle condivisioni alla volta.
+    scan_lock: tokio::sync::Mutex<()>,
 }
 
 impl App {
     pub async fn start(data_dir: PathBuf) -> Result<Arc<App>> {
         std::fs::create_dir_all(&data_dir)?;
         let config = Config::load_or_default(&data_dir)?;
+        crate::i18n::set_language(config.language.as_deref());
         config.save(&data_dir)?;
         let fs = FsStore::load(data_dir.join("blobs")).await?;
         let data_dir2 = data_dir.clone();
@@ -236,7 +308,7 @@ impl App {
             store: (*fs).clone(),
             _fs: fs,
             control: OnceCell::new(),
-            net_status: Mutex::new("collegamento alla rete dei messaggi...".into()),
+            net_status: Mutex::new(crate::tr!("cli.app.connecting")),
             identity,
             shares: Mutex::new(BTreeMap::new()),
             folders: Mutex::new(BTreeMap::new()),
@@ -245,7 +317,7 @@ impl App {
             downloads: Mutex::new(Vec::new()),
             reach: Mutex::new(None),
             relay: Mutex::new(RelayState {
-                note: "verifica della raggiungibilità...".into(),
+                note: crate::tr!("cli.app.checking_reach"),
                 ..Default::default()
             }),
             relay_server: Mutex::new(None),
@@ -255,6 +327,11 @@ impl App {
             slots,
             reputation: Reputation::load(&data_dir_for_private),
             publishers: Mutex::new(HashMap::new()),
+            announced: Mutex::new(load_announced(&data_dir_for_private)),
+            announced_ok: Mutex::new(Default::default()),
+            announced_dirty: Default::default(),
+            started_at: std::time::Instant::now(),
+            scan_lock: tokio::sync::Mutex::new(()),
         });
 
         for p in app.private.lock().unwrap().clone() {
@@ -300,9 +377,14 @@ impl App {
         let started = match VeilidControl::start(&dir, settings((port != 0).then_some(port))).await
         {
             // Porta occupata (un'altra istanza?): meglio un nodo con porta casuale che nessun nodo.
-            Err(e) if port != 0 && !format!("{e:#}").contains("non pronta") => {
+            Err(e) if port != 0 && !is_error::<crate::control::NotReady>(&e) => {
                 println!(
-                    "porta Veilid {port} non utilizzabile ({e:#}), riprovo con una porta casuale"
+                    "{}",
+                    crate::tr!(
+                        "cli.app.porta_veilid_non_utilizzabile_riprovo",
+                        port,
+                        format!("{e:#}")
+                    )
                 );
                 VeilidControl::start(&dir, settings(None)).await
             }
@@ -314,13 +396,18 @@ impl App {
                 self.relays
                     .spawn_refresh(control.clone(), DIRECTORY_REFRESH_EVERY);
                 let _ = self.control.set(control);
+                // Appena connessi: ritira le voci rimaste da un avvio precedente che non
+                // corrispondono più a file condivisi (attende la prima scansione).
+                self.rescan_now();
                 *self.net_status.lock().unwrap() = if public {
-                    "pronta (rete Veilid pubblica)".into()
+                    crate::tr!("cli.app.ready_public")
                 } else {
-                    "pronta (rete privata Latens)".into()
+                    crate::tr!("cli.app.ready_private")
                 };
             }
-            Err(e) => *self.net_status.lock().unwrap() = format!("errore: {e:#}"),
+            Err(e) => {
+                *self.net_status.lock().unwrap() = crate::tr!("cli.app.errore", format!("{e:#}"))
+            }
         }
     }
 
@@ -342,14 +429,17 @@ impl App {
                     return self.set_relay(
                         false,
                         None,
-                        format!("identità del relay non disponibile: {e:#}"),
+                        crate::tr!(
+                            "cli.app.identita_del_relay_non_disponibile",
+                            format!("{e:#}")
+                        ),
                     )
                 }
                 Err(e) => {
                     return self.set_relay(
                         false,
                         None,
-                        format!("identità del relay non disponibile: {e}"),
+                        crate::tr!("cli.app.identita_del_relay_non_disponibile", e),
                     )
                 }
             };
@@ -378,29 +468,24 @@ impl App {
 
             let Some(url) = candidate else {
                 self.stop_relay().await;
-                self.set_relay(
-                    false,
-                    None,
-                    "nessun indirizzo pubblico noto: il nodo partecipa solo alla rete dei messaggi"
-                        .into(),
-                );
+                self.set_relay(false, None, crate::tr!("cli.app.no_public_address").into());
                 tokio::time::sleep(REACH_EVERY).await;
                 continue;
             };
 
             // Relay integrato in ascolto con l'URL attuale (riparte se l'IP è cambiato).
             if let Err(e) = self.ensure_relay(port, limit, total, &url).await {
-                self.set_relay(false, None, format!("relay non avviato: {e:#}"));
+                self.set_relay(
+                    false,
+                    None,
+                    crate::tr!("cli.app.relay_non_avviato", format!("{e:#}")),
+                );
                 tokio::time::sleep(REACH_EVERY).await;
                 continue;
             }
 
             let Some(control) = self.control.get().cloned() else {
-                self.set_relay(
-                    true,
-                    Some(url),
-                    "relay in ascolto, in attesa della rete dei messaggi".into(),
-                );
+                self.set_relay(true, Some(url), crate::tr!("cli.app.relay_waiting_network"));
                 tokio::time::sleep(Duration::from_secs(10)).await;
                 continue;
             };
@@ -452,21 +537,22 @@ impl App {
                     .await
                     {
                         Ok(()) => announced = Some((url.clone(), std::time::Instant::now())),
-                        Err(e) => println!("annuncio del relay fallito: {e:#}"),
+                        Err(e) => println!(
+                            "{}",
+                            crate::tr!("cli.app.annuncio_del_relay_fallito", format!("{e:#}"))
+                        ),
                     }
                 }
                 let note = match &announced {
-                    Some((u, _)) if *u == url => format!("relay raggiungibile e annunciato nella rete, massimo {limit} Mbit/s per client"),
-                    _ => "relay raggiungibile, annuncio non ancora riuscito".into(),
+                    Some((u, _)) if *u == url => {
+                        crate::tr!("cli.app.relay_raggiungibile_e_annunciato_nella", limit)
+                    }
+                    _ => crate::tr!("cli.app.relay_reachable_not_announced"),
                 };
                 self.set_relay(true, Some(url), note);
             } else {
                 verified = None;
-                self.set_relay(
-                    true,
-                    Some(url),
-                    "relay in ascolto ma non raggiungibile dall'esterno: apri la porta sul router (vedi Stato)".into(),
-                );
+                self.set_relay(true, Some(url), crate::tr!("cli.app.relay_not_reachable"));
             }
             tokio::time::sleep(if reachable {
                 REACH_EVERY
@@ -523,8 +609,7 @@ impl App {
 
     async fn share_loop(self: Arc<Self>) {
         loop {
-            self.scan_shares().await;
-            self.scan_folders().await;
+            self.scan_all().await;
             tokio::time::sleep(RESCAN_EVERY).await;
         }
     }
@@ -532,15 +617,200 @@ impl App {
     /// Avvia una riscansione subito (dall'interfaccia).
     pub fn rescan_now(self: &Arc<Self>) {
         let me = self.clone();
-        tokio::spawn(async move {
-            me.scan_shares().await;
-            me.scan_folders().await;
+        tokio::spawn(async move { me.scan_all().await });
+    }
+
+    /// Scandisce cartelle condivise e pubblicate, smette di servire ciò che non c'è più e
+    /// ritira dal catalogo le voci che non serviamo (anche quelle rimaste da un avvio
+    /// precedente).
+    async fn scan_all(self: &Arc<Self>) {
+        let _one = self.scan_lock.lock().await;
+        self.scan_shares().await;
+        self.scan_folders().await;
+        self.withdraw_stale().await;
+        self.save_announced_if_dirty();
+    }
+
+    /// Ritira le voci annunciate che non corrispondono più a un contenuto servito.
+    async fn withdraw_stale(&self) {
+        let Some(control) = self.control.get().cloned() else {
+            return; // rete non pronta: alla prossima scansione
+        };
+        let wanted: std::collections::HashSet<String> = self
+            .provided
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, p)| p.announced.is_some())
+            .map(|(h, _)| h.to_hex().to_string())
+            .collect();
+        let stale: Vec<Announced> = self
+            .announced
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|a| !wanted.contains(&a.hash))
+            .cloned()
+            .collect();
+        for a in stale {
+            if self.withdraw_one(&control, &a).await {
+                self.forget_announced(&a.hash);
+            }
+        }
+    }
+
+    async fn withdraw_one(&self, control: &Control, a: &Announced) -> bool {
+        let Some(hash) = unhex32(&a.hash) else {
+            return true;
+        };
+        catalog::withdraw_hinted(control, &self.identity, hash, &a.name, &[], &a.hints)
+            .await
+            .is_ok()
+    }
+
+    fn remember_announced(&self, hash: Hash, name: &str) {
+        let hash = hash.to_hex().to_string();
+        let mut list = self.announced.lock().unwrap();
+        if list.iter().any(|a| a.hash == hash) {
+            return;
+        }
+        list.push(Announced {
+            hash,
+            name: name.to_string(),
+            hints: Default::default(),
         });
+        self.mark_announced_dirty();
+    }
+
+    fn mark_announced_dirty(&self) {
+        self.announced_dirty
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn save_announced_if_dirty(&self) {
+        if self
+            .announced_dirty
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
+            save_announced(&self.data_dir, &self.announced.lock().unwrap());
+        }
+    }
+
+    fn hints_for(&self, hash: &str) -> catalog::SlotHints {
+        self.announced
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|a| a.hash == hash)
+            .map(|a| a.hints.clone())
+            .unwrap_or_default()
+    }
+
+    fn set_hints(&self, hash: &str, hints: catalog::SlotHints) {
+        if let Some(a) = self
+            .announced
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .find(|a| a.hash == hash)
+        {
+            if a.hints != hints {
+                a.hints = hints;
+                self.mark_announced_dirty();
+            }
+        }
+    }
+
+    fn forget_announced(&self, hash: &str) {
+        self.announced.lock().unwrap().retain(|a| a.hash != hash);
+        self.mark_announced_dirty();
+    }
+
+    /// Chiusura ordinata: ritira dal catalogo tutte le nostre voci, perché da spenti non
+    /// possiamo servirle. Alla prossima accensione vengono annunciate di nuovo.
+    pub async fn shutdown(self: &Arc<Self>) {
+        let Some(control) = self.control.get().cloned() else {
+            return;
+        };
+        let all = self.announced.lock().unwrap().clone();
+        // In parallelo: con molti file il tempo a disposizione è poco.
+        let mut jobs = tokio::task::JoinSet::new();
+        // Molte voci in parallelo, ma non migliaia insieme.
+        let limit = Arc::new(tokio::sync::Semaphore::new(16));
+        for a in all {
+            let (me, control, limit) = (self.clone(), control.clone(), limit.clone());
+            jobs.spawn(async move {
+                let _permit = limit.acquire().await;
+                if me.withdraw_one(&control, &a).await {
+                    me.forget_announced(&a.hash);
+                }
+            });
+        }
+        let _ = tokio::time::timeout(SHUTDOWN_WITHDRAW, async {
+            while jobs.join_next().await.is_some() {}
+        })
+        .await;
+        self.save_announced_if_dirty();
+    }
+
+    /// Cartelle condivise file per file, con quanti file contengono.
+    pub fn shared_folders(&self) -> Vec<SharedFolderView> {
+        let folders = self.config.lock().unwrap().shared_folders.clone();
+        let shares = self.shares.lock().unwrap();
+        folders
+            .into_iter()
+            .map(|f| {
+                let inside: Vec<&ShareInfo> = shares
+                    .iter()
+                    .filter(|(p, _)| p.starts_with(&f))
+                    .map(|(_, s)| s)
+                    .collect();
+                SharedFolderView {
+                    path: f.display().to_string(),
+                    files: inside.len(),
+                    size: inside.iter().map(|s| s.size).sum(),
+                    exists: f.is_dir(),
+                }
+            })
+            .collect()
+    }
+
+    /// Aggiunge una cartella i cui file vanno condivisi uno per uno (con le sottocartelle).
+    pub fn add_shared_folder(self: &Arc<Self>, path: PathBuf) -> Result<()> {
+        anyhow::ensure!(
+            path.is_dir(),
+            "{}",
+            crate::tr!("cli.app.non_e_una_cartella", path.display())
+        );
+        {
+            let mut c = self.config.lock().unwrap();
+            if !c.shared_folders.contains(&path) {
+                c.shared_folders.push(path);
+                c.save(&self.data_dir)?;
+            }
+        }
+        self.rescan_now();
+        Ok(())
+    }
+
+    /// Smette di condividere i file di una cartella e ritira le loro voci.
+    pub fn remove_shared_folder(self: &Arc<Self>, path: &Path) -> Result<()> {
+        {
+            let mut c = self.config.lock().unwrap();
+            c.shared_folders.retain(|p| p != path);
+            c.save(&self.data_dir)?;
+        }
+        self.rescan_now();
+        Ok(())
     }
 
     /// Pubblica una cartella intera come collezione (una voce nel catalogo, un hash).
     pub fn publish_folder(self: &Arc<Self>, path: PathBuf) -> Result<()> {
-        anyhow::ensure!(path.is_dir(), "{} non è una cartella", path.display());
+        anyhow::ensure!(
+            path.is_dir(),
+            "{}",
+            crate::tr!("cli.app.non_e_una_cartella", path.display())
+        );
         {
             let mut c = self.config.lock().unwrap();
             if !c.published_folders.contains(&path) {
@@ -552,8 +822,8 @@ impl App {
         Ok(())
     }
 
-    /// Smette di pubblicare una cartella.
-    pub fn unpublish_folder(&self, path: &Path) -> Result<()> {
+    /// Smette di pubblicare una cartella (e ne ritira la voce dal catalogo).
+    pub fn unpublish_folder(self: &Arc<Self>, path: &Path) -> Result<()> {
         {
             let mut c = self.config.lock().unwrap();
             c.published_folders.retain(|p| p != path);
@@ -564,6 +834,7 @@ impl App {
                 self.stop_providing(h);
             }
         }
+        self.rescan_now();
         Ok(())
     }
 
@@ -571,6 +842,14 @@ impl App {
     /// hash nuovo; la versione precedente smette di essere servita e annunciata.
     async fn scan_folders(self: &Arc<Self>) {
         let published = self.config.lock().unwrap().published_folders.clone();
+        let cache: HashMap<PathBuf, CachedFolder> = if self.folders.lock().unwrap().is_empty() {
+            load_json_list::<CachedFolder>(&self.data_dir.join(FOLDER_CACHE_FILE))
+                .into_iter()
+                .map(|c| (c.path.clone(), c))
+                .collect()
+        } else {
+            HashMap::new()
+        };
         for path in published {
             let mut files = Vec::new();
             collect_files(&path, &mut files, 0);
@@ -598,6 +877,30 @@ impl App {
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_else(|| "cartella".into());
+            // Stessa cartella dell'avvio precedente, indice ancora nello store: niente ricalcolo.
+            if let Some(c) = cache.get(&path) {
+                if let Ok(hash) = c.hash.parse::<Hash>() {
+                    if c.fingerprint == blake3::Hash::from(fingerprint).to_hex().to_string()
+                        && self.store.blobs().has(hash).await.unwrap_or(false)
+                    {
+                        self.folders.lock().unwrap().insert(
+                            path.clone(),
+                            FolderInfo {
+                                path: path.display().to_string(),
+                                name: name.clone(),
+                                files: c.files,
+                                size: c.size,
+                                hash: Some(c.hash.clone()),
+                                state: crate::tr!("cli.app.published"),
+                                fingerprint,
+                                _tag: None,
+                            },
+                        );
+                        self.provide(hash, c.size, name, ContentKind::Folder, true);
+                        continue;
+                    }
+                }
+            }
             self.folders.lock().unwrap().insert(
                 path.clone(),
                 FolderInfo {
@@ -606,7 +909,7 @@ impl App {
                     files: files.len(),
                     size: files.iter().map(|f| f.1).sum(),
                     hash: None,
-                    state: "preparazione".into(),
+                    state: crate::tr!("cli.app.preparing"),
                     fingerprint,
                     _tag: None,
                 },
@@ -621,7 +924,7 @@ impl App {
                     info.hash = Some(b.root.to_hex().to_string());
                     info.files = b.files;
                     info.size = b.size;
-                    info.state = "pubblicata".into();
+                    info.state = crate::tr!("cli.app.published");
                     info._tag = Some(Arc::new(b.tag));
                     drop(folders);
                     if let Some(old) = previous
@@ -634,8 +937,30 @@ impl App {
                     }
                     self.provide(b.root, b.size, name, ContentKind::Folder, true);
                 }
-                Err(e) => info.state = format!("errore: {e:#}"),
+                Err(e) => info.state = crate::tr!("cli.app.errore", format!("{e:#}")),
             }
+        }
+        self.save_folder_cache();
+    }
+
+    fn save_folder_cache(&self) {
+        let list: Vec<CachedFolder> = self
+            .folders
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(p, f)| {
+                Some(CachedFolder {
+                    path: p.clone(),
+                    fingerprint: blake3::Hash::from(f.fingerprint).to_hex().to_string(),
+                    hash: f.hash.clone()?,
+                    files: f.files,
+                    size: f.size,
+                })
+            })
+            .collect();
+        if let Ok(b) = serde_json::to_vec(&list) {
+            let _ = std::fs::write(self.data_dir.join(FOLDER_CACHE_FILE), b);
         }
     }
 
@@ -644,7 +969,7 @@ impl App {
         let share = content::create_private(&self.store, &self.data_dir, &path).await?;
         let code = share
             .share_code()
-            .context("codice appena creato non valido")?;
+            .with_context(|| crate::tr!("cli.app.codice_appena_creato_non_valido"))?;
         {
             let mut list = self.private.lock().unwrap();
             list.push(share.clone());
@@ -673,7 +998,11 @@ impl App {
                 }
                 keep
             });
-            anyhow::ensure!(list.len() < before, "condivisione privata non trovata");
+            anyhow::ensure!(
+                list.len() < before,
+                "{}",
+                crate::tr!("cli.app.condivisione_privata_non_trovata")
+            );
             content::save_private(&self.data_dir, &list)?;
             removed
         };
@@ -686,6 +1015,7 @@ impl App {
     }
 
     fn stop_providing(&self, hash: Hash) {
+        self.announced_ok.lock().unwrap().remove(&hash);
         if let Some(p) = self.provided.lock().unwrap().remove(&hash) {
             p.main.abort();
             if let Some(s) = p.serve.lock().unwrap().take() {
@@ -696,10 +1026,32 @@ impl App {
 
     async fn scan_shares(self: &Arc<Self>) {
         let folders = self.config.lock().unwrap().shared_folders.clone();
+        // Hash calcolati negli avvii precedenti (letti una volta sola: dopo, la mappa `shares`
+        // in memoria è più aggiornata).
+        let cache: HashMap<PathBuf, CachedHash> = if self.shares.lock().unwrap().is_empty() {
+            load_hash_cache(&self.data_dir)
+                .into_iter()
+                .map(|c| (c.path.clone(), c))
+                .collect()
+        } else {
+            HashMap::new()
+        };
         let mut files = Vec::new();
         for f in &folders {
             collect_files(f, &mut files, 0);
         }
+        // File spariti, spostati o di cartelle tolte: fuori dall'elenco. Le voci si ritirano
+        // dopo, quando nessun altro file ha lo stesso contenuto.
+        {
+            let present: std::collections::HashSet<&PathBuf> =
+                files.iter().map(|(p, _, _)| p).collect();
+            self.shares
+                .lock()
+                .unwrap()
+                .retain(|p, _| present.contains(p));
+        }
+        self.drop_unshared_files();
+        let mut hashed = 0u32;
         for (path, size, modified) in files {
             let known = self
                 .shares
@@ -714,6 +1066,29 @@ impl App {
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_default();
+            // Stesso file dell'avvio precedente e contenuto ancora nello store: niente ricalcolo.
+            if let Some(c) = cache.get(&path) {
+                if let Ok(hash) = c.hash.parse::<Hash>() {
+                    if c.size == size
+                        && c.modified == modified
+                        && self.store.blobs().has(hash).await.unwrap_or(false)
+                    {
+                        self.shares.lock().unwrap().insert(
+                            path.clone(),
+                            ShareInfo {
+                                path: path.display().to_string(),
+                                name: name.clone(),
+                                size,
+                                hash: Some(c.hash.clone()),
+                                state: crate::tr!("cli.app.shared"),
+                                modified,
+                            },
+                        );
+                        self.provide(hash, size, name, ContentKind::File, true);
+                        continue;
+                    }
+                }
+            }
             self.shares.lock().unwrap().insert(
                 path.clone(),
                 ShareInfo {
@@ -721,7 +1096,7 @@ impl App {
                     name: name.clone(),
                     size,
                     hash: None,
-                    state: "calcolo hash".into(),
+                    state: crate::tr!("cli.app.hashing"),
                     modified,
                 },
             );
@@ -742,12 +1117,65 @@ impl App {
             match added {
                 Ok(tag) => {
                     info.hash = Some(tag.hash.to_hex().to_string());
-                    info.state = "condiviso".into();
+                    info.state = crate::tr!("cli.app.shared");
                     drop(shares);
+                    // Salvataggio ogni tanto: se l'app si chiude a metà di una scansione lunga,
+                    // il lavoro fatto non si perde.
+                    hashed += 1;
+                    if hashed % 50 == 0 {
+                        self.save_hash_cache();
+                    }
                     self.provide(tag.hash, size, name, ContentKind::File, true);
                 }
-                Err(e) => info.state = format!("errore: {e}"),
+                Err(e) => info.state = crate::tr!("cli.app.errore", e),
             }
+        }
+        self.drop_unshared_files();
+        self.save_hash_cache();
+    }
+
+    fn save_hash_cache(&self) {
+        let list: Vec<CachedHash> = self
+            .shares
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(p, s)| {
+                Some(CachedHash {
+                    path: p.clone(),
+                    size: s.size,
+                    modified: s.modified,
+                    hash: s.hash.clone()?,
+                })
+            })
+            .collect();
+        if let Ok(b) = serde_json::to_vec(&list) {
+            let _ = std::fs::write(self.data_dir.join(HASH_CACHE_FILE), b);
+        }
+    }
+
+    /// Smette di servire i file condivisi che nessuna voce dell'elenco ha più (file tolti o
+    /// cambiati: un file modificato ha un hash nuovo).
+    fn drop_unshared_files(&self) {
+        let current: std::collections::HashSet<String> = self
+            .shares
+            .lock()
+            .unwrap()
+            .values()
+            .filter_map(|s| s.hash.clone())
+            .collect();
+        let gone: Vec<Hash> = self
+            .provided
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(h, p)| {
+                p.announced == Some(ContentKind::File) && !current.contains(&h.to_hex().to_string())
+            })
+            .map(|(h, _)| *h)
+            .collect();
+        for h in gone {
+            self.stop_providing(h);
         }
     }
 
@@ -793,8 +1221,20 @@ impl App {
                 return;
             }
             let identity = me.identity.clone();
+            me.remember_announced(hash, &name);
             loop {
-                let (state, ok) = match catalog::publish_kind(
+                // Prima il turno, poi il controllo del traffico: così chi aspetta in coda non
+                // passa in massa appena il traffico scende per un attimo.
+                let permit = ANNOUNCE_LIMIT.acquire().await;
+                while control
+                    .traffic()
+                    .is_some_and(|t| t.bps_down + t.bps_up > ANNOUNCE_TRAFFIC_CAP)
+                {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                }
+                let hex = hash.to_hex().to_string();
+                let hints = me.hints_for(&hex);
+                let published = catalog::publish_hinted(
                     &control,
                     &identity,
                     *hash.as_bytes(),
@@ -802,23 +1242,41 @@ impl App {
                     size,
                     &name,
                     &[],
+                    &hints,
                 )
                 .await
-                {
+                .map(|(n, used)| {
+                    if n > 0 {
+                        me.set_hints(&hex, used);
+                    }
+                    n
+                });
+                drop(permit);
+                let (state, ok) = match published {
                     Ok(0) => (
-                        "condiviso, annuncio nel catalogo non riuscito: riprovo tra 2 minuti"
-                            .to_string(),
+                        crate::tr!("cli.app.share_announce_failed").to_string(),
                         false,
                     ),
                     Ok(n) => (
-                        format!("condiviso e annunciato sotto {n} parole chiave"),
+                        crate::tr!("cli.app.condiviso_e_annunciato_sotto_parole", n),
                         true,
                     ),
                     Err(e) => (
-                        format!("condiviso, annuncio fallito ({e:#}): riprovo tra 2 minuti"),
+                        crate::tr!(
+                            "cli.app.condiviso_annuncio_fallito_riprovo_tra",
+                            format!("{e:#}")
+                        ),
                         false,
                     ),
                 };
+                {
+                    let mut ok_set = me.announced_ok.lock().unwrap();
+                    if ok {
+                        ok_set.insert(hash);
+                    } else {
+                        ok_set.remove(&hash);
+                    }
+                }
                 let hex_hash = hash.to_hex().to_string();
                 for info in me.shares.lock().unwrap().values_mut() {
                     if info.hash.as_deref() == Some(hex_hash.as_str()) {
@@ -832,8 +1290,11 @@ impl App {
                             .replace("annunciato", "annunciata");
                     }
                 }
+                // Ritardo diverso per ogni file (fino a 10 minuti), così le ripubblicazioni non
+                // partono tutte insieme.
+                let jitter = Duration::from_secs(u64::from(hash.as_bytes()[0]) * 600 / 255);
                 tokio::time::sleep(if ok {
-                    REANNOUNCE_EVERY
+                    REANNOUNCE_EVERY + jitter
                 } else {
                     Duration::from_secs(120)
                 })
@@ -845,6 +1306,7 @@ impl App {
             Provided {
                 main: task.abort_handle(),
                 serve: serve_slot,
+                announced: announce.then_some(kind),
             },
         );
     }
@@ -894,11 +1356,11 @@ impl App {
     /// Scarica un file condiviso in privato, dal suo codice.
     pub fn enqueue_code(self: &Arc<Self>, code: &str) -> Result<()> {
         let c = ShareCode::parse(code)
-            .context("codice non valido: deve essere latens:<hash>#<chiave>")?;
+            .with_context(|| crate::tr!("cli.app.codice_non_valido_deve_essere"))?;
         let key = hex(&c.key);
         self.enqueue(
             Hash::from_bytes(c.hash),
-            "file privato".into(),
+            crate::tr!("cli.app.private_file"),
             DlKind::Private(key),
         );
         Ok(())
@@ -912,7 +1374,7 @@ impl App {
             let d = dl
                 .iter()
                 .find(|d| d.hash == hash)
-                .context("download non trovato")?;
+                .with_context(|| crate::tr!("cli.app.download_non_trovato"))?;
             (d.name.clone(), d.kind.clone())
         };
         // Un tentativo programmato (stato "fonti") va annullato, o partirebbe due volte.
@@ -938,7 +1400,7 @@ impl App {
             let pos = dl
                 .iter()
                 .position(|d| d.hash == hash)
-                .context("download non trovato")?;
+                .with_context(|| crate::tr!("cli.app.download_non_trovato"))?;
             dl.remove(pos)
         };
         if let Some(t) = removed.task {
@@ -957,8 +1419,12 @@ impl App {
             .iter()
             .find(|d| d.hash == hash)
             .and_then(|d| d.path.clone())
-            .context("percorso del download non disponibile")?;
-        anyhow::ensure!(path.exists(), "{} non esiste più", path.display());
+            .with_context(|| crate::tr!("cli.app.percorso_del_download_non_disponibile"))?;
+        anyhow::ensure!(
+            path.exists(),
+            "{}",
+            crate::tr!("cli.app.non_esiste_piu", path.display())
+        );
         reveal_in_file_manager(&path)
     }
 
@@ -989,7 +1455,8 @@ impl App {
         let result: Result<PathBuf> = async {
             anyhow::ensure!(
                 !relays.current().is_empty(),
-                "nessun relay noto: aggiungine uno nelle impostazioni o attendi la directory della rete"
+                "{}",
+                crate::tr!("cli.app.nessun_relay_noto_aggiungine_uno")
             );
             let me = self.clone();
             let watcher = tokio::spawn(async move {
@@ -1003,17 +1470,27 @@ impl App {
                 }
             });
             let p = self.progress_of(hash);
-            let res = fetch(&control, &self.store, &relays, hash, kind.content(), &opts, p).await;
+            let res = fetch(
+                &control,
+                &self.store,
+                &relays,
+                hash,
+                kind.content(),
+                &opts,
+                p,
+            )
+            .await;
             watcher.abort();
             res?;
             fetch_failed.store(false, Ordering::Relaxed);
             if folder.is_file() {
                 anyhow::bail!(
-                    "la cartella dei download {} esiste già come file: rinomina quel file o scegli un'altra cartella nelle impostazioni, poi premi Riprova",
-                    folder.display()
+                    "{}",
+                    crate::tr!("cli.app.la_cartella_dei_download_esiste", folder.display())
                 );
             }
-            std::fs::create_dir_all(&folder).with_context(|| format!("creazione {}", folder.display()))?;
+            std::fs::create_dir_all(&folder)
+                .with_context(|| crate::tr!("cli.app.creazione", folder.display()))?;
             match &kind {
                 DlKind::File => {
                     let out = unique_path(&folder, &sanitize_name(&name));
@@ -1022,7 +1499,8 @@ impl App {
                 }
                 DlKind::Folder => content::export_folder(&self.store, hash, &folder, &name).await,
                 DlKind::Private(key) => {
-                    let code = ShareCode::parse(&format!("{}#{key}", hash.to_hex())).context("chiave non valida")?;
+                    let code = ShareCode::parse(&format!("{}#{key}", hash.to_hex()))
+                        .with_context(|| crate::tr!("cli.app.chiave_non_valida"))?;
                     content::open_private(&self.store, &code, &folder).await
                 }
             }
@@ -1032,7 +1510,7 @@ impl App {
         match &result {
             Ok(_) => self.reputation.record_ok(hash.as_bytes(), &pubs),
             // Nessuno ha mai risposto: chi lo ha annunciato non lo aveva (o non c'è più).
-            Err(e) if format!("{e:#}").contains(NO_PROVIDER) => {
+            Err(e) if is_error::<NoProvider>(e) => {
                 self.reputation.record_ghost(hash.as_bytes(), &pubs)
             }
             Err(_) => {}
@@ -1112,7 +1590,7 @@ impl App {
             .control
             .get()
             .cloned()
-            .context("rete dei messaggi non ancora pronta")?;
+            .with_context(|| crate::tr!("cli.app.rete_dei_messaggi_non_ancora"))?;
         let hits = catalog::search(&control, query).await?;
         let mut seen = self.publishers.lock().unwrap();
         let mut out: Vec<_> = hits
@@ -1141,7 +1619,8 @@ impl App {
                 .unwrap()
                 .iter()
                 .any(|d| d.hash == hash),
-            "download non trovato"
+            "{}",
+            crate::tr!("cli.app.download_non_trovato")
         );
         let pubs = self.publishers_of(hash);
         if reported {
@@ -1265,7 +1744,7 @@ fn reveal_in_file_manager(path: &Path) -> Result<()> {
         std::process::Command::new("explorer.exe")
             .arg(arg)
             .spawn()
-            .context("apertura di Esplora file")?;
+            .with_context(|| crate::tr!("cli.app.apertura_di_esplora_file"))?;
         Ok(())
     }
     #[cfg(not(windows))]
@@ -1275,7 +1754,7 @@ fn reveal_in_file_manager(path: &Path) -> Result<()> {
         } else {
             path.parent().unwrap_or(path)
         };
-        open::that(dir).context("apertura della cartella")
+        open::that(dir).with_context(|| crate::tr!("cli.app.apertura_della_cartella"))
     }
 }
 
@@ -1347,13 +1826,55 @@ pub fn unique_path(folder: &Path, name: &str) -> PathBuf {
 /// Avvia app e interfaccia web, apre il browser (se non headless) e resta in esecuzione.
 pub async fn run_blocking_web(data_dir: PathBuf, headless: bool) -> Result<()> {
     let app = App::start(data_dir).await?;
-    let url = crate::web::serve(app).await?;
-    println!("interfaccia: {url}");
+    let url = crate::web::serve(app.clone()).await?;
+    println!("{}", crate::tr!("cli.app.interfaccia", url));
     if !headless {
         let _ = open::that(&url);
     }
-    tokio::signal::ctrl_c().await?;
+    shutdown_signal().await;
+    println!("{}", crate::tr!("cli.app.withdrawing"));
+    app.shutdown().await;
     Ok(())
+}
+
+/// Ctrl+C, oppure (su Linux) SIGTERM da systemd o kill.
+pub async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        if let Ok(mut term) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = term.recv() => {}
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
+}
+
+fn load_hash_cache(dir: &Path) -> Vec<CachedHash> {
+    load_json_list(&dir.join(HASH_CACHE_FILE))
+}
+
+fn load_json_list<T: serde::de::DeserializeOwned>(path: &Path) -> Vec<T> {
+    std::fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+fn load_announced(dir: &Path) -> Vec<Announced> {
+    std::fs::read(dir.join(ANNOUNCED_FILE))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+fn save_announced(dir: &Path, list: &[Announced]) {
+    if let Ok(b) = serde_json::to_vec_pretty(list) {
+        let _ = std::fs::write(dir.join(ANNOUNCED_FILE), b);
+    }
 }
 
 #[cfg(test)]

@@ -39,7 +39,10 @@ pub async fn build_folder(store: &Store, dir: &Path) -> Result<BuiltFolder> {
     let mut files = Vec::new();
     crate::app::collect_files(dir, &mut files, 0);
     if files.is_empty() {
-        bail!("la cartella {} non contiene file", dir.display());
+        bail!(
+            "{}",
+            crate::tr!("cli.content.la_cartella_non_contiene_file", dir.display())
+        );
     }
     files.sort_by(|a, b| a.0.cmp(&b.0));
     let mut collection = Collection::default();
@@ -47,7 +50,7 @@ pub async fn build_folder(store: &Store, dir: &Path) -> Result<BuiltFolder> {
     for (path, len, _) in &files {
         let rel = path
             .strip_prefix(dir)
-            .context("percorso fuori dalla cartella")?;
+            .with_context(|| crate::tr!("cli.content.percorso_fuori_dalla_cartella"))?;
         let name = rel
             .components()
             .map(|c| c.as_os_str().to_string_lossy().to_string())
@@ -61,7 +64,7 @@ pub async fn build_folder(store: &Store, dir: &Path) -> Result<BuiltFolder> {
                 mode: ImportMode::TryReference,
             })
             .await
-            .with_context(|| format!("importazione di {}", path.display()))?;
+            .with_context(|| crate::tr!("cli.content.importazione_di", path.display()))?;
         collection.push(name, tag.hash);
         size += len;
     }
@@ -69,7 +72,7 @@ pub async fn build_folder(store: &Store, dir: &Path) -> Result<BuiltFolder> {
     let tag = collection
         .store(store)
         .await
-        .map_err(|e| anyhow!("salvataggio della cartella: {e}"))?;
+        .map_err(|e| anyhow!(crate::tr!("cli.content.salvataggio_della_cartella", e)))?;
     Ok(BuiltFolder {
         root: tag.hash(),
         size,
@@ -105,9 +108,10 @@ pub async fn export_folder(
 ) -> Result<PathBuf> {
     let collection = Collection::load(root, store)
         .await
-        .map_err(|e| anyhow!("cartella non valida: {e}"))?;
+        .map_err(|e| anyhow!(crate::tr!("cli.content.cartella_non_valida", e)))?;
     let base = unique_path(folder, &sanitize_name(name));
-    std::fs::create_dir_all(&base).with_context(|| format!("creazione {}", base.display()))?;
+    std::fs::create_dir_all(&base)
+        .with_context(|| crate::tr!("cli.app.creazione", base.display()))?;
     for (rel, hash) in collection.iter() {
         let out = base.join(safe_relative(rel));
         if let Some(parent) = out.parent() {
@@ -117,7 +121,7 @@ pub async fn export_folder(
             .blobs()
             .export(*hash, &out)
             .await
-            .with_context(|| format!("scrittura di {}", out.display()))?;
+            .with_context(|| crate::tr!("cli.content.scrittura_di", out.display()))?;
     }
     Ok(base)
 }
@@ -164,9 +168,10 @@ pub fn save_private(data_dir: &Path, list: &[PrivateShare]) -> Result<()> {
 /// Cifra `src` in una copia dentro `data_dir/privati`, la importa nello store e restituisce
 /// la condivisione con il suo codice.
 pub async fn create_private(store: &Store, data_dir: &Path, src: &Path) -> Result<PrivateShare> {
-    let meta = std::fs::metadata(src).with_context(|| format!("{} non trovato", src.display()))?;
+    let meta = std::fs::metadata(src)
+        .with_context(|| crate::tr!("cli.content.non_trovato", src.display()))?;
     if !meta.is_file() {
-        bail!("{} non è un file", src.display());
+        bail!("{}", crate::tr!("cli.content.non_e_un_file", src.display()));
     }
     let name = src
         .file_name()
@@ -190,7 +195,7 @@ pub async fn create_private(store: &Store, data_dir: &Path, src: &Path) -> Resul
             mode: ImportMode::TryReference,
         })
         .await
-        .context("importazione della copia cifrata")?;
+        .with_context(|| crate::tr!("cli.content.importazione_della_copia_cifrata"))?;
     let code = ShareCode {
         hash: *tag.hash.as_bytes(),
         key,
@@ -249,7 +254,7 @@ pub async fn open_private(store: &Store, code: &ShareCode, folder: &Path) -> Res
     }
     ks.apply(&mut head);
     let (name, used) = parse_header(&head)
-        .ok_or_else(|| anyhow!("chiave errata: il file non si apre con questo codice"))?;
+        .ok_or_else(|| anyhow!(crate::tr!("cli.content.chiave_errata_il_file_non")))?;
     std::fs::create_dir_all(folder)?;
     let out = unique_path(folder, &sanitize_name(&name));
     let mut file = std::io::BufWriter::new(std::fs::File::create(&out)?);

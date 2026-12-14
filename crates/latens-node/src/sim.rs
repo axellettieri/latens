@@ -23,7 +23,7 @@ use crate::{
     data::{self, RelayHandle, RelayLimits},
     relays::{self, PowIdentity, RelayBook},
     reputation::{Reputation, Verdict},
-    session::{fetch, FetchOptions, Provider, NO_PROVIDER},
+    session::{fetch, is_error, FetchOptions, NoProvider, Provider},
 };
 
 pub struct SimConfig {
@@ -328,7 +328,7 @@ pub async fn simulate(cfg: SimConfig) -> Result<()> {
                     )
                     .await;
                     if let Err(e) = r {
-                        if format!("{e:#}").contains(NO_PROVIDER) {
+                        if is_error::<NoProvider>(&e) {
                             rep.record_ghost(&h.hash, &h.publisher_ids);
                         }
                     }

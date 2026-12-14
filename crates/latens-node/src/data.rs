@@ -65,12 +65,15 @@ pub async fn spawn_relay(
     public_urls: Vec<String>,
     limits: RelayLimits,
 ) -> Result<(RelayHandle, RelayUrl)> {
-    let outer = bind_tcp(bind).context("bind del relay")?;
+    let outer = bind_tcp(bind).with_context(|| crate::tr!("cli.data.bind_del_relay"))?;
     let outer_addr = outer.local_addr()?;
     let has_public = !public_urls.is_empty();
     let publics: Vec<RelayUrl> = public_urls
         .iter()
-        .map(|u| u.parse().context("URL pubblico del relay non valido"))
+        .map(|u| {
+            u.parse()
+                .with_context(|| crate::tr!("cli.data.url_pubblico_del_relay_non"))
+        })
         .collect::<Result<_>>()?;
     let url: RelayUrl = match publics.first() {
         Some(u) => u.clone(),
@@ -82,8 +85,8 @@ pub async fn spawn_relay(
     let (listener, proxy) = match limits.total.filter(|t| *t > 0) {
         None => (outer, None),
         Some(bps) => {
-            let inner =
-                std::net::TcpListener::bind(("127.0.0.1", 0)).context("bind interno del relay")?;
+            let inner = std::net::TcpListener::bind(("127.0.0.1", 0))
+                .with_context(|| crate::tr!("cli.data.bind_interno_del_relay"))?;
             let inner_addr = inner.local_addr()?;
             outer.set_nonblocking(true)?;
             let outer = tokio::net::TcpListener::from_std(outer)?;
@@ -255,7 +258,7 @@ pub fn bind_tcp(addr: SocketAddr) -> std::io::Result<std::net::TcpListener> {
         })();
         match dual {
             Ok(l) => return Ok(l),
-            Err(e) => println!("IPv6 non disponibile per il relay ({e}): solo IPv4"),
+            Err(e) => println!("{}", crate::tr!("cli.data.ipv_non_disponibile_per_il", e)),
         }
         return std::net::TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, addr.port()));
     }
@@ -307,7 +310,7 @@ pub async fn relay_only_endpoint(
         .await?;
     tokio::time::timeout(Duration::from_secs(20), ep.online())
         .await
-        .with_context(|| format!("{} entro 20 s", crate::session::RELAY_DOWN))?;
+        .map_err(|e| anyhow::Error::from(e).context(crate::session::RelayDown))?;
     Ok(ep)
 }
 

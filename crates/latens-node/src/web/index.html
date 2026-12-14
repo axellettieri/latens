@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="it">
+<html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -33,6 +33,8 @@
   button.main { background: var(--accent); color: #fff; border: 0; border-radius: 7px; padding: 9px 16px; cursor: pointer; font: inherit; font-weight: 600; white-space: nowrap; }
   button.small { background: none; border: 1px solid var(--line); color: var(--text); border-radius: 6px; padding: 4px 10px; cursor: pointer; font: inherit; }
   table { width: 100%; border-collapse: collapse; }
+  .scroll { max-height: 360px; overflow-y: auto; border-bottom: 1px solid var(--line); }
+  .scroll th { position: sticky; top: 0; background: var(--panel); z-index: 1; }
   th { text-align: left; color: var(--muted); font-weight: 500; font-size: 12px; text-transform: uppercase; letter-spacing: .4px; padding: 6px 8px; border-bottom: 1px solid var(--line); }
   td { padding: 8px; border-bottom: 1px solid var(--line); vertical-align: middle; }
   td.num { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
@@ -54,19 +56,21 @@
   h2 { font-size: 15px; margin: 0 0 4px; } .hint { color: var(--muted); font-size: 12px; margin: 6px 0 0; }
   dl { display: grid; grid-template-columns: 220px 1fr; gap: 8px 16px; margin: 0; } dt { color: var(--muted); } dd { margin: 0; }
 label.check { display: flex; gap: .5em; align-items: baseline; } label.check input { width: auto; }
+  .pick { display: none; } body.can-pick .pick { display: inline-block; }
+  select { padding: 8px 10px; border: 1px solid var(--line); border-radius: 7px; background: var(--bg); color: var(--text); font: inherit; }
 </style>
 </head>
 <body>
 <header>
   <h1>Latens<span id="ver"></span></h1>
   <nav>
-    <button data-tab="cerca" class="on">Cerca</button>
-    <button data-tab="download">Download</button>
-    <button data-tab="condivisi">Condivisi</button>
-    <button data-tab="impostazioni">Impostazioni</button>
-    <button data-tab="stato">Stato</button>
+    <button data-tab="cerca" class="on" data-i18n="gui.tab.search"></button>
+    <button data-tab="download" data-i18n="gui.tab.downloads"></button>
+    <button data-tab="condivisi" data-i18n="gui.tab.shared"></button>
+    <button data-tab="impostazioni" data-i18n="gui.tab.settings"></button>
+    <button data-tab="stato" data-i18n="gui.tab.status"></button>
   </nav>
-  <div id="dot"><i></i><span>avvio...</span></div>
+  <div id="dot"><i></i><span></span></div>
 </header>
 <main>
   <div id="warnings"></div>
@@ -74,86 +78,98 @@ label.check { display: flex; gap: .5em; align-items: baseline; } label.check inp
   <section id="cerca" class="on">
     <div class="panel">
       <form id="search-form" class="row">
-        <input type="text" id="q" placeholder="Parole da cercare, per esempio: titolo anno lingua" autofocus>
-        <button class="main" type="submit">Cerca</button>
+        <input type="text" id="q" data-i18n-ph="gui.search.placeholder" autofocus>
+        <button class="main" type="submit" data-i18n="gui.search.button"></button>
+        <button class="small" type="button" id="search-clear" data-i18n-title="gui.search.clear">✕</button>
       </form>
-      <p class="muted" id="search-info" style="margin:10px 0 0">I risultati contengono tutte le parole indicate.</p>
+      <p class="muted" id="search-info" style="margin:10px 0 0" data-i18n="gui.search.hint"></p>
     </div>
-    <div class="panel"><table id="results"><thead><tr><th>Nome</th><th class="num">Dimensione</th><th class="num">Fonti</th><th></th></tr></thead><tbody></tbody></table></div>
+    <div class="panel"><table id="results"><thead><tr><th data-i18n="gui.col.name"></th><th class="num" data-i18n="gui.col.size"></th><th class="num" data-i18n="gui.col.sources"></th><th></th></tr></thead><tbody></tbody></table></div>
   </section>
 
   <section id="download">
     <div class="panel">
-      <h2>Scarica con un codice</h2>
+      <h2 data-i18n="gui.code.title"></h2>
       <form id="code-form" class="row">
-        <input type="text" id="code" placeholder="latens:…#…  (codice ricevuto per un file condiviso in privato)" style="flex:3">
-        <input type="text" id="code-key" placeholder="chiave, se ricevuta a parte" style="flex:1.4">
-        <button class="main" type="submit">Scarica</button>
+        <input type="text" id="code" data-i18n-ph="gui.code.placeholder" style="flex:3">
+        <input type="text" id="code-key" data-i18n-ph="gui.code.key_placeholder" style="flex:1.4">
+        <button class="main" type="submit" data-i18n="gui.code.button"></button>
       </form>
       <p class="hint" id="code-info"></p>
     </div>
-    <div class="panel"><table id="downloads"><thead><tr><th>Nome</th><th>Stato</th><th>Avanzamento</th><th class="num">Fonti</th><th></th></tr></thead><tbody></tbody></table></div>
+    <div class="panel"><table id="downloads"><thead><tr><th data-i18n="gui.col.name"></th><th data-i18n="gui.col.state"></th><th data-i18n="gui.col.progress"></th><th class="num" data-i18n="gui.col.sources"></th><th></th></tr></thead><tbody></tbody></table></div>
   </section>
 
   <section id="condivisi">
     <div class="panel">
-      <h2>Pubblica una cartella intera</h2>
-      <p class="hint" style="margin:0 0 8px">La cartella diventa una sola voce nel catalogo e si scarica tutta, con le sottocartelle. Se il contenuto cambia, viene ripubblicata come nuova versione.</p>
-      <form id="folder-form" class="row">
-        <input type="text" id="folder-path" placeholder="Percorso della cartella, es. D:\Documenti\Progetto">
-        <button class="main" type="submit">Pubblica</button>
+      <h2 data-i18n="gui.sf.title"></h2>
+      <p class="hint" style="margin:0 0 8px" data-i18n="gui.sf.hint"></p>
+      <form id="sf-form" class="row">
+        <input type="text" id="sf-path" data-i18n-ph="gui.sf.placeholder">
+        <button class="small pick" type="button" data-pick="folder" data-add-shared="1" data-i18n="gui.browse"></button>
+        <button class="main" type="submit" data-i18n="gui.sf.add"></button>
       </form>
-      <p class="hint" id="folder-info">Per copiare un percorso: in Esplora file, Maiusc + clic destro sulla cartella → «Copia come percorso».</p>
-      <table id="folders" style="margin-top:12px"><thead><tr><th>Cartella</th><th class="num">File</th><th class="num">Dimensione</th><th>Stato</th><th></th></tr></thead><tbody></tbody></table>
+      <p class="hint" id="sf-info"></p>
+      <div class="scroll" style="margin-top:12px"><table id="sfolders"><thead><tr><th data-i18n="gui.col.folder"></th><th class="num" data-i18n="gui.col.files"></th><th class="num" data-i18n="gui.col.size"></th><th></th></tr></thead><tbody></tbody></table></div>
+      <div class="row" style="justify-content:space-between;align-items:center;margin-top:18px">
+        <h2 id="shares-info" style="margin:0"></h2>
+        <button class="small" id="rescan" data-i18n="gui.shares.rescan"></button>
+      </div>
+      <div class="scroll" style="margin-top:8px"><table id="shares"><thead><tr><th data-i18n="gui.col.shared_file"></th><th class="num" data-i18n="gui.col.size"></th><th data-i18n="gui.col.state"></th></tr></thead><tbody></tbody></table></div>
     </div>
     <div class="panel">
-      <h2>Condividi un file in privato</h2>
-      <p class="hint" style="margin:0 0 8px">Il file viene cifrato e non compare nelle ricerche. Chi riceve il codice può scaricarlo; la parte dopo <b>#</b> è la chiave e si può mandare su un canale diverso.</p>
+      <h2 data-i18n="gui.folder.title"></h2>
+      <p class="hint" style="margin:0 0 8px" data-i18n="gui.folder.hint"></p>
+      <form id="folder-form" class="row">
+        <input type="text" id="folder-path" data-i18n-ph="gui.folder.placeholder">
+        <button class="small pick" type="button" data-pick="folder" data-target="#folder-path" data-i18n="gui.browse"></button>
+        <button class="main" type="submit" data-i18n="gui.folder.button"></button>
+      </form>
+      <p class="hint" id="folder-info"></p>
+      <div class="scroll" style="margin-top:12px"><table id="folders"><thead><tr><th data-i18n="gui.col.folder"></th><th class="num" data-i18n="gui.col.files"></th><th class="num" data-i18n="gui.col.size"></th><th data-i18n="gui.col.state"></th><th></th></tr></thead><tbody></tbody></table></div>
+    </div>
+    <div class="panel">
+      <h2 data-i18n="gui.private.title"></h2>
+      <p class="hint" style="margin:0 0 8px" data-i18n-html="gui.private.hint"></p>
       <form id="private-form" class="row">
-        <input type="text" id="private-path" placeholder="Percorso del file, es. D:\Documenti\contratto.pdf">
-        <button class="main" type="submit">Condividi in privato</button>
+        <input type="text" id="private-path" data-i18n-ph="gui.private.placeholder">
+        <button class="small pick" type="button" data-pick="file" data-target="#private-path" data-i18n="gui.browse"></button>
+        <button class="main" type="submit" data-i18n="gui.private.button"></button>
       </form>
       <p class="hint" id="private-info"></p>
-      <table id="privates" style="margin-top:12px"><thead><tr><th>File</th><th class="num">Dimensione</th><th>Codice</th><th></th></tr></thead><tbody></tbody></table>
-    </div>
-    <div class="panel">
-      <div class="row" style="justify-content:space-between;align-items:center">
-        <h2 id="shares-info" style="margin:0"></h2>
-        <button class="small" id="rescan">Riscandisci ora</button>
-      </div>
-      <table id="shares" style="margin-top:8px"><thead><tr><th>File nelle cartelle condivise</th><th class="num">Dimensione</th><th>Stato</th></tr></thead><tbody></tbody></table>
+      <table id="privates" style="margin-top:12px"><thead><tr><th data-i18n="gui.col.file"></th><th class="num" data-i18n="gui.col.size"></th><th data-i18n="gui.col.code"></th><th></th></tr></thead><tbody></tbody></table>
     </div>
   </section>
 
   <section id="impostazioni">
     <form class="panel" id="cfg">
-      <label>Cartelle condivise <small>una per riga; anche le sottocartelle vengono condivise</small></label>
-      <textarea name="shared_folders"></textarea>
-      <label>Cartella dei download</label>
-      <input type="text" name="download_folder">
-      <label>Relay di partenza <small>uno per riga, facoltativi: gli altri arrivano dalla directory della rete</small></label>
-      <textarea name="relays" placeholder="http://relay.esempio.it:3340"></textarea>
-      <label>Chiave della rete Latens <small>vuota = rete Veilid pubblica (la scelta attuale, finché la rete Latens è piccola)</small></label>
+      <label><span data-i18n="gui.cfg.language"></span></label>
+      <select name="language"></select>
+      <label><span data-i18n="gui.cfg.download_folder"></span></label>
+      <div class="row"><input type="text" name="download_folder"><button class="small pick" type="button" data-pick="folder" data-target="[name=download_folder]" data-i18n="gui.browse"></button></div>
+      <label><span data-i18n="gui.cfg.relays"></span> <small data-i18n="gui.cfg.relays_hint"></small></label>
+      <textarea name="relays" placeholder="http://relay.example.org:3340"></textarea>
+      <label><span data-i18n="gui.cfg.network_key"></span> <small data-i18n="gui.cfg.network_key_hint"></small></label>
       <input type="text" name="network_key">
-      <label>Nodi di bootstrap <small>uno per riga, facoltativi</small></label>
+      <label><span data-i18n="gui.cfg.bootstrap"></span> <small data-i18n="gui.cfg.bootstrap_hint"></small></label>
       <textarea name="bootstrap"></textarea>
-      <label>Porta del relay integrato</label>
+      <label><span data-i18n="gui.cfg.relay_port"></span></label>
       <input type="number" name="relay_port" min="1" max="65535">
-      <label>Porta della rete dei messaggi (Veilid) <small>UDP e TCP; aprila sul router per essere un nodo completo. 0 = casuale</small></label>
+      <label><span data-i18n="gui.cfg.veilid_port"></span> <small data-i18n="gui.cfg.veilid_port_hint"></small></label>
       <input type="number" name="veilid_port" min="0" max="65535">
-      <label>Banda massima del relay per client, in Mbit/s <small>minimo 2: fare da relay è obbligatorio</small></label>
+      <label><span data-i18n="gui.cfg.relay_limit"></span> <small data-i18n="gui.cfg.relay_limit_hint"></small></label>
       <input type="number" name="relay_limit_mbit" min="2">
-      <label>Banda massima totale del relay, in Mbit/s <small>vuoto = nessun tetto; vale per tutti i client insieme</small></label>
+      <label><span data-i18n="gui.cfg.relay_total"></span> <small data-i18n="gui.cfg.relay_total_hint"></small></label>
       <input type="number" name="relay_total_mbit" min="2">
-      <label>URL pubblico fisso del relay <small>di solito vuoto: l'indirizzo attuale viene rilevato e riverificato da solo, anche con IP dinamico</small></label>
+      <label><span data-i18n="gui.cfg.public_url"></span> <small data-i18n="gui.cfg.public_url_hint"></small></label>
       <input type="text" name="relay_public_url">
-      <label>Fornitori in parallelo per download</label>
+      <label><span data-i18n="gui.cfg.max_sources"></span></label>
       <input type="number" name="max_sources" min="1" max="16">
-      <label>Upload contemporanei <small>oltre, gli altri aspettano in coda; chi ha un gettone di contributo passa davanti</small></label>
+      <label><span data-i18n="gui.cfg.max_uploads"></span> <small data-i18n="gui.cfg.max_uploads_hint"></small></label>
       <input type="number" name="max_uploads" min="1" max="32">
-      <label class="check"><input type="checkbox" name="hide_sizes"> Nascondi la dimensione dei download <small>fino a +12% di traffico: il relay vede solo un gradino approssimativo, non il numero di blocchi</small></label>
-      <p><button class="main" type="submit">Salva</button> <span class="muted" id="cfg-info"></span></p>
-      <p class="muted">Rete, bootstrap, relay integrato e numero di upload si applicano al prossimo avvio.</p>
+      <label class="check"><input type="checkbox" name="hide_sizes"> <span data-i18n="gui.cfg.hide_sizes"></span> <small data-i18n="gui.cfg.hide_sizes_hint"></small></label>
+      <p><button class="main" type="submit" data-i18n="gui.cfg.save"></button> <span class="muted" id="cfg-info"></span></p>
+      <p class="muted" data-i18n="gui.cfg.restart_note"></p>
     </form>
   </section>
 
@@ -161,19 +177,27 @@ label.check { display: flex; gap: .5em; align-items: baseline; } label.check inp
     <div class="panel"><dl id="status"></dl></div>
   </section>
 </main>
-
 <script>
+let STR = {}, LANG = "it", DLS = [];
+// Testo tradotto: {0}, {1}… sostituiti dai valori.
+const T = (k, ...a) => (STR[k] ?? k).replace(/\{(\d+)\}/g, (_, i) => a[+i] ?? "");
+function applyI18n() {
+  document.documentElement.lang = LANG;
+  document.querySelectorAll("[data-i18n]").forEach((e) => e.textContent = T(e.dataset.i18n));
+  document.querySelectorAll("[data-i18n-html]").forEach((e) => e.innerHTML = T(e.dataset.i18nHtml));
+  document.querySelectorAll("[data-i18n-ph]").forEach((e) => e.placeholder = T(e.dataset.i18nPh));
+  document.querySelectorAll("[data-i18n-title]").forEach((e) => e.title = T(e.dataset.i18nTitle));
+}
 function byteStr(b) {
   const u = ["B", "KB", "MB", "GB", "TB"]; let i = 0;
   while (b >= 1000 && i < u.length - 1) { b /= 1000; i++; }
   return (i ? b.toFixed(1) : Math.round(b)) + " " + u[i];
 }
 function traffico(t) {
-  const now = "adesso ↓ " + byteStr(t.bps_down) + "/s ↑ " + byteStr(t.bps_up) + "/s, " + t.peers + " nodi";
+  const now = T("gui.traffic.now", byteStr(t.bps_down), byteStr(t.bps_up), t.peers);
   if (t.seconds < 600) return now;  // la stima al giorno solo dopo 10 minuti: all'avvio c'è un picco
   const day = 86400 / t.seconds;
-  return now + "; dall'avvio ↓ " + byteStr(t.total_down) + " ↑ " + byteStr(t.total_up) +
-    " (≈ " + byteStr((t.total_down + t.total_up) * day) + " al giorno)";
+  return now + T("gui.traffic.total", byteStr(t.total_down), byteStr(t.total_up), byteStr((t.total_down + t.total_up) * day));
 }
 const token = new URLSearchParams(location.hash.slice(1)).get("t") || sessionStorage.getItem("latens-token");
 if (token) { sessionStorage.setItem("latens-token", token); history.replaceState(null, "", "/"); }
@@ -187,7 +211,17 @@ async function api(path, opts = {}) {
 const $ = (s) => document.querySelector(s);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const mib = (b) => b >= 1 << 30 ? (b / (1 << 30)).toFixed(2) + " GiB" : b >= 1 << 20 ? (b / (1 << 20)).toFixed(1) + " MiB" : b ? Math.max(1, Math.round(b / 1024)) + " KiB" : "0";
-const STATI = { attesa: "in coda", cerca: "cerco fonti", scarica: "in download", completato: "completato", errore: "errore", fonti: "in attesa di fonti" };
+const stato = (s) => T("gui.dl.state." + s);
+const kindName = (k) => T("gui.kind." + k);
+
+async function loadI18n(lang) {
+  const r = await api("/i18n" + (lang ? "?lang=" + encodeURIComponent(lang) : ""));
+  STR = r.strings; LANG = r.lang;
+  const sel = $("#cfg").language;
+  sel.innerHTML = `<option value="">${esc(T("gui.cfg.language_auto"))}</option>` + r.languages.map(([c, n]) => `<option value="${c}">${esc(n)}</option>`).join("");
+  sel.value = r.chosen || "";
+  applyI18n(); refresh();
+}
 
 document.querySelectorAll("nav button").forEach((b) => b.onclick = () => {
   document.querySelectorAll("nav button, section").forEach((e) => e.classList.remove("on"));
@@ -195,37 +229,58 @@ document.querySelectorAll("nav button").forEach((b) => b.onclick = () => {
   if (b.dataset.tab === "impostazioni") loadConfig();
 });
 
+// Finestra di scelta di cartelle e file (sul computer dove gira Latens; se non c'è, si scrive il percorso).
+document.querySelectorAll("[data-pick]").forEach((b) => b.onclick = async () => {
+  try {
+    const r = await api("/pick", { method: "POST", body: JSON.stringify({ kind: b.dataset.pick }) });
+    if (!r || !r.path) return;
+    if (b.dataset.addShared) await addShared(r.path);
+    else $(b.dataset.target).value = r.path;
+  } catch (err) { alert(err.message); }
+});
+
+async function addShared(path) {
+  try { await post("/shared-folders", { path }); $("#sf-path").value = ""; $("#sf-info").textContent = T("gui.sf.added"); refresh(); }
+  catch (err) { $("#sf-info").textContent = T("gui.error", err.message); }
+}
+$("#sf-form").onsubmit = (e) => { e.preventDefault(); const p = $("#sf-path").value.trim(); if (p) addShared(p); };
+
 $("#search-form").onsubmit = async (e) => {
   e.preventDefault();
   const q = $("#q").value.trim(); if (!q) return;
-  $("#search-info").textContent = "Ricerca in corso...";
+  $("#search-info").textContent = T("gui.search.running");
   const body = $("#results tbody"); body.innerHTML = "";
   try {
     const t = performance.now();
     const hits = await api("/search?q=" + encodeURIComponent(q));
-    $("#search-info").textContent = `${hits.length} risultati in ${((performance.now() - t) / 1000).toFixed(1)} s`;
-    if (!hits.length) body.innerHTML = '<tr><td colspan="4" class="empty">Nessun risultato</td></tr>';
+    $("#search-info").textContent = T("gui.search.results", hits.length, ((performance.now() - t) / 1000).toFixed(1));
+    if (!hits.length) body.innerHTML = `<tr><td colspan="4" class="empty">${esc(T("gui.search.none"))}</td></tr>`;
     const flagged = hits.filter((h) => h.verdict === "segnalato").length;
-    if (flagged) $("#search-info").innerHTML += ` · ${flagged} nascosti perché segnalati da te <a href="#" id="show-flagged">mostra</a>`;
+    if (flagged) $("#search-info").innerHTML += ` · ${esc(T("gui.search.hidden", flagged))} <a href="#" id="show-flagged">${esc(T("gui.search.show"))}</a>`;
     for (const h of hits) {
       const tr = document.createElement("tr");
-      const kindTag = h.kind === "cartella" ? ' <span class="tag cartella">cartella</span>' : "";
+      const kindTag = h.kind === "cartella" ? ` <span class="tag cartella">${esc(kindName("cartella"))}</span>` : "";
       const repTag = h.verdict === "segnalato"
-        ? ' <span class="tag segnalato" title="Tu stesso hai segnalato questo contenuto, o chi lo pubblica, come non corrispondente al nome">segnalato</span>'
+        ? ` <span class="tag segnalato" title="${esc(T("gui.rep.flagged_title"))}">${esc(T("gui.rep.flagged"))}</span>`
         : h.verdict === "sospetto"
-          ? ' <span class="tag sospetto" title="Chi lo pubblica ha già annunciato contenuti che nessuno aveva davvero, o che hai segnalato">sospetto</span>'
+          ? ` <span class="tag sospetto" title="${esc(T("gui.rep.suspect_title"))}">${esc(T("gui.rep.suspect"))}</span>`
           : "";
       if (h.verdict !== "ok") tr.className = h.verdict === "segnalato" ? "bad hidden" : "bad";
-      tr.innerHTML = `<td>${esc(h.name)}${kindTag}${repTag}<div class="hash">${h.hash}</div></td><td class="num">${h.size_mib} MiB</td><td class="num">${h.sources}</td><td class="num"><button class="small">Scarica</button></td>`;
+      const already = DLS.find((d) => d.hash === h.hash);
+      tr.innerHTML = `<td>${esc(h.name)}${kindTag}${repTag}<div class="hash">${h.hash}</div></td><td class="num">${h.size_mib} MiB</td><td class="num">${h.sources}</td><td class="num"><button class="small"${already ? " disabled" : ""}>${esc(already ? stato(already.state) : T("gui.code.button"))}</button></td>`;
       tr.querySelector("button").onclick = async (ev) => {
         await api("/downloads", { method: "POST", body: JSON.stringify({ hash: h.hash, name: h.name, kind: h.kind }) });
-        ev.target.textContent = "In coda"; ev.target.disabled = true; refresh();
+        ev.target.textContent = T("gui.search.queued"); ev.target.disabled = true; refresh();
       };
       body.appendChild(tr);
     }
     const sf = $("#show-flagged");
     if (sf) sf.onclick = (ev) => { ev.preventDefault(); body.querySelectorAll("tr.hidden").forEach((r) => r.classList.remove("hidden")); sf.remove(); };
-  } catch (err) { $("#search-info").textContent = "Errore: " + err.message; }
+  } catch (err) { $("#search-info").textContent = T("gui.error", err.message); }
+};
+
+$("#search-clear").onclick = () => {
+  $("#q").value = ""; $("#results tbody").innerHTML = ""; $("#search-info").textContent = T("gui.search.hint"); $("#q").focus();
 };
 
 $("#rescan").onclick = async () => { await api("/shares/rescan", { method: "POST" }); refresh(); };
@@ -235,26 +290,26 @@ $("#code-form").onsubmit = async (e) => {
   let code = $("#code").value.trim(); if (!code) return;
   const key = $("#code-key").value.trim();
   if (!code.includes("#") && key) code += "#" + key;
-  if (!code.includes("#")) { $("#code-info").textContent = "Manca la chiave: incollala nel secondo campo."; return; }
-  try { await api("/downloads", { method: "POST", body: JSON.stringify({ code }) }); $("#code").value = ""; $("#code-key").value = ""; $("#code-info").textContent = "Aggiunto alla coda."; refresh(); }
-  catch (err) { $("#code-info").textContent = "Errore: " + err.message; }
+  if (!code.includes("#")) { $("#code-info").textContent = T("gui.code.missing_key"); return; }
+  try { await api("/downloads", { method: "POST", body: JSON.stringify({ code }) }); $("#code").value = ""; $("#code-key").value = ""; $("#code-info").textContent = T("gui.code.added"); refresh(); }
+  catch (err) { $("#code-info").textContent = T("gui.error", err.message); }
 };
 $("#folder-form").onsubmit = async (e) => {
   e.preventDefault();
   const path = $("#folder-path").value.trim(); if (!path) return;
-  try { await api("/folders", { method: "POST", body: JSON.stringify({ path }) }); $("#folder-path").value = ""; $("#folder-info").textContent = "Cartella aggiunta: la preparo e la annuncio."; refresh(); }
-  catch (err) { $("#folder-info").textContent = "Errore: " + err.message; }
+  try { await api("/folders", { method: "POST", body: JSON.stringify({ path }) }); $("#folder-path").value = ""; $("#folder-info").textContent = T("gui.folder.added"); refresh(); }
+  catch (err) { $("#folder-info").textContent = T("gui.error", err.message); }
 };
 $("#private-form").onsubmit = async (e) => {
   e.preventDefault();
   const path = $("#private-path").value.trim(); if (!path) return;
-  $("#private-info").textContent = "Cifratura in corso...";
-  try { const p = await api("/private", { method: "POST", body: JSON.stringify({ path }) }); $("#private-path").value = ""; $("#private-info").textContent = "Pronto: copia il codice di " + p.name + " dalla tabella."; refresh(); }
-  catch (err) { $("#private-info").textContent = "Errore: " + err.message; }
+  $("#private-info").textContent = T("gui.private.encrypting");
+  try { const p = await api("/private", { method: "POST", body: JSON.stringify({ path }) }); $("#private-path").value = ""; $("#private-info").textContent = T("gui.private.ready", p.name); refresh(); }
+  catch (err) { $("#private-info").textContent = T("gui.error", err.message); }
 };
 async function copy(text, btn) {
-  try { await navigator.clipboard.writeText(text); const t = btn.textContent; btn.textContent = "Copiato"; setTimeout(() => btn.textContent = t, 1200); }
-  catch { prompt("Copia il testo:", text); }
+  try { await navigator.clipboard.writeText(text); const t = btn.textContent; btn.textContent = T("gui.copied"); setTimeout(() => btn.textContent = t, 1200); }
+  catch { prompt(T("gui.copy_prompt"), text); }
 }
 const post = (path, body) => api(path, { method: "POST", body: JSON.stringify(body) });
 
@@ -262,71 +317,82 @@ const lines = (v) => (v || []).join("\n");
 const unlines = (s) => s.split("\n").map((x) => x.trim()).filter(Boolean);
 async function loadConfig() {
   const c = await api("/config"); const f = $("#cfg");
-  f.shared_folders.value = lines(c.shared_folders); f.download_folder.value = c.download_folder;
+  f.download_folder.value = c.download_folder;
   f.relays.value = lines(c.relays); f.network_key.value = c.network_key || ""; f.bootstrap.value = lines(c.bootstrap);
   f.relay_port.value = c.relay_port; f.veilid_port.value = c.veilid_port; f.relay_limit_mbit.value = c.relay_limit_mbit; f.relay_total_mbit.value = c.relay_total_mbit || "";
   f.relay_public_url.value = c.relay_public_url || ""; f.max_sources.value = c.max_sources; f.max_uploads.value = c.max_uploads; f.hide_sizes.checked = !!c.hide_sizes;
+  f.language.value = c.language || "";
   f.dataset.gui = c.gui_port;
 }
 $("#cfg").onsubmit = async (e) => {
   e.preventDefault(); const f = e.target;
   const cfg = {
-    shared_folders: unlines(f.shared_folders.value), download_folder: f.download_folder.value.trim(),
+    shared_folders: [], download_folder: f.download_folder.value.trim(),
     relays: unlines(f.relays.value), network_key: f.network_key.value.trim() || null, bootstrap: unlines(f.bootstrap.value),
     relay_port: +f.relay_port.value, veilid_port: +f.veilid_port.value, relay_limit_mbit: +f.relay_limit_mbit.value, relay_total_mbit: f.relay_total_mbit.value ? +f.relay_total_mbit.value : null,
     relay_public_url: f.relay_public_url.value.trim() || null, gui_port: +(f.dataset.gui || 0), max_sources: +f.max_sources.value, max_uploads: +f.max_uploads.value, hide_sizes: f.hide_sizes.checked,
+    language: f.language.value || null,
   };
-  try { await api("/config", { method: "POST", body: JSON.stringify(cfg) }); $("#cfg-info").textContent = "Salvato."; loadConfig(); refresh(); }
-  catch (err) { $("#cfg-info").textContent = "Errore: " + err.message; }
+  try { await api("/config", { method: "POST", body: JSON.stringify(cfg) }); await loadI18n(); $("#cfg-info").textContent = T("gui.cfg.saved"); loadConfig(); }
+  catch (err) { $("#cfg-info").textContent = T("gui.error", err.message); }
 };
 
 async function refresh() {
   try {
-    const [st, dls, shares, folders, privates] = await Promise.all([api("/status"), api("/downloads"), api("/shares"), api("/folders"), api("/private")]);
+    const [st, dls, shares, folders, privates, sfolders] = await Promise.all([api("/status"), api("/downloads"), api("/shares"), api("/folders"), api("/private"), api("/shared-folders")]);
+
+    const sfb = $("#sfolders tbody");
+    sfb.innerHTML = sfolders.length ? "" : `<tr><td colspan="4" class="empty">${esc(T("gui.sf.none"))}</td></tr>`;
+    for (const f of sfolders) sfb.insertAdjacentHTML("beforeend", `<tr${f.exists ? "" : ' class="bad"'}><td>${esc(f.path)}${f.exists ? "" : ` <span class="tag sospetto">${esc(T("gui.sf.missing"))}</span>`}</td><td class="num">${f.files}</td><td class="num">${mib(f.size)}</td><td class="num"><button class="small" title="${esc(T("gui.sf.remove_title"))}" aria-label="${esc(T("gui.sf.remove_title"))}" data-unshare="${esc(f.path)}">✕</button></td></tr>`);
+    sfb.querySelectorAll("[data-unshare]").forEach((b) => b.onclick = async () => {
+      if (!confirm(T("gui.sf.remove_confirm"))) return;
+      await post("/shared-folders/remove", { path: b.dataset.unshare }); refresh();
+    });
+    DLS = dls;
     $("#ver").textContent = "v" + st.version;
     const color = { verde: "var(--ok)", giallo: "var(--warn)", rosso: "var(--bad)" }[st.reach?.status] || "var(--muted)";
     $("#dot i").style.background = color;
-    $("#dot span").textContent = st.network.startsWith("pronta") ? "in rete" : st.network;
+    $("#dot span").textContent = st.network_ready ? T("gui.online") : st.network;
     $("#warnings").innerHTML = st.warnings.map((w) => `<div class="warn">${esc(w)}</div>`).join("");
 
     const r = st.reach || {};
     $("#status").innerHTML = [
-      ["Rete dei messaggi", st.network], ["Pseudonimo", st.pseudonym],
-      ["Raggiungibilità", r.summary || "verifica in corso..."], ["IPv4 locale", r.local_ipv4 || "—"],
-      ["IPv4 pubblico (router)", r.external_ipv4 || "—"], ["Porta aperta via UPnP", r.upnp_mapped ? "sì" : "no"],
-      ["IPv6 globale", r.ipv6 || "—"], ["Relay integrato", st.relay.note + (st.relay.url ? " — " + st.relay.url : "")],
-      ["Relay noti", st.relays_known + " (" + st.relays_directory + " dalla directory" + (st.relays_skipped ? ", " + st.relays_skipped + " messi da parte per interruzioni recenti" : "") + ")"],
-      ["Reputazione locale", st.reputation[0] ? st.reputation[0] + " pseudonimi incontrati, " + st.reputation[1] + " segnalati, " + st.reputation[2] + " sospetti (solo su questo computer)" : "nessuno pseudonimo ancora"],
-      ["Traffico rete dei messaggi", st.veilid_traffic ? traffico(st.veilid_traffic) : "—"],
-      ["Porta della rete dei messaggi", st.veilid_port ? st.veilid_port + " UDP/TCP: aprila sul router per essere un nodo completo" : "casuale"],
-      ["Gettoni di contributo", st.tokens[0] + " (" + st.tokens[1] + " già spendibili). Li ricevi restando raggiungibile come relay; si usano per passare davanti nelle code quando la rete conta almeno 20 relay"],
-      ["Upload", st.uploads[0] + " su " + st.uploads[1] + " posti" + (st.uploads[2] + st.uploads[3] ? ", in coda " + (st.uploads[2] + st.uploads[3]) + " (" + st.uploads[2] + " con gettone)" : "")],
-      ["File condivisi", st.shares], ["Download attivi", st.downloads_active],
-    ].map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join("");
+      [T("gui.st.network"), st.network], [T("gui.st.pseudonym"), st.pseudonym],
+      [T("gui.st.reach"), r.summary || T("gui.st.checking")], [T("gui.st.local_ipv4"), r.local_ipv4 || "—"],
+      [T("gui.st.public_ipv4"), r.external_ipv4 || "—"], [T("gui.st.upnp"), r.upnp_mapped ? T("gui.yes") : T("gui.no")],
+      [T("gui.st.ipv6"), r.ipv6 || "—"], [T("gui.st.relay"), st.relay.note + (st.relay.url ? " — " + st.relay.url : "")],
+      [T("gui.st.relays_known"), T("gui.st.relays_known_v", st.relays_known, st.relays_directory) + (st.relays_skipped ? T("gui.st.relays_skipped", st.relays_skipped) : "")],
+      [T("gui.st.reputation"), st.reputation[0] ? T("gui.st.reputation_v", st.reputation[0], st.reputation[1], st.reputation[2]) : T("gui.st.reputation_none")],
+      [T("gui.st.traffic"), st.veilid_traffic ? traffico(st.veilid_traffic) : "—"],
+      [T("gui.st.veilid_port"), st.veilid_port ? T("gui.st.veilid_port_v", st.veilid_port) : T("gui.st.random")],
+      [T("gui.st.tokens"), T("gui.st.tokens_v", st.tokens[0], st.tokens[1])],
+      [T("gui.st.uploads"), T("gui.st.uploads_v", st.uploads[0], st.uploads[1]) + (st.uploads[2] + st.uploads[3] ? T("gui.st.uploads_queue", st.uploads[2] + st.uploads[3], st.uploads[2]) : "")],
+      [T("gui.st.shares"), T("gui.st.shares_v", st.shares, st.announced)], [T("gui.st.downloads"), st.downloads_active],
+    ].map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("");
 
     const db = $("#downloads tbody");
-    db.innerHTML = dls.length ? "" : '<tr><td colspan="5" class="empty">Nessun download</td></tr>';
+    db.innerHTML = dls.length ? "" : `<tr><td colspan="5" class="empty">${esc(T("gui.dl.none"))}</td></tr>`;
     for (const d of dls) {
       const pct = d.pieces_total ? Math.round(100 * d.pieces_done / d.pieces_total) : 0;
-      const quando = (s) => s < 90 ? "tra meno di 2 minuti" : `tra ${Math.round(s / 60)} minuti`;
+      const quando = (s) => s < 90 ? T("gui.dl.retry_soon") : T("gui.dl.retry_in", Math.round(s / 60));
       const detail = d.state === "completato" ? esc(d.path || "")
         : d.state === "errore" ? esc(d.error)
-        : d.state === "fonti" ? `Nessuna fonte disponibile adesso: nuovo tentativo ${quando(d.retry_in || 0)}${d.bytes ? " · " + pct + "% già scaricato" : ""}`
+        : d.state === "fonti" ? esc(T("gui.dl.waiting", quando(d.retry_in || 0)) + (d.bytes ? T("gui.dl.partial", pct) : ""))
         : `${pct}% · ${mib(d.bytes)}`;
       const active = d.state !== "completato" && d.state !== "errore";
-      const kindTag = d.kind !== "file" ? ` <span class="tag ${d.kind}">${d.kind}</span>` : "";
+      const kindTag = d.kind !== "file" ? ` <span class="tag ${d.kind}">${esc(kindName(d.kind))}</span>` : "";
       let acts = "";
-      if (d.state === "completato" && d.path) acts += `<button class="small" data-open="${d.hash}">Apri cartella</button>`;
+      if (d.state === "completato" && d.path) acts += `<button class="small" data-open="${d.hash}" title="${esc(T("gui.dl.open"))}" aria-label="${esc(T("gui.dl.open"))}">📂</button>`;
       if (d.state === "completato" && d.kind !== "privato") acts += d.reported
-        ? `<button class="small" data-unreport="${d.hash}" title="Annulla la segnalazione">Segnalato ✕</button>`
-        : `<button class="small" data-report="${d.hash}" title="Il contenuto non è quello che diceva il nome: non te lo riproporrà più, e chi lo ha pubblicato verrà marcato nelle tue ricerche. Resta sul tuo computer, non viene inviato a nessuno.">Segnala</button>`;
-      if (d.state === "errore") acts += `<button class="small" data-retry="${d.hash}">Riprova</button>`;
-      if (d.state === "fonti") acts += `<button class="small" data-retry="${d.hash}" title="${esc(d.error || "")}">Riprova ora</button>`;
-      acts += `<button class="small" data-remove="${d.hash}" data-active="${active ? 1 : 0}">${active ? "Annulla" : "Rimuovi"}</button>`;
-      db.insertAdjacentHTML("beforeend", `<tr><td>${esc(d.name)}${kindTag}<div class="hash">${d.hash}</div></td><td><span class="tag ${d.state}">${STATI[d.state]}</span></td><td><div class="bar"><b style="width:${d.state === "completato" ? 100 : pct}%"></b></div><div class="muted" style="font-size:12px;margin-top:4px">${detail}</div></td><td class="num">${d.sources}</td><td><div class="actions">${acts}</div></td></tr>`);
+        ? `<button class="small" data-unreport="${d.hash}" title="${esc(T("gui.dl.unreport_title"))}">${esc(T("gui.dl.reported"))}</button>`
+        : `<button class="small" data-report="${d.hash}" title="${esc(T("gui.dl.report_title"))}">${esc(T("gui.dl.report"))}</button>`;
+      if (d.state === "errore") acts += `<button class="small" data-retry="${d.hash}">${esc(T("gui.dl.retry"))}</button>`;
+      if (d.state === "fonti") acts += `<button class="small" data-retry="${d.hash}" title="${esc(d.error || "")}">${esc(T("gui.dl.retry_now"))}</button>`;
+      acts += `<button class="small" data-remove="${d.hash}" data-active="${active ? 1 : 0}">${esc(active ? T("gui.dl.cancel") : T("gui.dl.remove"))}</button>`;
+      db.insertAdjacentHTML("beforeend", `<tr><td>${esc(d.name)}${kindTag}<div class="hash">${d.hash}</div></td><td><span class="tag ${d.state}">${esc(stato(d.state))}</span></td><td><div class="bar"><b style="width:${d.state === "completato" ? 100 : pct}%"></b></div><div class="muted" style="font-size:12px;margin-top:4px">${detail}</div></td><td class="num">${d.sources}</td><td><div class="actions">${acts}</div></td></tr>`);
     }
     db.querySelectorAll("[data-report]").forEach((b) => b.onclick = async () => {
-      if (!confirm("Segnalare che questo contenuto non corrisponde al nome?\n\nLa segnalazione resta solo su questo computer: le prossime ricerche nasconderanno questo contenuto e marcheranno chi lo ha pubblicato.")) return;
+      if (!confirm(T("gui.dl.report_confirm"))) return;
       await post("/downloads/report", { hash: b.dataset.report, reported: true }); refresh();
     });
     db.querySelectorAll("[data-unreport]").forEach((b) => b.onclick = async () => { await post("/downloads/report", { hash: b.dataset.unreport, reported: false }); refresh(); });
@@ -335,39 +401,45 @@ async function refresh() {
       try { await post("/downloads/open", { hash: b.dataset.open }); } catch (err) { alert(err.message); }
     });
     db.querySelectorAll("[data-remove]").forEach((b) => b.onclick = async () => {
-      if (b.dataset.active === "1" && !confirm("Interrompere il download? I pezzi già scaricati restano: riaggiungendolo riparte da lì.")) return;
+      if (b.dataset.active === "1" && !confirm(T("gui.dl.cancel_confirm"))) return;
       await post("/downloads/remove", { hash: b.dataset.remove }); refresh();
     });
 
     const fb = $("#folders tbody");
-    fb.innerHTML = folders.length ? "" : '<tr><td colspan="5" class="empty">Nessuna cartella pubblicata</td></tr>';
-    for (const f of folders) fb.insertAdjacentHTML("beforeend", `<tr><td>${esc(f.name)}<div class="hash">${esc(f.path)}</div></td><td class="num">${f.files}</td><td class="num">${mib(f.size)}</td><td>${esc(f.state)}</td><td><div class="actions"><button class="small" data-unpub="${esc(f.path)}">Smetti</button></div></td></tr>`);
+    fb.innerHTML = folders.length ? "" : `<tr><td colspan="5" class="empty">${esc(T("gui.folder.none"))}</td></tr>`;
+    for (const f of folders) fb.insertAdjacentHTML("beforeend", `<tr><td>${esc(f.name)}<div class="hash">${esc(f.path)}</div></td><td class="num">${f.files}</td><td class="num">${mib(f.size)}</td><td>${esc(f.state)}</td><td><div class="actions"><button class="small" data-unpub="${esc(f.path)}">${esc(T("gui.folder.stop"))}</button></div></td></tr>`);
     fb.querySelectorAll("[data-unpub]").forEach((b) => b.onclick = async () => {
-      if (!confirm("Smettere di pubblicare questa cartella? I file restano dove sono.")) return;
+      if (!confirm(T("gui.folder.stop_confirm"))) return;
       await post("/folders/remove", { path: b.dataset.unpub }); refresh();
     });
 
     const pb = $("#privates tbody");
-    pb.innerHTML = privates.length ? "" : '<tr><td colspan="4" class="empty">Nessuna condivisione privata</td></tr>';
+    pb.innerHTML = privates.length ? "" : `<tr><td colspan="4" class="empty">${esc(T("gui.private.none"))}</td></tr>`;
     for (const p of privates) {
       const [where, key] = p.code.split("#");
-      pb.insertAdjacentHTML("beforeend", `<tr><td>${esc(p.name)}<div class="hash">${esc(p.source)}</div></td><td class="num">${mib(p.size)}</td><td><div class="code">${esc(p.code)}</div></td><td><div class="actions"><button class="small" data-copy="${esc(p.code)}">Copia codice</button><button class="small" data-copy="${esc(where)}">Solo indirizzo</button><button class="small" data-copy="${esc(key)}">Solo chiave</button><button class="small" data-unpriv="${p.hash}">Chiudi</button></div></td></tr>`);
+      pb.insertAdjacentHTML("beforeend", `<tr><td>${esc(p.name)}<div class="hash">${esc(p.source)}</div></td><td class="num">${mib(p.size)}</td><td><div class="code">${esc(p.code)}</div></td><td><div class="actions"><button class="small" data-copy="${esc(p.code)}">${esc(T("gui.private.copy_code"))}</button><button class="small" data-copy="${esc(where)}">${esc(T("gui.private.copy_address"))}</button><button class="small" data-copy="${esc(key)}">${esc(T("gui.private.copy_key"))}</button><button class="small" data-unpriv="${p.hash}">${esc(T("gui.private.close"))}</button></div></td></tr>`);
     }
     pb.querySelectorAll("[data-copy]").forEach((b) => b.onclick = () => copy(b.dataset.copy, b));
     pb.querySelectorAll("[data-unpriv]").forEach((b) => b.onclick = async () => {
-      if (!confirm("Chiudere la condivisione? Il codice smetterà di funzionare e la copia cifrata verrà cancellata (il file originale resta).")) return;
+      if (!confirm(T("gui.private.close_confirm"))) return;
       await post("/private/remove", { hash: b.dataset.unpriv }); refresh();
     });
 
-    $("#shares-info").textContent = `${shares.length} file nelle cartelle condivise (impostazioni)`;
+    $("#shares-info").textContent = T("gui.shares.count", shares.length);
+    // Con migliaia di file: ordine stabile e una sola scrittura della tabella, solo se cambia.
+    shares.sort((a, b) => a.path.localeCompare(b.path));
+    const sharesHtml = shares.length
+      ? shares.map((s) => `<tr><td>${esc(s.name)}<div class="hash">${esc(s.path)}</div></td><td class="num">${mib(s.size)}</td><td>${esc(s.state)}</td></tr>`).join("")
+      : `<tr><td colspan="3" class="empty">${esc(T("gui.shares.none"))}</td></tr>`;
     const sb = $("#shares tbody");
-    sb.innerHTML = shares.length ? "" : '<tr><td colspan="3" class="empty">Nessun file: aggiungi una cartella nelle impostazioni</td></tr>';
-    for (const s of shares) sb.insertAdjacentHTML("beforeend", `<tr><td>${esc(s.name)}<div class="hash">${esc(s.path)}</div></td><td class="num">${mib(s.size)}</td><td>${esc(s.state)}</td></tr>`);
+    if (lastSharesHtml !== sharesHtml) { sb.innerHTML = sharesHtml; lastSharesHtml = sharesHtml; }
   } catch (err) {
-    $("#dot span").textContent = token ? "interfaccia scollegata: " + err.message : "apri Latens dall'icona vicino all'orologio";
+    $("#dot span").textContent = token ? T("gui.disconnected", err.message) : T("gui.open_from_tray");
   }
 }
-refresh(); setInterval(refresh, 2000);
+let lastSharesHtml = null;
+api("/pick").then((r) => { if (r && r.available) document.body.classList.add("can-pick"); }).catch(() => {});
+loadI18n().catch(() => refresh()); setInterval(refresh, 2000);
 </script>
 </body>
 </html>

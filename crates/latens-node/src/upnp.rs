@@ -101,19 +101,22 @@ pub async fn check_and_map(port: u16) -> Reachability {
 
     let public_v4 = r.external_ipv4.is_some_and(|ip| !is_non_public_v4(ip));
     (r.status, r.summary) = match (public_v4, r.upnp_mapped, r.ipv6) {
-        (true, true, _) => (Status::Verde, format!("porta {port} aperta automaticamente sul router: puoi fare da relay dati")),
+        (true, true, _) => (
+            Status::Verde,
+            crate::tr!("cli.upnp.porta_aperta_automaticamente_sul_router", port),
+        ),
         (true, false, _) => (
             Status::Giallo,
-            format!("IP pubblico ma porta {port} non aperta in automatico: configura il redirect TCP sul router verso {}", r.local_ipv4.map(|i| i.to_string()).unwrap_or_else(|| "questo PC".into())),
+            crate::tr!(
+                "cli.upnp.ip_pubblico_ma_porta_non",
+                port,
+                r.local_ipv4
+                    .map(|i| i.to_string())
+                    .unwrap_or_else(|| crate::tr!("cli.upnp.this_pc"))
+            ),
         ),
-        (false, _, Some(_)) => (
-            Status::Giallo,
-            "niente IPv4 pubblico (CGNAT o router non trovato), ma c'è IPv6: consenti l'ingresso sul firewall IPv6 del router".into(),
-        ),
-        (false, _, None) => (
-            Status::Rosso,
-            "nessun IP pubblico raggiungibile (probabile CGNAT): partecipi solo alla rete dei messaggi".into(),
-        ),
+        (false, _, Some(_)) => (Status::Giallo, crate::tr!("cli.upnp.ipv6_only")),
+        (false, _, None) => (Status::Rosso, crate::tr!("cli.upnp.no_public_ip")),
     };
     r
 }
