@@ -1698,12 +1698,13 @@ fn reveal_in_file_manager(path: &Path) -> Result<()> {
     #[cfg(windows)]
     {
         // explorer vuole "/select," attaccato al percorso, come argomento unico.
+        // Davanti al browser, non dietro.
+        let _front = crate::foreground::Guard::new();
         let mut arg = std::ffi::OsString::from("/select,");
         arg.push(path.as_os_str());
-        let mut cmd = std::process::Command::new("explorer.exe");
-        cmd.arg(arg);
-        // Davanti al browser, non dietro.
-        crate::foreground::spawn_explorer_in_front(cmd)
+        std::process::Command::new("explorer.exe")
+            .arg(arg)
+            .spawn()
             .with_context(|| crate::tr!("cli.app.apertura_di_esplora_file"))?;
         Ok(())
     }
