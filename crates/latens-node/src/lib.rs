@@ -3,11 +3,13 @@
 
 pub mod app;
 pub mod catalog;
+pub mod catalog_db;
 pub mod config;
 pub mod content;
 pub mod control;
 pub mod credits;
 pub mod data;
+pub mod feed;
 pub mod i18n;
 pub mod load;
 pub mod relays;
