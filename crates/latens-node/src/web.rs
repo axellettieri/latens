@@ -136,6 +136,8 @@ struct StatusView {
     uploads: (usize, usize, usize, usize),
     veilid_traffic: Option<crate::control::VeilidTraffic>,
     shares: usize,
+    catalog: crate::app::feed_sync::CatalogStatus,
+    now: u64,
     /// Contenuti (file e cartelle) annunciati con successo nel catalogo.
     announced: usize,
     downloads_active: usize,
@@ -263,6 +265,8 @@ async fn status(State(ctx): State<Ctx>) -> Json<StatusView> {
         uploads: app.slots.status(),
         veilid_traffic: app.control.get().and_then(|c| c.traffic()),
         shares: app.shares.lock().unwrap().len(),
+        catalog: app.catalog_status.lock().unwrap().clone(),
+        now: crate::app::now_secs(),
         announced: app.announced_ok.lock().unwrap().len(),
         downloads_active,
         warnings,

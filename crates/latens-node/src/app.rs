@@ -1,7 +1,7 @@
 //! L'applicazione: un nodo sempre acceso che condivide le cartelle scelte, scarica in coda,
 //! fa da relay se può, e si comanda dall'interfaccia web su localhost.
 
-mod feed_sync;
+pub mod feed_sync;
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -296,6 +296,8 @@ pub struct App {
     pub catalog_db: Mutex<crate::catalog_db::CatalogDb>,
     /// Il nostro registro nel catalogo locale.
     feed: Mutex<feed_sync::LocalFeed>,
+    /// Stato del catalogo locale per la scheda Stato.
+    pub catalog_status: Mutex<feed_sync::CatalogStatus>,
 }
 
 impl App {
@@ -347,6 +349,7 @@ impl App {
                 &data_dir_for_private.join(feed_sync::CATALOG_DB_FILE),
             )?),
             feed: Mutex::new(feed_sync::LocalFeed::load(&data_dir_for_private)),
+            catalog_status: Mutex::new(Default::default()),
             scan_lock: tokio::sync::Mutex::new(()),
         });
 

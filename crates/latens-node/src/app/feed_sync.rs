@@ -30,6 +30,27 @@ const MAX_FEED_BYTES: u64 = 32 * 1024 * 1024;
 /// Blocchi dopo i quali il nostro registro si riscrive in una fotografia.
 const SNAPSHOT_AFTER_BLOCKS: u64 = 500;
 
+/// Stato del catalogo locale, per la scheda Stato.
+#[derive(Debug, Default, Clone, Serialize)]
+pub struct CatalogStatus {
+    /// Sequenza del nostro registro.
+    pub own_seq: u64,
+    /// Ultima pubblicazione della nostra testa riuscita (unix) e ultimo errore.
+    pub head_published: Option<u64>,
+    pub head_error: Option<String>,
+    /// Ultimo giro di lettura delle teste: quando, teste viste, gruppi senza risposta,
+    /// registri copiati, copie fallite.
+    pub last_sync: Option<u64>,
+    pub heads_seen: usize,
+    pub groups_failed: usize,
+    pub feeds_copied: usize,
+    pub feeds_failed: usize,
+    /// Contenuto del database: release, fonti, pubblicatori.
+    pub releases: u64,
+    pub sources: u64,
+    pub publishers: u64,
+}
+
 /// Stato del nostro registro, salvato su disco.
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct LocalFeed {
@@ -186,7 +207,19 @@ impl App {
             now,
             online,
         );
-        let slot = heads::publish_head(&control, &head, feed.head_slot, now).await?;
+        let res = heads::publish_head(&control, &head, feed.head_slot, now).await;
+        {
+            let mut st = self.catalog_status.lock().unwrap();
+            st.own_seq = feed.seq;
+            match &res {
+                Ok(_) => {
+                    st.head_published = Some(now);
+                    st.head_error = None;
+                }
+                Err(e) => st.head_error = Some(format!("{e:#}")),
+            }
+        }
+        let slot = res?;
         let mut f = self.feed.lock().unwrap();
         if f.head_slot != Some(slot) {
             f.head_slot = Some(slot);
@@ -217,6 +250,10 @@ impl App {
                 );
             }
         }
+        // Appena la rete è pronta: la testa subito, non dopo il primo giro.
+        while self.control.get().is_none() {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
         let mut last_heartbeat = 0u64;
         loop {
             if self.control.get().is_some() {
@@ -238,7 +275,8 @@ impl App {
             return;
         };
         let now = now_secs();
-        let (all, _failed) = heads::read_all(&control, now, 8).await;
+        let (all, failed) = heads::read_all(&control, now, 8).await;
+        let seen = all.len();
         let me = self.identity.public();
         let mut todo = Vec::new();
         {
@@ -265,11 +303,30 @@ impl App {
             let (me, limit) = (self.clone(), limit.clone());
             jobs.spawn(async move {
                 let _p = limit.acquire().await;
-                let _ = me.copy_feed(&h).await;
+                me.copy_feed(&h).await.is_ok()
             });
         }
-        while jobs.join_next().await.is_some() {}
-        let _ = self.catalog_db.lock().unwrap().cleanup();
+        let (mut copied, mut bad) = (0, 0);
+        while let Some(r) = jobs.join_next().await {
+            if matches!(r, Ok(true)) {
+                copied += 1;
+            } else {
+                bad += 1;
+            }
+        }
+        let db = self.catalog_db.lock().unwrap();
+        let _ = db.cleanup();
+        let (releases, sources, publishers) = db.counts().unwrap_or_default();
+        drop(db);
+        let mut st = self.catalog_status.lock().unwrap();
+        st.last_sync = Some(now_secs());
+        st.heads_seen = seen;
+        st.groups_failed = failed;
+        st.feeds_copied = copied;
+        st.feeds_failed = bad;
+        st.releases = releases;
+        st.sources = sources;
+        st.publishers = publishers;
     }
 
     /// Scarica (via relay, come una release) un blocco e lo controlla.

@@ -367,7 +367,8 @@ async function refresh() {
       [T("gui.st.veilid_port"), st.veilid_port ? T("gui.st.veilid_port_v", st.veilid_port) : T("gui.st.random")],
       [T("gui.st.tokens"), T("gui.st.tokens_v", st.tokens[0], st.tokens[1])],
       [T("gui.st.uploads"), T("gui.st.uploads_v", st.uploads[0], st.uploads[1]) + (st.uploads[2] + st.uploads[3] ? T("gui.st.uploads_queue", st.uploads[2] + st.uploads[3], st.uploads[2]) : "")],
-      [T("gui.st.shares"), T("gui.st.shares_v", st.shares, st.announced)], [T("gui.st.downloads"), st.downloads_active],
+      [T("gui.st.shares"), T("gui.st.shares_v", st.shares, st.announced)],
+      [T("gui.st.catalog"), catalogLine(st)], [T("gui.st.downloads"), st.downloads_active],
     ].map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("");
 
     const db = $("#downloads tbody");
@@ -438,6 +439,15 @@ async function refresh() {
   }
 }
 let lastSharesHtml = null;
+function ago(now, t) { if (!t) return "—"; const m = Math.max(0, Math.round((now - t) / 60)); return T("gui.st.minutes_ago", m); }
+function catalogLine(st) {
+  const c = st.catalog;
+  let s = T("gui.st.catalog_own", c.own_seq, ago(st.now, c.head_published));
+  if (c.head_error) s += " — " + T("gui.error", c.head_error);
+  s += "; " + T("gui.st.catalog_sync", ago(st.now, c.last_sync), c.heads_seen, c.feeds_copied, c.feeds_failed, c.groups_failed);
+  s += "; " + T("gui.st.catalog_db", c.releases, c.sources, c.publishers);
+  return s;
+}
 api("/pick").then((r) => { if (r && r.available) document.body.classList.add("can-pick"); }).catch(() => {});
 loadI18n().catch(() => refresh()); setInterval(refresh, 2000);
 </script>
