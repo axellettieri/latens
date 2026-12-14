@@ -440,7 +440,7 @@ async function refresh() {
     // Con migliaia di file: ordine stabile e una sola scrittura della tabella, solo se cambia.
     shares.sort((a, b) => a.path.localeCompare(b.path));
     const sharesHtml = shares.length
-      ? shares.map((s) => `<tr><td>${esc(s.name)}<div class="hash">${esc(s.path)}</div></td><td class="num">${mib(s.size)}</td><td>${esc(s.state)}</td></tr>`).join("")
+      ? shares.map((s) => `<tr><td>${esc(s.name)}${s.catalog_name ? `<div class="muted" style="font-size:12px">${esc(T("gui.shares.catalog_name", s.catalog_name))}</div>` : ""}<div class="hash">${esc(s.path)}</div></td><td class="num">${mib(s.size)}</td><td>${esc(s.state)}</td></tr>`).join("")
       : `<tr><td colspan="3" class="empty">${esc(T("gui.shares.none"))}</td></tr>`;
     const sb = $("#shares tbody");
     if (lastSharesHtml !== sharesHtml) { sb.innerHTML = sharesHtml; lastSharesHtml = sharesHtml; }

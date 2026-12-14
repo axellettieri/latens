@@ -80,7 +80,7 @@ const DIRECTORY_REFRESH_EVERY: Duration = Duration::from_secs(5 * 60);
 /// Una verifica di raggiungibilità riuscita vale per questo tempo (o finché l'URL non cambia).
 const PROBE_VALID_FOR: Duration = Duration::from_secs(30 * 60);
 
-pub(crate) fn now_secs() -> u64 {
+pub fn now_secs() -> u64 {
     now()
 }
 
@@ -100,6 +100,9 @@ pub struct ShareInfo {
     pub state: String,
     #[serde(skip)]
     pub modified: u64,
+    /// Nome nel catalogo, quando è diverso (tagliato o corretto a mano).
+    #[serde(skip_deserializing)]
+    pub catalog_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1088,6 +1091,7 @@ impl App {
                                 hash: Some(c.hash.clone()),
                                 state: crate::tr!("cli.app.shared"),
                                 modified,
+                                catalog_name: None,
                             },
                         );
                         self.provide(hash, size, name, ContentKind::File, true);
@@ -1104,6 +1108,7 @@ impl App {
                     hash: None,
                     state: crate::tr!("cli.app.hashing"),
                     modified,
+                    catalog_name: None,
                 },
             );
             // Riferimento al file nella sua posizione: nessuna copia, niente spazio raddoppiato.

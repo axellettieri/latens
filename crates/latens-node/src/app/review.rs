@@ -81,6 +81,28 @@ impl App {
             .unwrap_or_else(|| name.to_string())
     }
 
+    /// Le condivisioni per la scheda Condivisi, con il nome nel catalogo quando è diverso.
+    pub fn shares_view(&self) -> Vec<super::ShareInfo> {
+        let review = self.review.lock().unwrap();
+        self.shares
+            .lock()
+            .unwrap()
+            .values()
+            .cloned()
+            .map(|mut s| {
+                let in_catalog = s
+                    .hash
+                    .as_ref()
+                    .and_then(|h| review.names.get(h).cloned())
+                    .unwrap_or_else(|| normalize_name(&s.name).0);
+                if in_catalog != s.name {
+                    s.catalog_name = Some(in_catalog);
+                }
+                s
+            })
+            .collect()
+    }
+
     pub fn review_view(&self) -> ReviewView {
         let review = self.review.lock().unwrap().clone();
         let mut names = Vec::new();

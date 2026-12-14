@@ -518,7 +518,7 @@ async fn remove_private(
 }
 
 async fn shares(State(ctx): State<Ctx>) -> Json<Vec<crate::app::ShareInfo>> {
-    Json(ctx.app.shares.lock().unwrap().values().cloned().collect())
+    Json(ctx.app.shares_view())
 }
 
 async fn review(State(ctx): State<Ctx>) -> Json<crate::app::review::ReviewView> {
