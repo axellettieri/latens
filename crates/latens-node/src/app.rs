@@ -280,6 +280,8 @@ pub struct App {
     /// L'elenco delle voci annunciate è cambiato e va salvato (lo si salva a ogni scansione e
     /// alla chiusura, non a ogni file: con migliaia di file sarebbero troppe scritture).
     announced_dirty: std::sync::atomic::AtomicBool,
+    /// Avvio dell'app (per non allarmare nei primi minuti, quando i relay arrivano ancora).
+    pub started_at: std::time::Instant,
     /// Una scansione delle condivisioni alla volta.
     scan_lock: tokio::sync::Mutex<()>,
 }
@@ -328,6 +330,7 @@ impl App {
             announced: Mutex::new(load_announced(&data_dir_for_private)),
             announced_ok: Mutex::new(Default::default()),
             announced_dirty: Default::default(),
+            started_at: std::time::Instant::now(),
             scan_lock: tokio::sync::Mutex::new(()),
         });
 
@@ -1220,13 +1223,15 @@ impl App {
             let identity = me.identity.clone();
             me.remember_announced(hash, &name);
             loop {
+                // Prima il turno, poi il controllo del traffico: così chi aspetta in coda non
+                // passa in massa appena il traffico scende per un attimo.
+                let permit = ANNOUNCE_LIMIT.acquire().await;
                 while control
                     .traffic()
                     .is_some_and(|t| t.bps_down + t.bps_up > ANNOUNCE_TRAFFIC_CAP)
                 {
                     tokio::time::sleep(Duration::from_secs(5)).await;
                 }
-                let permit = ANNOUNCE_LIMIT.acquire().await;
                 let hex = hash.to_hex().to_string();
                 let hints = me.hints_for(&hex);
                 let published = catalog::publish_hinted(

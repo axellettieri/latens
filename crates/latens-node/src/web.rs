@@ -223,7 +223,12 @@ async fn status(State(ctx): State<Ctx>) -> Json<StatusView> {
     let mut warnings = Vec::new();
     let relays_known = app.relays.current().len();
     if relays_known == 0 {
-        warnings.push(crate::tr!("cli.web.warn_no_relay"));
+        // Nei primi minuti i relay arrivano ancora dalla rete: non è un problema.
+        if app.started_at.elapsed() < std::time::Duration::from_secs(180) {
+            warnings.push(crate::tr!("cli.web.searching_relays"));
+        } else {
+            warnings.push(crate::tr!("cli.web.warn_no_relay"));
+        }
     }
     if cfg.veilid_port == 0 {
         warnings.push(crate::tr!("cli.web.warn_random_port"));

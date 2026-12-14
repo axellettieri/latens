@@ -208,6 +208,7 @@
  "cli.web.bad_hash": "ongeldige hash",
  "cli.web.bad_token": "token ontbreekt of is onjuist",
  "cli.web.host_not_allowed": "host niet toegestaan",
+ "cli.web.searching_relays": "Bezig met zoeken naar de relays van het netwerk…",
  "cli.web.warn_no_relay": "Geen bekende relay: wacht op de netwerkgids of voeg een startrelay toe in de instellingen.",
  "cli.web.warn_no_shared": "Geen gedeelde map.",
  "cli.web.warn_random_port": "Willekeurige poort voor het berichtennetwerk: met een vaste, op de router geopende poort draagt de node bij aan het netwerk.",

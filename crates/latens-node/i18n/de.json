@@ -208,6 +208,7 @@
  "cli.web.bad_hash": "ungültiger Hash",
  "cli.web.bad_token": "Token fehlt oder ist falsch",
  "cli.web.host_not_allowed": "Host nicht erlaubt",
+ "cli.web.searching_relays": "Suche nach den Relays des Netzes…",
  "cli.web.warn_no_relay": "Kein bekanntes Relay: warte auf das Netzverzeichnis oder füge in den Einstellungen ein Start-Relay hinzu.",
  "cli.web.warn_no_shared": "Kein freigegebener Ordner.",
  "cli.web.warn_random_port": "Zufälliger Port für das Nachrichtennetz: mit einem festen, am Router geöffneten Port trägt der Knoten zum Netz bei.",

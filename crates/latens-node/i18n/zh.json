@@ -208,6 +208,7 @@
  "cli.web.bad_hash": "哈希无效",
  "cli.web.bad_token": "令牌缺失或错误",
  "cli.web.host_not_allowed": "不允许的主机",
+ "cli.web.searching_relays": "正在寻找网络中的中继…",
  "cli.web.warn_no_relay": "没有已知中继：请等待网络目录，或在设置中添加起始中继。",
  "cli.web.warn_no_shared": "没有共享文件夹。",
  "cli.web.warn_random_port": "消息网络端口是随机的：如果在路由器上开放一个固定端口，节点就能为网络作贡献。",

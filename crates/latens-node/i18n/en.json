@@ -208,6 +208,7 @@
  "cli.web.bad_hash": "invalid hash",
  "cli.web.bad_token": "missing or wrong token",
  "cli.web.host_not_allowed": "host not allowed",
+ "cli.web.searching_relays": "Looking for the network relays…",
  "cli.web.warn_no_relay": "No known relay: wait for the network directory or add a starting relay in the settings.",
  "cli.web.warn_no_shared": "No shared folder.",
  "cli.web.warn_random_port": "Random message network port: with a fixed port opened on the router, the node contributes to the network.",

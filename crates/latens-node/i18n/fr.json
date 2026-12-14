@@ -208,6 +208,7 @@
  "cli.web.bad_hash": "hash non valide",
  "cli.web.bad_token": "jeton manquant ou erroné",
  "cli.web.host_not_allowed": "hôte non autorisé",
+ "cli.web.searching_relays": "Recherche des relais du réseau…",
  "cli.web.warn_no_relay": "Aucun relais connu : attendez l'annuaire du réseau ou ajoutez un relais de départ dans les paramètres.",
  "cli.web.warn_no_shared": "Aucun dossier partagé.",
  "cli.web.warn_random_port": "Port aléatoire pour le réseau de messages : avec un port fixe ouvert sur le routeur, le nœud contribue au réseau.",

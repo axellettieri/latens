@@ -208,6 +208,7 @@
  "cli.web.bad_hash": "hash no válido",
  "cli.web.bad_token": "token ausente o incorrecto",
  "cli.web.host_not_allowed": "host no permitido",
+ "cli.web.searching_relays": "Buscando los relays de la red…",
  "cli.web.warn_no_relay": "Ningún relay conocido: espera al directorio de la red o añade un relay inicial en los ajustes.",
  "cli.web.warn_no_shared": "Ninguna carpeta compartida.",
  "cli.web.warn_random_port": "Puerto aleatorio para la red de mensajes: con un puerto fijo abierto en el router, el nodo contribuye a la red.",

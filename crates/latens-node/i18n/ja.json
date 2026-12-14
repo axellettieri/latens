@@ -208,6 +208,7 @@
  "cli.web.bad_hash": "無効なハッシュ",
  "cli.web.bad_token": "トークンがないか誤っています",
  "cli.web.host_not_allowed": "許可されていないホスト",
+ "cli.web.searching_relays": "ネットワークのリレーを探しています…",
  "cli.web.warn_no_relay": "既知のリレーがありません: ネットワークのディレクトリを待つか、設定で開始リレーを追加してください。",
  "cli.web.warn_no_shared": "共有フォルダーがありません。",
  "cli.web.warn_random_port": "メッセージネットワークのポートがランダムです: ルーターで固定ポートを開けば、ノードはネットワークに貢献できます。",

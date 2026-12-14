@@ -208,6 +208,7 @@
  "cli.web.bad_hash": "nieprawidłowy skrót",
  "cli.web.bad_token": "brak tokenu lub token nieprawidłowy",
  "cli.web.host_not_allowed": "host niedozwolony",
+ "cli.web.searching_relays": "Szukam przekaźników sieci…",
  "cli.web.warn_no_relay": "Brak znanego przekaźnika: poczekaj na katalog sieci lub dodaj przekaźnik startowy w ustawieniach.",
  "cli.web.warn_no_shared": "Brak udostępnionego folderu.",
  "cli.web.warn_random_port": "Losowy port sieci wiadomości: ze stałym portem otwartym na routerze węzeł wspiera sieć.",
