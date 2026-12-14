@@ -1,6 +1,8 @@
 //! L'applicazione: un nodo sempre acceso che condivide le cartelle scelte, scarica in coda,
 //! fa da relay se può, e si comanda dall'interfaccia web su localhost.
 
+mod feed_sync;
+
 use std::{
     collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
@@ -84,6 +86,10 @@ const REACH_EVERY: Duration = Duration::from_secs(5 * 60);
 const DIRECTORY_REFRESH_EVERY: Duration = Duration::from_secs(5 * 60);
 /// Una verifica di raggiungibilità riuscita vale per questo tempo (o finché l'URL non cambia).
 const PROBE_VALID_FOR: Duration = Duration::from_secs(30 * 60);
+
+pub(crate) fn now_secs() -> u64 {
+    now()
+}
 
 fn now() -> u64 {
     SystemTime::now()
@@ -200,6 +206,8 @@ struct Provided {
     serve: Arc<Mutex<Option<AbortHandle>>>,
     /// Annunciato nel catalogo (file delle cartelle condivise o cartella pubblicata).
     announced: Option<ContentKind>,
+    /// Dimensione e nome con cui è annunciato (per il registro del catalogo locale).
+    meta: Option<(u64, String)>,
 }
 
 /// Una voce che abbiamo annunciato nel catalogo: basta a ritirarla.
@@ -284,6 +292,10 @@ pub struct App {
     pub started_at: std::time::Instant,
     /// Una scansione delle condivisioni alla volta.
     scan_lock: tokio::sync::Mutex<()>,
+    /// Catalogo locale replicato (fase 10).
+    pub catalog_db: Mutex<crate::catalog_db::CatalogDb>,
+    /// Il nostro registro nel catalogo locale.
+    feed: Mutex<feed_sync::LocalFeed>,
 }
 
 impl App {
@@ -331,6 +343,10 @@ impl App {
             announced_ok: Mutex::new(Default::default()),
             announced_dirty: Default::default(),
             started_at: std::time::Instant::now(),
+            catalog_db: Mutex::new(crate::catalog_db::CatalogDb::open(
+                &data_dir_for_private.join(feed_sync::CATALOG_DB_FILE),
+            )?),
+            feed: Mutex::new(feed_sync::LocalFeed::load(&data_dir_for_private)),
             scan_lock: tokio::sync::Mutex::new(()),
         });
 
@@ -349,6 +365,7 @@ impl App {
         app.resume_downloads();
         tokio::spawn(app.clone().connect());
         tokio::spawn(app.clone().share_loop());
+        tokio::spawn(app.clone().feed_loop());
         tokio::spawn(app.clone().reachability_loop());
         Ok(app)
     }
@@ -629,6 +646,9 @@ impl App {
         self.scan_folders().await;
         self.withdraw_stale().await;
         self.save_announced_if_dirty();
+        if let Err(e) = self.update_feed().await {
+            eprintln!("registro: {e:#}");
+        }
     }
 
     /// Ritira le voci annunciate che non corrispondono più a un contenuto servito.
@@ -732,6 +752,8 @@ impl App {
         let Some(control) = self.control.get().cloned() else {
             return;
         };
+        // Segnale "spento": le nostre release risultano subito non scaricabili.
+        let _ = tokio::time::timeout(Duration::from_secs(10), self.publish_own_head(false)).await;
         let all = self.announced.lock().unwrap().clone();
         // In parallelo: con molti file il tempo a disposizione è poco.
         let mut jobs = tokio::task::JoinSet::new();
@@ -1193,6 +1215,7 @@ impl App {
         if provided.contains_key(&hash) {
             return;
         }
+        let meta = announce.then(|| (size, name.clone()));
         let me = self.clone();
         let serve_slot: Arc<Mutex<Option<AbortHandle>>> = Arc::default();
         let slot = serve_slot.clone();
@@ -1307,6 +1330,7 @@ impl App {
                 main: task.abort_handle(),
                 serve: serve_slot,
                 announced: announce.then_some(kind),
+                meta,
             },
         );
     }

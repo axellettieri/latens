@@ -193,6 +193,11 @@ enum Cmd {
         #[command(flatten)]
         net: NetOpts,
     },
+    /// Elenca le teste dei registri del catalogo locale presenti nella rete (fase 10)
+    Heads {
+        #[command(flatten)]
+        net: NetOpts,
+    },
     /// Cerca nel catalogo i file che contengono tutte le parole indicate
     Search {
         /// Parole da cercare (anche senza virgolette)
@@ -689,6 +694,33 @@ async fn main() -> Result<()> {
                 "{}",
                 latens_node::tr!("cli.main.decifrato_e_salvato_in", saved.display())
             );
+        }
+        Cmd::Heads { net } => {
+            let control = start_control(&net).await?;
+            let t = Instant::now();
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_secs();
+            let (heads, failed) = latens_node::heads::read_all(&control, now, 8).await;
+            control.shutdown().await;
+            println!(
+                "{}",
+                latens_node::tr!(
+                    "cli.main.heads_read",
+                    heads.len(),
+                    failed,
+                    format!("{:.1}", t.elapsed().as_secs_f64())
+                )
+            );
+            for h in &heads {
+                println!(
+                    "{}  seq {:>5}  {:>6} min  {}",
+                    &session::hex(&h.publisher)[..12],
+                    h.seq,
+                    now.saturating_sub(h.time) / 60,
+                    if h.online { "online" } else { "offline" }
+                );
+            }
         }
         Cmd::Search { query, net } => {
             let control = start_control(&net).await?;

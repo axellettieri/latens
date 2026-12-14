@@ -1,0 +1,528 @@
+//! Catalogo locale replicato (fase 10) dentro l'app: il nostro registro costruito dalle
+//! condivisioni, la nostra testa con il segnale di vita, e la copia dei registri degli altri
+//! nel database SQLite.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use iroh_blobs::Hash;
+use latens::{catalog::ContentKind, proto::Bytes32};
+use serde::{Deserialize, Serialize};
+
+use super::{now_secs, App};
+use crate::catalog_db::Applied;
+use crate::feed::{build_blocks, Block, Op, MAX_BLOCK_BYTES};
+use crate::heads::{self, Head, HEARTBEAT_SECS};
+use crate::session::{fetch, FetchOptions};
+
+/// File con lo stato del nostro registro.
+pub(super) const FEED_FILE: &str = "registro.json";
+/// Database del catalogo locale.
+pub(super) const CATALOG_DB_FILE: &str = "catalogo.sqlite";
+/// Ogni quanto si leggono le teste degli altri.
+const SYNC_EVERY: Duration = Duration::from_secs(10 * 60);
+/// Registri copiati in parallelo.
+const FETCH_PARALLEL: usize = 4;
+/// Byte di blocchi al massimo per un registro (tetto contro lo spam).
+const MAX_FEED_BYTES: u64 = 32 * 1024 * 1024;
+/// Blocchi dopo i quali il nostro registro si riscrive in una fotografia.
+const SNAPSHOT_AFTER_BLOCKS: u64 = 500;
+
+/// Stato del nostro registro, salvato su disco.
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct LocalFeed {
+    pub seq: u64,
+    pub last_block: Option<Bytes32>,
+    pub snapshot: Option<(u64, Bytes32)>,
+    /// Voci attive: hash (esadecimale) → (tipo, dimensione, nome).
+    pub entries: BTreeMap<String, (u8, u64, String)>,
+    /// Hash dei blocchi da servire (dall'ultima fotografia in poi).
+    pub blocks: Vec<Bytes32>,
+    /// Voci tolte dall'ultima fotografia.
+    pub removed_since_snapshot: u64,
+    /// Casella della nostra testa nella directory.
+    pub head_slot: Option<(u16, u16)>,
+}
+
+impl LocalFeed {
+    pub fn load(dir: &std::path::Path) -> Self {
+        std::fs::read(dir.join(FEED_FILE))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
+    }
+
+    fn save(&self, dir: &std::path::Path) {
+        if let Ok(b) = serde_json::to_vec(self) {
+            let _ = std::fs::write(dir.join(FEED_FILE), b);
+        }
+    }
+}
+
+fn kind_code(k: &ContentKind) -> u8 {
+    match k {
+        ContentKind::Folder => 1,
+        _ => 0,
+    }
+}
+
+impl App {
+    /// Aggiorna il nostro registro con ciò che serviamo e annunciamo adesso: aggiunge i
+    /// contenuti nuovi, toglie quelli spariti, pubblica i blocchi e la testa.
+    pub(super) async fn update_feed(self: &Arc<Self>) -> Result<()> {
+        let wanted: BTreeMap<String, (u8, u64, String)> = self
+            .provided
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(h, p)| {
+                let kind = p.announced.as_ref()?;
+                let (size, name) = p.meta.clone()?;
+                Some((h.to_hex().to_string(), (kind_code(kind), size, name)))
+            })
+            .collect();
+        let mut feed = self.feed.lock().unwrap().clone();
+        let mut ops = Vec::new();
+        for (h, (kind, size, name)) in &wanted {
+            if feed.entries.get(h) != Some(&(*kind, *size, name.clone())) {
+                if let Ok(hash) = h.parse::<Hash>() {
+                    ops.push(Op::Add {
+                        hash: *hash.as_bytes(),
+                        kind: *kind,
+                        size: *size,
+                        name: name.clone(),
+                    });
+                }
+            }
+        }
+        let mut removed = 0u64;
+        for h in feed.entries.keys() {
+            if !wanted.contains_key(h) {
+                if let Ok(hash) = h.parse::<Hash>() {
+                    ops.push(Op::Remove {
+                        hash: *hash.as_bytes(),
+                    });
+                    removed += 1;
+                }
+            }
+        }
+        if ops.is_empty() && feed.seq > 0 {
+            return Ok(());
+        }
+        // Troppe voci tolte o troppi blocchi: si riparte da una fotografia completa.
+        let snapshot = feed.seq == 0
+            || feed.removed_since_snapshot + removed > (wanted.len() as u64) / 2 + 100
+            || feed.blocks.len() as u64 >= SNAPSHOT_AFTER_BLOCKS;
+        let now = now_secs();
+        let ops = if snapshot {
+            wanted
+                .iter()
+                .filter_map(|(h, (kind, size, name))| {
+                    Some(Op::Add {
+                        hash: *h.parse::<Hash>().ok()?.as_bytes(),
+                        kind: *kind,
+                        size: *size,
+                        name: name.clone(),
+                    })
+                })
+                .collect()
+        } else {
+            ops
+        };
+        let prev = if snapshot { None } else { feed.last_block };
+        let blocks = build_blocks(&self.identity, feed.seq + 1, prev, now, snapshot, ops)?;
+        if snapshot {
+            // I blocchi vecchi non servono più a nessuno.
+            for old in std::mem::take(&mut feed.blocks) {
+                self.stop_providing(Hash::from_bytes(old));
+            }
+            feed.removed_since_snapshot = 0;
+        } else {
+            feed.removed_since_snapshot += removed;
+        }
+        for b in &blocks {
+            let bytes = b.encode();
+            let tag = self.store.add_bytes(bytes.clone()).await?;
+            anyhow::ensure!(*tag.hash.as_bytes() == b.hash(), "hash del blocco diverso");
+            self.provide(
+                tag.hash,
+                bytes.len() as u64,
+                String::new(),
+                ContentKind::File,
+                false,
+            );
+            feed.blocks.push(b.hash());
+            if b.snapshot {
+                feed.snapshot = Some((b.seq, b.hash()));
+            }
+            feed.seq = b.seq;
+            feed.last_block = Some(b.hash());
+            // Anche noi cerchiamo nel nostro catalogo.
+            let db = self.catalog_db.lock().unwrap();
+            let _ = db.heartbeat(&b.publisher, now, true);
+            drop(db);
+            let _ = self.catalog_db.lock().unwrap().apply_block(b, now);
+        }
+        feed.entries = wanted;
+        feed.save(&self.data_dir);
+        *self.feed.lock().unwrap() = feed;
+        self.publish_own_head(true).await
+    }
+
+    /// Scrive la nostra testa (segnale di vita incluso).
+    pub(super) async fn publish_own_head(&self, online: bool) -> Result<()> {
+        let Some(control) = self.control.get().cloned() else {
+            return Ok(());
+        };
+        let feed = self.feed.lock().unwrap().clone();
+        let now = now_secs();
+        let head = Head::new(
+            &self.identity,
+            feed.seq,
+            feed.last_block,
+            feed.snapshot,
+            now,
+            online,
+        );
+        let slot = heads::publish_head(&control, &head, feed.head_slot, now).await?;
+        let mut f = self.feed.lock().unwrap();
+        if f.head_slot != Some(slot) {
+            f.head_slot = Some(slot);
+            f.save(&self.data_dir);
+        }
+        Ok(())
+    }
+
+    /// Segnale di vita periodico e lettura periodica delle teste degli altri.
+    pub(super) async fn feed_loop(self: Arc<Self>) {
+        // Serve di nuovo i blocchi conservati (nostri e altrui).
+        let own = self.feed.lock().unwrap().blocks.clone();
+        let kept = self
+            .catalog_db
+            .lock()
+            .unwrap()
+            .kept_blocks()
+            .unwrap_or_default();
+        for h in own.into_iter().chain(kept) {
+            let hash = Hash::from_bytes(h);
+            if let Ok(bytes) = self.store.blobs().get_bytes(hash).await {
+                self.provide(
+                    hash,
+                    bytes.len() as u64,
+                    String::new(),
+                    ContentKind::File,
+                    false,
+                );
+            }
+        }
+        let mut last_heartbeat = 0u64;
+        loop {
+            if self.control.get().is_some() {
+                let now = now_secs();
+                if now.saturating_sub(last_heartbeat) >= HEARTBEAT_SECS
+                    && self.publish_own_head(true).await.is_ok()
+                {
+                    last_heartbeat = now;
+                }
+                self.sync_catalog().await;
+            }
+            tokio::time::sleep(SYNC_EVERY).await;
+        }
+    }
+
+    /// Legge le teste di tutti e copia i registri che hanno blocchi nuovi.
+    pub(super) async fn sync_catalog(self: &Arc<Self>) {
+        let Some(control) = self.control.get().cloned() else {
+            return;
+        };
+        let now = now_secs();
+        let (all, _failed) = heads::read_all(&control, now, 8).await;
+        let me = self.identity.public();
+        let mut todo = Vec::new();
+        {
+            let db = self.catalog_db.lock().unwrap();
+            for h in all {
+                if h.publisher == me || db.is_blocked(&h.publisher).unwrap_or(true) {
+                    continue;
+                }
+                let _ = db.heartbeat(&h.publisher, h.time, h.online);
+                let local = db
+                    .head(&h.publisher)
+                    .ok()
+                    .flatten()
+                    .map(|(s, _)| s)
+                    .unwrap_or(0);
+                if h.seq > local {
+                    todo.push(h);
+                }
+            }
+        }
+        let limit = Arc::new(tokio::sync::Semaphore::new(FETCH_PARALLEL));
+        let mut jobs = tokio::task::JoinSet::new();
+        for h in todo {
+            let (me, limit) = (self.clone(), limit.clone());
+            jobs.spawn(async move {
+                let _p = limit.acquire().await;
+                let _ = me.copy_feed(&h).await;
+            });
+        }
+        while jobs.join_next().await.is_some() {}
+        let _ = self.catalog_db.lock().unwrap().cleanup();
+    }
+
+    /// Scarica (via relay, come una release) un blocco e lo controlla.
+    async fn get_block(&self, hash: Bytes32) -> Result<Block> {
+        let h = Hash::from_bytes(hash);
+        if let Ok(bytes) = self.store.blobs().get_bytes(h).await {
+            if let Ok(b) = Block::decode_checked(&bytes) {
+                return Ok(b);
+            }
+        }
+        let control = self.control.get().cloned().context("rete non pronta")?;
+        let opts = FetchOptions {
+            max_sources: 1,
+            max_rounds: 2,
+            wallet: None,
+            min_relays_to_spend: usize::MAX,
+            hide_sizes: false,
+        };
+        fetch(
+            &control,
+            &self.store,
+            &self.relays,
+            h,
+            ContentKind::File,
+            &opts,
+            None,
+        )
+        .await?;
+        let bytes = self.store.blobs().get_bytes(h).await?;
+        anyhow::ensure!(bytes.len() <= MAX_BLOCK_BYTES, "blocco troppo grande");
+        let b = Block::decode_checked(&bytes)?;
+        anyhow::ensure!(b.hash() == hash, "blocco diverso da quello chiesto");
+        Ok(b)
+    }
+
+    /// Copia il registro di un pubblicatore fino alla sua testa: risale la catena dall'ultimo
+    /// blocco fino a quello che abbiamo già (o fino a una fotografia), poi applica in ordine.
+    async fn copy_feed(self: &Arc<Self>, head: &Head) -> Result<()> {
+        let local = self
+            .catalog_db
+            .lock()
+            .unwrap()
+            .head(&head.publisher)?
+            .map(|(s, _)| s)
+            .unwrap_or(0);
+        let me = self.clone();
+        let chain = collect_chain(head, local, move |h| {
+            let me = me.clone();
+            async move { me.get_block(h).await }
+        })
+        .await?;
+        let now = now_secs();
+        for b in chain {
+            let applied = self.catalog_db.lock().unwrap().apply_block(&b, now)?;
+            if applied == Applied::Old {
+                continue;
+            }
+            let dropped = self.catalog_db.lock().unwrap().keep_block(&b, now)?;
+            for old in dropped {
+                self.stop_providing(Hash::from_bytes(old));
+            }
+            // Chi ha copiato un blocco lo serve: il registro resta copiabile anche quando il
+            // suo autore è spento.
+            self.provide(
+                Hash::from_bytes(b.hash()),
+                b.encode().len() as u64,
+                String::new(),
+                ContentKind::File,
+                false,
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Risale il registro dall'ultimo blocco della testa fino al primo che ci manca (quello dopo
+/// `local`) o fino a una fotografia, e restituisce i blocchi in ordine di applicazione.
+pub(crate) async fn collect_chain<F, Fut>(head: &Head, local: u64, get: F) -> Result<Vec<Block>>
+where
+    F: Fn(Bytes32) -> Fut,
+    Fut: std::future::Future<Output = Result<Block>>,
+{
+    let Some(mut next) = head.last_block else {
+        return Ok(Vec::new());
+    };
+    let mut chain: Vec<Block> = Vec::new();
+    let mut bytes = 0u64;
+    loop {
+        let b = get(next).await?;
+        anyhow::ensure!(
+            b.publisher == head.publisher,
+            "blocco di un altro pubblicatore"
+        );
+        anyhow::ensure!(b.hash() == next, "blocco diverso da quello chiesto");
+        if let Some(last) = chain.last() {
+            anyhow::ensure!(b.seq + 1 == last.seq, "catena con buchi");
+        }
+        bytes += b.encode().len() as u64;
+        anyhow::ensure!(bytes <= MAX_FEED_BYTES, "registro oltre il tetto");
+        let (seq, prev, snap) = (b.seq, b.prev, b.snapshot);
+        chain.push(b);
+        if snap || seq <= local + 1 {
+            break;
+        }
+        match prev {
+            Some(p) => next = p,
+            None => break,
+        }
+    }
+    chain.reverse();
+    Ok(chain)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::Identity;
+    use crate::catalog_db::CatalogDb;
+    use std::collections::HashMap;
+
+    fn ident() -> Identity {
+        let dir = tempfile::tempdir().unwrap();
+        Identity::load_or_create(dir.path()).unwrap()
+    }
+
+    fn add(n: u32) -> Op {
+        Op::Add {
+            hash: *blake3::hash(&n.to_le_bytes()).as_bytes(),
+            kind: 0,
+            size: 1,
+            name: format!("file {n}.bin"),
+        }
+    }
+
+    /// Un pubblicatore che scrive blocchi: tiene tutti i blocchi in una mappa (la "rete").
+    struct Writer {
+        id: Identity,
+        seq: u64,
+        last: Option<Bytes32>,
+        snapshot: Option<(u64, Bytes32)>,
+        net: HashMap<Bytes32, Block>,
+    }
+
+    impl Writer {
+        fn write(&mut self, snapshot: bool, ops: Vec<Op>) {
+            let prev = if snapshot { None } else { self.last };
+            for b in build_blocks(&self.id, self.seq + 1, prev, 1, snapshot, ops).unwrap() {
+                if b.snapshot {
+                    self.snapshot = Some((b.seq, b.hash()));
+                }
+                self.seq = b.seq;
+                self.last = Some(b.hash());
+                self.net.insert(b.hash(), b);
+            }
+        }
+        fn head(&self) -> Head {
+            Head::new(&self.id, self.seq, self.last, self.snapshot, 1, true)
+        }
+    }
+
+    async fn sync(db: &mut CatalogDb, w: &Writer) -> usize {
+        let local = db
+            .head(&w.id.public())
+            .unwrap()
+            .map(|(s, _)| s)
+            .unwrap_or(0);
+        let net = w.net.clone();
+        let chain = collect_chain(&w.head(), local, |h| {
+            let b = net.get(&h).cloned();
+            async move { b.ok_or_else(|| anyhow::anyhow!("manca")) }
+        })
+        .await
+        .unwrap();
+        let n = chain.len();
+        for b in chain {
+            db.apply_block(&b, 1).unwrap();
+        }
+        n
+    }
+
+    #[tokio::test]
+    async fn copia_incrementale_e_da_fotografia() {
+        let mut w = Writer {
+            id: ident(),
+            seq: 0,
+            last: None,
+            snapshot: None,
+            net: HashMap::new(),
+        };
+        // Fotografia di 2500 voci (3 blocchi), poi due blocchi di modifiche.
+        w.write(true, (0..2500).map(add).collect());
+        w.write(false, vec![add(9000)]);
+        w.write(
+            false,
+            vec![Op::Remove {
+                hash: *blake3::hash(&0u32.to_le_bytes()).as_bytes(),
+            }],
+        );
+        let mut db = CatalogDb::open_in_memory().unwrap();
+        db.heartbeat(&w.id.public(), 1, true).unwrap();
+        // Nodo nuovo: risale fino alla fotografia, 5 blocchi. Tetto per pubblicatore nuovo:
+        // nel test il pubblicatore risulta vecchio (prima vista all'ora 1, applicato all'ora 1)...
+        assert_eq!(sync(&mut db, &w).await, 5);
+        // ...quindi controlliamo solo la testa copiata.
+        assert_eq!(db.head(&w.id.public()).unwrap().unwrap().0, w.seq);
+        // Un blocco in più: si scarica solo quello.
+        w.write(false, vec![add(9001)]);
+        assert_eq!(sync(&mut db, &w).await, 1);
+        // Nuova fotografia: chi era rimasto indietro parte da quella, senza i blocchi vecchi.
+        w.write(false, vec![add(9002)]);
+        w.write(true, vec![add(1), add(2)]);
+        w.write(false, vec![add(3)]);
+        assert_eq!(sync(&mut db, &w).await, 2);
+        assert_eq!(db.head(&w.id.public()).unwrap().unwrap().0, w.seq);
+    }
+
+    #[tokio::test]
+    async fn blocco_mancante_o_estraneo() {
+        let mut w = Writer {
+            id: ident(),
+            seq: 0,
+            last: None,
+            snapshot: None,
+            net: HashMap::new(),
+        };
+        w.write(true, vec![add(1)]);
+        w.write(false, vec![add(2)]);
+        // Un blocco della catena non si trova: la copia fallisce, si riprova al giro dopo.
+        let first = w.net.values().find(|b| b.seq == 1).unwrap().hash();
+        let mut net = w.net.clone();
+        net.remove(&first);
+        let r = collect_chain(&w.head(), 0, |h| {
+            let b = net.get(&h).cloned();
+            async move { b.ok_or_else(|| anyhow::anyhow!("manca")) }
+        })
+        .await;
+        assert!(r.is_err());
+        // Una testa che indica il blocco di un altro pubblicatore: rifiutata.
+        let other = Writer {
+            id: ident(),
+            seq: 0,
+            last: None,
+            snapshot: None,
+            net: HashMap::new(),
+        };
+        let mut fake = w.head();
+        fake.publisher = other.id.public();
+        let net = w.net.clone();
+        let r = collect_chain(&fake, 0, |h| {
+            let b = net.get(&h).cloned();
+            async move { b.ok_or_else(|| anyhow::anyhow!("manca")) }
+        })
+        .await;
+        assert!(r.is_err());
+    }
+}

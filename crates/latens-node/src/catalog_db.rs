@@ -53,6 +53,12 @@ CREATE TABLE IF NOT EXISTS sources (
     PRIMARY KEY (release, publisher)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS sources_by_name ON sources(name);
+CREATE TABLE IF NOT EXISTS kept_blocks (   -- blocchi dei registri altrui che conserviamo e serviamo
+    publisher INTEGER NOT NULL,
+    seq       INTEGER NOT NULL,
+    hash      BLOB NOT NULL,
+    PRIMARY KEY (publisher, seq)
+) WITHOUT ROWID;
 CREATE VIRTUAL TABLE IF NOT EXISTS names_fts USING fts5(
     name, content='names', content_rowid='id', columnsize=0,
     tokenize='unicode61 remove_diacritics 2'
@@ -235,6 +241,58 @@ impl CatalogDb {
         Ok(Applied::Ok { active })
     }
 
+    /// Ricorda un blocco conservato (per servirlo agli altri). Se è una fotografia, i blocchi
+    /// precedenti dello stesso registro non servono più: restituisce i loro hash da buttare.
+    pub fn keep_block(&self, b: &Block, now: u64) -> Result<Vec<Bytes32>> {
+        let pid = self.publisher_id(&b.publisher, now)?;
+        let mut dropped = Vec::new();
+        if b.snapshot {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT hash FROM kept_blocks WHERE publisher = ?1 AND seq < ?2")?;
+            let rows = stmt.query_map(params![pid, b.seq as i64], |r| r.get::<_, Vec<u8>>(0))?;
+            for h in rows {
+                if let Ok(h) = h?.try_into() {
+                    dropped.push(h);
+                }
+            }
+            self.conn.execute(
+                "DELETE FROM kept_blocks WHERE publisher = ?1 AND seq < ?2",
+                params![pid, b.seq as i64],
+            )?;
+        }
+        self.conn.execute(
+            "INSERT OR REPLACE INTO kept_blocks(publisher, seq, hash) VALUES (?1, ?2, ?3)",
+            params![pid, b.seq as i64, &b.hash()[..]],
+        )?;
+        Ok(dropped)
+    }
+
+    /// Tutti i blocchi conservati, con la loro sequenza: da servire all'avvio.
+    pub fn kept_blocks(&self) -> Result<Vec<Bytes32>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT k.hash FROM kept_blocks k JOIN publishers p ON p.id = k.publisher
+             WHERE p.blocked = 0",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
+        Ok(rows
+            .filter_map(|h| h.ok().and_then(|h| h.try_into().ok()))
+            .collect())
+    }
+
+    /// Pubblicatori bloccati (per non scaricarne i blocchi).
+    pub fn is_blocked(&self, pubkey: &Bytes32) -> Result<bool> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT blocked FROM publishers WHERE pubkey = ?1",
+                [&pubkey[..]],
+                |r| r.get::<_, bool>(0),
+            )
+            .optional()?
+            .unwrap_or(false))
+    }
+
     /// Segnale di vita letto dalla testa di un pubblicatore.
     pub fn heartbeat(&self, pubkey: &Bytes32, time: u64, online: bool) -> Result<()> {
         self.publisher_id(pubkey, time)?;
@@ -253,6 +311,10 @@ impl CatalogDb {
         )?;
         self.conn.execute(
             "DELETE FROM sources WHERE publisher = (SELECT id FROM publishers WHERE pubkey = ?1)",
+            [&pubkey[..]],
+        )?;
+        self.conn.execute(
+            "DELETE FROM kept_blocks WHERE publisher = (SELECT id FROM publishers WHERE pubkey = ?1)",
             [&pubkey[..]],
         )?;
         Ok(())
