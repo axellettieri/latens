@@ -218,6 +218,9 @@ pub struct Announced {
     /// Caselle del catalogo in cui sta la voce, per ripubblicarla senza rileggere tutto.
     #[serde(default)]
     pub hints: catalog::SlotHints,
+    /// Ultimo annuncio riuscito (unix). Una voce scaduta da sola non va ritirata dalla rete.
+    #[serde(default)]
+    pub last_ok: u64,
 }
 
 /// Una cartella dei cui file si condivide ciascuno come voce a sé.
@@ -676,6 +679,11 @@ impl App {
             .cloned()
             .collect();
         for a in stale {
+            // Scaduta da sola nel catalogo: basta dimenticarla, senza traffico.
+            if now().saturating_sub(a.last_ok) > latens::catalog::ENTRY_MAX_AGE_SECS {
+                self.forget_announced(&a.hash);
+                continue;
+            }
             if self.withdraw_one(&control, &a).await {
                 self.forget_announced(&a.hash);
             }
@@ -701,6 +709,7 @@ impl App {
             hash,
             name: name.to_string(),
             hints: Default::default(),
+            last_ok: 0,
         });
         self.mark_announced_dirty();
     }
@@ -737,10 +746,9 @@ impl App {
             .iter_mut()
             .find(|a| a.hash == hash)
         {
-            if a.hints != hints {
-                a.hints = hints;
-                self.mark_announced_dirty();
-            }
+            a.hints = hints;
+            a.last_ok = now();
+            self.mark_announced_dirty();
         }
     }
 
@@ -757,7 +765,14 @@ impl App {
         };
         // Segnale "spento": le nostre release risultano subito non scaricabili.
         let _ = tokio::time::timeout(Duration::from_secs(10), self.publish_own_head(false)).await;
-        let all = self.announced.lock().unwrap().clone();
+        let all: Vec<Announced> = self
+            .announced
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|a| now().saturating_sub(a.last_ok) <= latens::catalog::ENTRY_MAX_AGE_SECS)
+            .cloned()
+            .collect();
         // In parallelo: con molti file il tempo a disposizione è poco.
         let mut jobs = tokio::task::JoinSet::new();
         // Molte voci in parallelo, ma non migliaia insieme.
