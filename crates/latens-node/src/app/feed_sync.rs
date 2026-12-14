@@ -45,6 +45,8 @@ pub struct CatalogStatus {
     pub groups_failed: usize,
     pub feeds_copied: usize,
     pub feeds_failed: usize,
+    /// Registri copiati dall'avvio.
+    pub feeds_copied_total: usize,
     /// Contenuto del database: release, fonti, pubblicatori.
     pub releases: u64,
     pub sources: u64,
@@ -90,6 +92,11 @@ fn kind_code(k: &ContentKind) -> u8 {
 }
 
 impl App {
+    /// Voci attive nel nostro registro (file e cartelle condivisi nel catalogo).
+    pub fn feed_entries(&self) -> usize {
+        self.feed.lock().unwrap().entries.len()
+    }
+
     /// Aggiorna il nostro registro con ciò che serviamo e annunciamo adesso: aggiunge i
     /// contenuti nuovi, toglie quelli spariti, pubblica i blocchi e la testa.
     pub(super) async fn update_feed(self: &Arc<Self>) -> Result<()> {
@@ -323,6 +330,7 @@ impl App {
         st.heads_seen = seen;
         st.groups_failed = failed;
         st.feeds_copied = copied;
+        st.feeds_copied_total += copied;
         st.feeds_failed = bad;
         st.releases = releases;
         st.sources = sources;

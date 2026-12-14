@@ -267,7 +267,7 @@ async fn status(State(ctx): State<Ctx>) -> Json<StatusView> {
         shares: app.shares.lock().unwrap().len(),
         catalog: app.catalog_status.lock().unwrap().clone(),
         now: crate::app::now_secs(),
-        announced: app.announced_ok.lock().unwrap().len(),
+        announced: app.feed_entries(),
         downloads_active,
         warnings,
     })
@@ -283,8 +283,10 @@ struct HitView {
     hash: String,
     kind: &'static str,
     name: String,
-    size_mib: u64,
-    sources: usize,
+    size: u64,
+    sources: u64,
+    /// Percentuale di fonti il cui nome contiene le parole cercate.
+    confidence: u8,
     verdict: crate::reputation::Verdict,
 }
 
@@ -292,20 +294,16 @@ async fn search(
     State(ctx): State<Ctx>,
     Query(q): Query<SearchQuery>,
 ) -> Result<Json<Vec<HitView>>, (StatusCode, String)> {
-    let hits = ctx.app.search(&q.q).await.map_err(err)?;
+    let hits = ctx.app.search(&q.q).map_err(err)?;
     Ok(Json(
         hits.into_iter()
-            .take(200)
             .map(|(h, verdict)| HitView {
                 hash: hex(&h.hash),
-                kind: if h.kind == latens::catalog::ContentKind::Folder {
-                    "cartella"
-                } else {
-                    "file"
-                },
+                kind: if h.kind == 1 { "cartella" } else { "file" },
                 name: h.name,
-                size_mib: h.size_mib,
-                sources: h.publishers,
+                size: h.size,
+                sources: h.sources,
+                confidence: h.confidence,
                 verdict,
             })
             .collect(),

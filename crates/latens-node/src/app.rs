@@ -39,16 +39,8 @@ use crate::{
 
 /// Ogni quanto si riscandiscono le cartelle condivise.
 const RESCAN_EVERY: Duration = Duration::from_secs(10 * 60);
-/// Ogni quanto si riannunciano i file nel catalogo.
-const REANNOUNCE_EVERY: Duration = Duration::from_secs(latens::catalog::REANNOUNCE_SECS);
-/// Annunci nel catalogo in corso contemporaneamente: con migliaia di file condivisi non si
-/// inonda la rete dei messaggi.
-static ANNOUNCE_LIMIT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
-
-/// Gli annunci si mettono in pausa finché il traffico della rete dei messaggi (in + out)
-/// supera questa soglia: il primo annuncio di una grande libreria richiede più tempo, ma
-/// non satura la linea né i nodi vicini.
-const ANNOUNCE_TRAFFIC_CAP: u64 = 120 * 1024;
+/// Risultati di ricerca al massimo.
+const SEARCH_LIMIT: usize = 200;
 
 /// File con gli hash già calcolati dei file condivisi: al riavvio si ricalcola solo ciò che è
 /// cambiato (dimensione o data di modifica diverse).
@@ -183,6 +175,8 @@ pub struct DownloadView {
     pub reported: bool,
     /// Secondi al prossimo tentativo (stato "fonti").
     pub retry_in: Option<u64>,
+    /// Nomi usati dalle fonti nel catalogo locale, con quante fonti usano ciascuno.
+    pub names: Vec<(String, u64)>,
 }
 
 /// Download da riprendere al prossimo avvio.
@@ -284,10 +278,9 @@ pub struct App {
     pub reputation: Reputation,
     /// Pseudonimi visti per contenuto nelle ricerche (e nei download in corso).
     publishers: Mutex<HashMap<Hash, Vec<Bytes32>>>,
-    /// Voci annunciate da ritirare quando non le serviamo più (salvate su disco).
+    /// Voci del vecchio catalogo sulla DHT ancora da ritirare o da lasciar scadere (salvate
+    /// su disco): dalla fase 10 non se ne aggiungono più.
     announced: Mutex<Vec<Announced>>,
-    /// Contenuti il cui ultimo annuncio nel catalogo è riuscito.
-    pub announced_ok: Mutex<std::collections::HashSet<Hash>>,
     /// L'elenco delle voci annunciate è cambiato e va salvato (lo si salva a ogni scansione e
     /// alla chiusura, non a ogni file: con migliaia di file sarebbero troppe scritture).
     announced_dirty: std::sync::atomic::AtomicBool,
@@ -345,7 +338,6 @@ impl App {
             reputation: Reputation::load(&data_dir_for_private),
             publishers: Mutex::new(HashMap::new()),
             announced: Mutex::new(load_announced(&data_dir_for_private)),
-            announced_ok: Mutex::new(Default::default()),
             announced_dirty: Default::default(),
             started_at: std::time::Instant::now(),
             catalog_db: Mutex::new(crate::catalog_db::CatalogDb::open(
@@ -699,21 +691,6 @@ impl App {
             .is_ok()
     }
 
-    fn remember_announced(&self, hash: Hash, name: &str) {
-        let hash = hash.to_hex().to_string();
-        let mut list = self.announced.lock().unwrap();
-        if list.iter().any(|a| a.hash == hash) {
-            return;
-        }
-        list.push(Announced {
-            hash,
-            name: name.to_string(),
-            hints: Default::default(),
-            last_ok: 0,
-        });
-        self.mark_announced_dirty();
-    }
-
     fn mark_announced_dirty(&self) {
         self.announced_dirty
             .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -726,35 +703,6 @@ impl App {
         {
             save_announced(&self.data_dir, &self.announced.lock().unwrap());
         }
-    }
-
-    fn hints_for(&self, hash: &str) -> catalog::SlotHints {
-        self.announced
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|a| a.hash == hash)
-            .map(|a| a.hints.clone())
-            .unwrap_or_default()
-    }
-
-    fn set_hints(&self, hash: &str, name: &str, hints: catalog::SlotHints) {
-        let mut list = self.announced.lock().unwrap();
-        match list.iter_mut().find(|a| a.hash == hash) {
-            Some(a) => {
-                a.hints = hints;
-                a.last_ok = now();
-            }
-            // Dimenticata nel frattempo (per esempio perché risultava scaduta): si rimette.
-            None => list.push(Announced {
-                hash: hash.to_string(),
-                name: name.to_string(),
-                hints,
-                last_ok: now(),
-            }),
-        }
-        drop(list);
-        self.mark_announced_dirty();
     }
 
     fn forget_announced(&self, hash: &str) {
@@ -1060,7 +1008,6 @@ impl App {
     }
 
     fn stop_providing(&self, hash: Hash) {
-        self.announced_ok.lock().unwrap().remove(&hash);
         if let Some(p) = self.provided.lock().unwrap().remove(&hash) {
             p.main.abort();
             if let Some(s) = p.serve.lock().unwrap().take() {
@@ -1262,90 +1209,9 @@ impl App {
             });
             let serve = tokio::spawn(provider.serve());
             *slot.lock().unwrap() = Some(serve.abort_handle());
-            if !announce {
-                let _ = serve.await;
-                return;
-            }
-            let identity = me.identity.clone();
-            me.remember_announced(hash, &name);
-            loop {
-                // Prima il turno, poi il controllo del traffico: così chi aspetta in coda non
-                // passa in massa appena il traffico scende per un attimo.
-                let permit = ANNOUNCE_LIMIT.acquire().await;
-                while control
-                    .traffic()
-                    .is_some_and(|t| t.bps_down + t.bps_up > ANNOUNCE_TRAFFIC_CAP)
-                {
-                    tokio::time::sleep(Duration::from_secs(5)).await;
-                }
-                let hex = hash.to_hex().to_string();
-                let hints = me.hints_for(&hex);
-                let published = catalog::publish_hinted(
-                    &control,
-                    &identity,
-                    *hash.as_bytes(),
-                    kind,
-                    size,
-                    &name,
-                    &[],
-                    &hints,
-                )
-                .await
-                .map(|(n, used)| {
-                    if n > 0 {
-                        me.set_hints(&hex, &name, used);
-                    }
-                    n
-                });
-                drop(permit);
-                let (state, ok) = match published {
-                    Ok(0) => (
-                        crate::tr!("cli.app.share_announce_failed").to_string(),
-                        false,
-                    ),
-                    Ok(n) => (
-                        crate::tr!("cli.app.condiviso_e_annunciato_sotto_parole", n),
-                        true,
-                    ),
-                    Err(e) => (
-                        crate::tr!(
-                            "cli.app.condiviso_annuncio_fallito_riprovo_tra",
-                            format!("{e:#}")
-                        ),
-                        false,
-                    ),
-                };
-                {
-                    let mut ok_set = me.announced_ok.lock().unwrap();
-                    if ok {
-                        ok_set.insert(hash);
-                    } else {
-                        ok_set.remove(&hash);
-                    }
-                }
-                let hex_hash = hash.to_hex().to_string();
-                for info in me.shares.lock().unwrap().values_mut() {
-                    if info.hash.as_deref() == Some(hex_hash.as_str()) {
-                        info.state = state.clone();
-                    }
-                }
-                for info in me.folders.lock().unwrap().values_mut() {
-                    if info.hash.as_deref() == Some(hex_hash.as_str()) {
-                        info.state = state
-                            .replace("condiviso", "pubblicata")
-                            .replace("annunciato", "annunciata");
-                    }
-                }
-                // Ritardo diverso per ogni file (fino a 10 minuti), così le ripubblicazioni non
-                // partono tutte insieme.
-                let jitter = Duration::from_secs(u64::from(hash.as_bytes()[0]) * 600 / 255);
-                tokio::time::sleep(if ok {
-                    REANNOUNCE_EVERY + jitter
-                } else {
-                    Duration::from_secs(120)
-                })
-                .await;
-            }
+            // Fase 10: i contenuti da annunciare entrano nel nostro registro (update_feed) e da
+            // lì nel catalogo locale degli altri; il vecchio catalogo sulla DHT non si usa più.
+            let _ = serve.await;
         });
         provided.insert(
             hash,
@@ -1630,32 +1496,39 @@ impl App {
             .unwrap_or_default()
     }
 
-    /// Ricerca nel catalogo, con il giudizio della reputazione locale. I risultati
-    /// segnalati o sospetti vanno in fondo.
-    pub async fn search(&self, query: &str) -> Result<Vec<(catalog::SearchHit, Verdict)>> {
-        let control = self
-            .control
-            .get()
-            .cloned()
-            .with_context(|| crate::tr!("cli.app.rete_dei_messaggi_non_ancora"))?;
-        let hits = catalog::search(&control, query).await?;
+    /// Ricerca nel catalogo locale (fase 10), con il giudizio della reputazione locale. I
+    /// risultati segnalati o sospetti vanno in fondo. Non usa la rete.
+    pub fn search(&self, query: &str) -> Result<Vec<(crate::catalog_db::Hit, Verdict)>> {
+        let now = now_secs();
+        let db = self.catalog_db.lock().unwrap();
+        let hits = db.search(query, now, SEARCH_LIMIT)?;
         let mut seen = self.publishers.lock().unwrap();
         let mut out: Vec<_> = hits
             .into_iter()
             .map(|h| {
-                let hash = Hash::from_bytes(h.hash);
-                let e = seen.entry(hash).or_default();
-                for p in &h.publisher_ids {
+                let pubs = db.publishers_of(&h.hash, now).unwrap_or_default();
+                let e = seen.entry(Hash::from_bytes(h.hash)).or_default();
+                for p in &pubs {
                     if !e.contains(p) {
                         e.push(*p);
                     }
                 }
-                let v = self.reputation.verdict(&h.hash, &h.publisher_ids);
+                let v = self.reputation.verdict(&h.hash, &pubs);
                 (h, v)
             })
             .collect();
+        // Stabile: dentro lo stesso giudizio resta l'ordine per confidenza e fonti.
         out.sort_by_key(|(_, v)| *v);
         Ok(out)
+    }
+
+    /// Nomi con cui le fonti chiamano un contenuto, con quante fonti usano ciascuno.
+    pub fn source_names(&self, hash: Hash) -> Vec<(String, u64)> {
+        self.catalog_db
+            .lock()
+            .unwrap()
+            .names_of(hash.as_bytes())
+            .unwrap_or_default()
     }
 
     /// Segnala (o annulla la segnalazione di) un download: non corrisponde al nome.
@@ -1717,9 +1590,15 @@ impl App {
                 path: d.path.as_ref().map(|p| p.display().to_string()),
                 reported: self.reputation.is_reported(d.hash.as_bytes()),
                 retry_in: d.retry_at.map(|t| t.saturating_sub(now())),
+                names: Vec::new(),
             })
             .collect();
         v.reverse();
+        for d in v.iter_mut().filter(|d| d.kind != "privato") {
+            if let Ok(h) = d.hash.parse::<Hash>() {
+                d.names = self.source_names(h);
+            }
+        }
         v
     }
 

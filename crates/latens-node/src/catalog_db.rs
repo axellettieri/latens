@@ -378,6 +378,27 @@ impl CatalogDb {
         Ok(out)
     }
 
+    /// Pubblicatori vivi (non bloccati) di un contenuto: per la reputazione locale.
+    pub fn publishers_of(&self, hash: &Bytes32, now: u64) -> Result<Vec<Bytes32>> {
+        let alive_since = now.saturating_sub(LIVENESS_SECS) as i64;
+        let mut stmt = self.conn.prepare(
+            "SELECT p.pubkey FROM sources s
+             JOIN releases r ON r.id = s.release JOIN publishers p ON p.id = s.publisher
+             WHERE r.hk = ?2 AND r.hash = ?1 AND p.blocked = 0 AND p.online = 1
+                   AND p.last_seen >= ?3",
+        )?;
+        let rows = stmt.query_map(params![&hash[..], hk(hash), alive_since], |r| {
+            r.get::<_, Vec<u8>>(0)
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            if let Ok(k) = Bytes32::try_from(r?) {
+                out.push(k);
+            }
+        }
+        Ok(out)
+    }
+
     fn top_name(&self, rid: i64, alive_since: i64) -> Result<Option<String>> {
         Ok(self
             .conn
