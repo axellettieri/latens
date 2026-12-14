@@ -680,8 +680,9 @@ impl VeilidControl {
 
     async fn read_slots(&self, owner_seed: &Bytes32, slots: u16) -> Result<Vec<Option<Vec<u8>>>> {
         let key = self.open_shared(owner_seed, slots).await?;
-        // Un giro per sapere quali caselle esistono in rete, poi le leggiamo in parallelo.
-        let present: Vec<u32> = match self
+        // Un giro per sapere quali caselle esistono in rete e quali abbiamo già uguali in
+        // copia locale: dalla rete scarichiamo solo quelle cambiate, le altre le legge la copia.
+        let present: Vec<(u32, bool)> = match self
             .rc
             .inspect_dht_record(key.clone(), None, DHTReportScope::SyncGet)
             .await
@@ -689,16 +690,20 @@ impl VeilidControl {
             Ok(report) => report
                 .network_seqs()
                 .iter()
+                .zip(report.local_seqs())
                 .enumerate()
-                .filter(|(_, seq)| Option::<u32>::from(**seq).is_some())
-                .map(|(i, _)| i as u32)
+                .filter_map(|(i, (net, local))| {
+                    let net = Option::<u32>::from(*net)?;
+                    let fresh = Option::<u32>::from(*local).is_some_and(|l| l >= net);
+                    Some((i as u32, !fresh))
+                })
                 .collect(),
-            Err(_) => (0..slots as u32).collect(),
+            Err(_) => (0..slots as u32).map(|i| (i, true)).collect(),
         };
         let mut reads = tokio::task::JoinSet::new();
-        for subkey in present {
+        for (subkey, refresh) in present {
             let (rc, key) = (self.rc.clone(), key.clone());
-            reads.spawn(async move { (subkey, rc.get_dht_value(key, subkey, true).await) });
+            reads.spawn(async move { (subkey, rc.get_dht_value(key, subkey, refresh).await) });
         }
         let mut out = vec![None; slots as usize];
         while let Some(res) = reads.join_next().await {

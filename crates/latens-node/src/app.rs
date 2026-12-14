@@ -43,6 +43,11 @@ const REANNOUNCE_EVERY: Duration = Duration::from_secs(latens::catalog::REANNOUN
 /// inonda la rete dei messaggi.
 static ANNOUNCE_LIMIT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
+/// Gli annunci si mettono in pausa finché il traffico della rete dei messaggi (in + out)
+/// supera questa soglia: il primo annuncio di una grande libreria richiede più tempo, ma
+/// non satura la linea né i nodi vicini.
+const ANNOUNCE_TRAFFIC_CAP: u64 = 120 * 1024;
+
 /// File con gli hash già calcolati dei file condivisi: al riavvio si ricalcola solo ciò che è
 /// cambiato (dimensione o data di modifica diverse).
 const HASH_CACHE_FILE: &str = "hash-condivisi.json";
@@ -1215,6 +1220,12 @@ impl App {
             let identity = me.identity.clone();
             me.remember_announced(hash, &name);
             loop {
+                while control
+                    .traffic()
+                    .is_some_and(|t| t.bps_down + t.bps_up > ANNOUNCE_TRAFFIC_CAP)
+                {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                }
                 let permit = ANNOUNCE_LIMIT.acquire().await;
                 let hex = hash.to_hex().to_string();
                 let hints = me.hints_for(&hex);
