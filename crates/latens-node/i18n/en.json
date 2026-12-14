@@ -349,6 +349,7 @@
  "gui.st.reputation_none": "no pseudonyms yet",
  "gui.st.reputation_v": "{0} pseudonyms seen, {1} reported, {2} suspect (on this computer only)",
  "gui.st.shares": "Shared files",
+ "gui.st.shares_v": "{0} ({1} announced in the catalog, files and folders)",
  "gui.st.tokens": "Contribution tokens",
  "gui.st.tokens_v": "{0} ({1} already spendable). You receive them by staying reachable as a relay; they let you go first in queues once the network has at least 20 relays",
  "gui.st.traffic": "Message network traffic",

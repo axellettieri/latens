@@ -290,6 +290,9 @@ struct VeilidState {
     routes: HashMap<String, mpsc::Sender<IncomingCall>>,
     /// Record osservati -> canale delle notifiche di cambiamento.
     watches: HashMap<String, mpsc::Sender<Vec<u32>>>,
+    /// Tabelle delle richieste osservate -> chi serve file di quel gruppo. Un solo
+    /// osservatore per tabella, che si ferma quando nessuno la usa più.
+    request_subs: HashMap<String, Vec<mpsc::Sender<Vec<u8>>>>,
     traffic: VeilidTraffic,
 }
 
@@ -752,12 +755,33 @@ impl VeilidControl {
 
     async fn watch_requests(&self, file_hash: &Bytes32) -> Result<mpsc::Receiver<Vec<u8>>> {
         let key = self.open_table(file_hash).await?;
+        let id = format!("{:?}", key.opaque());
+        let (out_tx, out_rx) = mpsc::channel(64);
+        let first = {
+            let mut st = self.state.lock().unwrap();
+            let subs = st.request_subs.entry(id.clone()).or_default();
+            subs.push(out_tx);
+            subs.len() == 1
+        };
+        if first {
+            let me = self.clone();
+            tokio::spawn(async move { me.watch_bucket(key, id).await });
+        }
+        Ok(out_rx)
+    }
+}
+
+impl VeilidControl {
+    /// Osserva una tabella delle richieste e ne passa il contenuto nuovo a tutti quelli che
+    /// servono file del suo gruppo (ognuno tiene solo ciò che sa decifrare). Termina quando
+    /// non ci sono più interessati.
+    async fn watch_bucket(&self, key: RecordKey, id: String) {
         let (change_tx, mut change_rx) = mpsc::channel::<Vec<u32>>(64);
         self.state
             .lock()
             .unwrap()
             .watches
-            .insert(format!("{:?}", key.opaque()), change_tx);
+            .insert(id.clone(), change_tx);
         if let Err(e) = self
             .rc
             .watch_dht_values(key.clone(), None, None, None)
@@ -765,51 +789,78 @@ impl VeilidControl {
         {
             tracing_note(&crate::tr!("cli.control.watch_non_attivo_uso_solo", e));
         }
-
-        let (out_tx, out_rx) = mpsc::channel(64);
-        let rc = self.rc.clone();
-        tokio::spawn(async move {
-            let mut seen: HashSet<Bytes32> = HashSet::new();
-            let all: Vec<u32> = (0..REQUEST_SLOTS as u32).collect();
-            let mut next: Vec<u32> = all.clone();
-            loop {
-                // Legge tutte le caselle richieste in parallelo: un giro di rete invece di 32.
-                let mut reads = tokio::task::JoinSet::new();
-                for subkey in next.drain(..) {
-                    let (rc, key) = (rc.clone(), key.clone());
-                    reads.spawn(async move { rc.get_dht_value(key, subkey, true).await });
+        let mut seen: HashSet<Bytes32> = HashSet::new();
+        let all: Vec<u32> = (0..REQUEST_SLOTS as u32).collect();
+        let mut next: Vec<u32> = all.clone();
+        loop {
+            // Nessuno serve più file di questo gruppo: si smette di osservare.
+            let (alive, buckets) = {
+                let mut st = self.state.lock().unwrap();
+                let alive = match st.request_subs.get_mut(&id) {
+                    Some(subs) => {
+                        subs.retain(|s| !s.is_closed());
+                        !subs.is_empty()
+                    }
+                    None => false,
+                };
+                if !alive {
+                    st.request_subs.remove(&id);
+                    st.watches.remove(&id);
                 }
-                while let Some(res) = reads.join_next().await {
-                    if let Ok(Ok(Some(v))) = res {
-                        let data = v.data().to_vec();
-                        if seen.insert(*blake3::hash(&data).as_bytes())
-                            && out_tx.send(data).await.is_err()
-                        {
-                            return;
+                (alive, st.request_subs.len())
+            };
+            if !alive {
+                let _ = self.rc.cancel_dht_watch(key.clone(), None).await;
+                return;
+            }
+            // Legge le caselle indicate in parallelo: un giro di rete invece di uno per casella.
+            let mut reads = tokio::task::JoinSet::new();
+            for subkey in next.drain(..) {
+                let (rc, key) = (self.rc.clone(), key.clone());
+                reads.spawn(async move { rc.get_dht_value(key, subkey, true).await });
+            }
+            while let Some(res) = reads.join_next().await {
+                if let Ok(Ok(Some(v))) = res {
+                    let data = v.data().to_vec();
+                    if seen.insert(*blake3::hash(&data).as_bytes()) {
+                        let subs = self
+                            .state
+                            .lock()
+                            .unwrap()
+                            .request_subs
+                            .get(&id)
+                            .cloned()
+                            .unwrap_or_default();
+                        for s in subs {
+                            let _ = s.try_send(data.clone());
                         }
                     }
                 }
-                // Attende una notifica di cambiamento, oppure ogni 3 s confronta la copia locale
-                // della tabella con la rete (solo numeri di versione, un giro) e scarica le caselle nuove.
-                tokio::select! {
-                    changed = change_rx.recv() => match changed {
-                        Some(subkeys) if !subkeys.is_empty() => next = subkeys,
-                        Some(_) => next = all.clone(),
-                        None => return,
-                    },
-                    _ = tokio::time::sleep(Duration::from_secs(3)) => {
-                        next = match rc.inspect_dht_record(key.clone(), None, DHTReportScope::UpdateGet).await {
-                            Ok(report) => {
-                                let newer = report.newer_online_subkeys();
-                                (0..newer.len() as usize).filter_map(|i| newer.nth_subkey(i)).collect()
-                            }
-                            Err(_) => all.clone(),
-                        };
-                    }
+            }
+            if seen.len() > 4096 {
+                seen.clear(); // le richieste vecchie scadono comunque da sole
+            }
+            // Attende una notifica di cambiamento oppure, come riserva se le notifiche non
+            // arrivano, confronta la tabella con la rete (solo numeri di versione). Con molte
+            // tabelle osservate il confronto si dirada: al massimo uno al secondo in tutto.
+            let fallback = Duration::from_secs((buckets as u64).clamp(3, 30));
+            tokio::select! {
+                changed = change_rx.recv() => match changed {
+                    Some(subkeys) if !subkeys.is_empty() => next = subkeys,
+                    Some(_) => next = all.clone(),
+                    None => next = Vec::new(),
+                },
+                _ = tokio::time::sleep(fallback) => {
+                    next = match self.rc.inspect_dht_record(key.clone(), None, DHTReportScope::UpdateGet).await {
+                        Ok(report) => {
+                            let newer = report.newer_online_subkeys();
+                            (0..newer.len() as usize).filter_map(|i| newer.nth_subkey(i)).collect()
+                        }
+                        Err(_) => all.clone(),
+                    };
                 }
             }
-        });
-        Ok(out_rx)
+        }
     }
 }
 

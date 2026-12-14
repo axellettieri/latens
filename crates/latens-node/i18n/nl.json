@@ -349,6 +349,7 @@
  "gui.st.reputation_none": "nog geen pseudoniemen",
  "gui.st.reputation_v": "{0} pseudoniemen gezien, {1} gemeld, {2} verdacht (alleen op deze computer)",
  "gui.st.shares": "Gedeelde bestanden",
+ "gui.st.shares_v": "{0} ({1} aangekondigd in de catalogus, bestanden en mappen)",
  "gui.st.tokens": "Bijdragetokens",
  "gui.st.tokens_v": "{0} ({1} al bruikbaar). Je krijgt ze door bereikbaar te blijven als relay; ze laten je voorgaan in wachtrijen zodra het netwerk minstens 20 relays telt",
  "gui.st.traffic": "Verkeer van het berichtennetwerk",

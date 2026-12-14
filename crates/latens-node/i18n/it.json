@@ -349,6 +349,7 @@
  "gui.st.reputation_none": "nessuno pseudonimo ancora",
  "gui.st.reputation_v": "{0} pseudonimi incontrati, {1} segnalati, {2} sospetti (solo su questo computer)",
  "gui.st.shares": "File condivisi",
+ "gui.st.shares_v": "{0} ({1} annunciati nel catalogo, file e cartelle)",
  "gui.st.tokens": "Gettoni di contributo",
  "gui.st.tokens_v": "{0} ({1} già spendibili). Li ricevi restando raggiungibile come relay; si usano per passare davanti nelle code quando la rete conta almeno 20 relay",
  "gui.st.traffic": "Traffico rete dei messaggi",

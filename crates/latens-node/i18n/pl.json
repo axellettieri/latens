@@ -349,6 +349,7 @@
  "gui.st.reputation_none": "jeszcze brak pseudonimów",
  "gui.st.reputation_v": "{0} widzianych pseudonimów, {1} zgłoszonych, {2} podejrzanych (tylko na tym komputerze)",
  "gui.st.shares": "Udostępnione pliki",
+ "gui.st.shares_v": "{0} ({1} ogłoszonych w katalogu, pliki i foldery)",
  "gui.st.tokens": "Żetony wkładu",
  "gui.st.tokens_v": "{0} ({1} już do wydania). Otrzymujesz je, pozostając osiągalnym jako przekaźnik; pozwalają wejść na początek kolejek, gdy sieć ma co najmniej 20 przekaźników",
  "gui.st.traffic": "Ruch sieci wiadomości",

@@ -367,7 +367,7 @@ async function refresh() {
       [T("gui.st.veilid_port"), st.veilid_port ? T("gui.st.veilid_port_v", st.veilid_port) : T("gui.st.random")],
       [T("gui.st.tokens"), T("gui.st.tokens_v", st.tokens[0], st.tokens[1])],
       [T("gui.st.uploads"), T("gui.st.uploads_v", st.uploads[0], st.uploads[1]) + (st.uploads[2] + st.uploads[3] ? T("gui.st.uploads_queue", st.uploads[2] + st.uploads[3], st.uploads[2]) : "")],
-      [T("gui.st.shares"), st.shares], [T("gui.st.downloads"), st.downloads_active],
+      [T("gui.st.shares"), T("gui.st.shares_v", st.shares, st.announced)], [T("gui.st.downloads"), st.downloads_active],
     ].map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("");
 
     const db = $("#downloads tbody");

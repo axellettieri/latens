@@ -349,6 +349,7 @@
  "gui.st.reputation_none": "aucun pseudonyme pour l'instant",
  "gui.st.reputation_v": "{0} pseudonymes vus, {1} signalés, {2} suspects (sur cet ordinateur uniquement)",
  "gui.st.shares": "Fichiers partagés",
+ "gui.st.shares_v": "{0} ({1} annoncés dans le catalogue, fichiers et dossiers)",
  "gui.st.tokens": "Jetons de contribution",
  "gui.st.tokens_v": "{0} ({1} déjà utilisables). Vous les recevez en restant accessible comme relais ; ils permettent de passer en premier dans les files quand le réseau compte au moins 20 relais",
  "gui.st.traffic": "Trafic du réseau de messages",

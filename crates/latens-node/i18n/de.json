@@ -349,6 +349,7 @@
  "gui.st.reputation_none": "noch keine Pseudonyme",
  "gui.st.reputation_v": "{0} Pseudonyme gesehen, {1} gemeldet, {2} verdächtig (nur auf diesem Computer)",
  "gui.st.shares": "Freigegebene Dateien",
+ "gui.st.shares_v": "{0} ({1} im Katalog angekündigt, Dateien und Ordner)",
  "gui.st.tokens": "Beitrags-Token",
  "gui.st.tokens_v": "{0} ({1} bereits ausgebbar). Du erhältst sie, indem du als Relay erreichbar bleibst; sobald das Netz mindestens 20 Relays hat, bringen sie dich in Warteschlangen nach vorn",
  "gui.st.traffic": "Verkehr des Nachrichtennetzes",

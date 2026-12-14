@@ -349,6 +349,7 @@
  "gui.st.reputation_none": "尚无化名",
  "gui.st.reputation_v": "已见 {0} 个化名，{1} 个已举报，{2} 个可疑（仅限这台电脑）",
  "gui.st.shares": "共享文件",
+ "gui.st.shares_v": "{0}（已在目录中公告 {1} 个，含文件和文件夹）",
  "gui.st.tokens": "贡献令牌",
  "gui.st.tokens_v": "{0}（其中 {1} 个可用）。保持作为中继可达即可获得；当网络至少有 20 个中继时，可用于在队列中优先",
  "gui.st.traffic": "消息网络流量",

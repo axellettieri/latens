@@ -267,6 +267,8 @@ pub struct App {
     publishers: Mutex<HashMap<Hash, Vec<Bytes32>>>,
     /// Voci annunciate da ritirare quando non le serviamo più (salvate su disco).
     announced: Mutex<Vec<Announced>>,
+    /// Contenuti il cui ultimo annuncio nel catalogo è riuscito.
+    pub announced_ok: Mutex<std::collections::HashSet<Hash>>,
     /// Una scansione delle condivisioni alla volta.
     scan_lock: tokio::sync::Mutex<()>,
 }
@@ -313,6 +315,7 @@ impl App {
             reputation: Reputation::load(&data_dir_for_private),
             publishers: Mutex::new(HashMap::new()),
             announced: Mutex::new(load_announced(&data_dir_for_private)),
+            announced_ok: Mutex::new(Default::default()),
             scan_lock: tokio::sync::Mutex::new(()),
         });
 
@@ -953,6 +956,7 @@ impl App {
     }
 
     fn stop_providing(&self, hash: Hash) {
+        self.announced_ok.lock().unwrap().remove(&hash);
         if let Some(p) = self.provided.lock().unwrap().remove(&hash) {
             p.main.abort();
             if let Some(s) = p.serve.lock().unwrap().take() {
@@ -1189,6 +1193,14 @@ impl App {
                         false,
                     ),
                 };
+                {
+                    let mut ok_set = me.announced_ok.lock().unwrap();
+                    if ok {
+                        ok_set.insert(hash);
+                    } else {
+                        ok_set.remove(&hash);
+                    }
+                }
                 let hex_hash = hash.to_hex().to_string();
                 for info in me.shares.lock().unwrap().values_mut() {
                     if info.hash.as_deref() == Some(hex_hash.as_str()) {

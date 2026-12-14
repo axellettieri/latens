@@ -349,6 +349,7 @@
  "gui.st.reputation_none": "nenhum pseudônimo ainda",
  "gui.st.reputation_v": "{0} pseudônimos vistos, {1} denunciados, {2} suspeitos (apenas neste computador)",
  "gui.st.shares": "Arquivos compartilhados",
+ "gui.st.shares_v": "{0} ({1} anunciados no catálogo, arquivos e pastas)",
  "gui.st.tokens": "Tokens de contribuição",
  "gui.st.tokens_v": "{0} ({1} já utilizáveis). Você os recebe permanecendo acessível como relay; servem para passar à frente nas filas quando a rede tiver pelo menos 20 relays",
  "gui.st.traffic": "Tráfego da rede de mensagens",
