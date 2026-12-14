@@ -738,18 +738,23 @@ impl App {
             .unwrap_or_default()
     }
 
-    fn set_hints(&self, hash: &str, hints: catalog::SlotHints) {
-        if let Some(a) = self
-            .announced
-            .lock()
-            .unwrap()
-            .iter_mut()
-            .find(|a| a.hash == hash)
-        {
-            a.hints = hints;
-            a.last_ok = now();
-            self.mark_announced_dirty();
+    fn set_hints(&self, hash: &str, name: &str, hints: catalog::SlotHints) {
+        let mut list = self.announced.lock().unwrap();
+        match list.iter_mut().find(|a| a.hash == hash) {
+            Some(a) => {
+                a.hints = hints;
+                a.last_ok = now();
+            }
+            // Dimenticata nel frattempo (per esempio perché risultava scaduta): si rimette.
+            None => list.push(Announced {
+                hash: hash.to_string(),
+                name: name.to_string(),
+                hints,
+                last_ok: now(),
+            }),
         }
+        drop(list);
+        self.mark_announced_dirty();
     }
 
     fn forget_announced(&self, hash: &str) {
@@ -1288,7 +1293,7 @@ impl App {
                 .await
                 .map(|(n, used)| {
                     if n > 0 {
-                        me.set_hints(&hex, used);
+                        me.set_hints(&hex, &name, used);
                     }
                     n
                 });
