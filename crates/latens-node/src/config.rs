@@ -74,7 +74,7 @@ impl Default for Config {
             download_limit_mbit: 0,
             relay_port: 3340,
             veilid_port: 5150,
-            relay_limit_mbit: 50,
+            relay_limit_mbit: 0,
             relay_total_mbit: None,
             relay_public_url: None,
             gui_port: 0,
