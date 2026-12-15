@@ -308,7 +308,15 @@ pub const PUBLIC_NETWORK: &str = "public";
 
 /// Record dei nodi di bootstrap della rete privata, inclusi nell'app. Altri si aggiungono
 /// dalla configurazione (`bootstrap_records`) o dalla riga di comando.
-pub const LATENS_BOOTSTRAP_RECORDS: &[&str] = &[];
+pub const LATENS_BOOTSTRAP_RECORDS: &[&str] = &[
+    // SHM, P-Server, M-Server (IONOS): nodi completi
+    "0|0|VLD0:mk7Jiy9jhM5VqqPSCs92UErtxToLJ7KMvHXL4CS_zQI|194.164.58.46|T5150,U5150",
+    "0|0|VLD0:VT7TZ7nmLpHt-cB2hBXvNuaSI9k-dnKs3-5Z91MZ_oQ|217.160.210.204|T5150,U5150",
+    "0|0|VLD0:i7Fx40gEWO0Te5nzG_Fke83A1HH7Wwf1LAoAmcjsvC8|74.208.188.119|T5150,U5150",
+    // OOMM, thelampposter (Aruba): solo bootstrap
+    "0|0|VLD0:HhesIooHfLMerT5AWvOl-pxUHhLkInBjDzDUIY00YLw|217.61.59.112|T5150,U5150",
+    "0|0|VLD0:oC_JXQxeTR1ZfpR5gQyOKlBB01RsmDZRPxE74T-qZ6Q|209.227.229.84|T5150,U5150",
+];
 
 /// Chiave di rete effettiva da una scelta della configurazione: niente = rete di Latens,
 /// "public" = rete Veilid pubblica, altro = una rete privata diversa.
