@@ -2,6 +2,7 @@
 //! e l'applicazione con interfaccia web per l'uso quotidiano.
 
 pub mod app;
+pub mod autostart;
 pub mod catalog;
 pub mod catalog_db;
 pub mod config;
@@ -9,7 +10,6 @@ pub mod content;
 pub mod control;
 pub mod credits;
 pub mod data;
-pub mod autostart;
 pub mod feed;
 pub mod foreground;
 pub mod heads;

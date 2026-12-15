@@ -99,7 +99,9 @@ fn main() {
         });
         // Esce al primo dei due: segnale del sistema o "Chiudi Latens".
         loop {
-            if quit_rx.recv_timeout(std::time::Duration::from_millis(200)).is_ok()
+            if quit_rx
+                .recv_timeout(std::time::Duration::from_millis(200))
+                .is_ok()
                 || sig_rx.try_recv().is_ok()
             {
                 break;
@@ -125,7 +127,11 @@ mod tray {
         Quit,
     }
 
-    pub fn run(url: String, quit_rx: std::sync::mpsc::Receiver<()>, on_quit: impl Fn() + 'static) -> ! {
+    pub fn run(
+        url: String,
+        quit_rx: std::sync::mpsc::Receiver<()>,
+        on_quit: impl Fn() + 'static,
+    ) -> ! {
         let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
         let proxy = event_loop.create_proxy();
         {

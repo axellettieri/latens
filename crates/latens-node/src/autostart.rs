@@ -86,7 +86,9 @@ mod imp {
 
     pub fn enable(exe: &std::path::Path) -> Result<()> {
         let value = format!("\"{}\"", exe.display());
-        let out = reg(&["add", KEY, "/v", "Latens", "/t", "REG_SZ", "/d", &value, "/f"])?;
+        let out = reg(&[
+            "add", KEY, "/v", "Latens", "/t", "REG_SZ", "/d", &value, "/f",
+        ])?;
         anyhow::ensure!(out.status.success(), "reg add");
         Ok(())
     }

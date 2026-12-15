@@ -348,7 +348,10 @@ pub fn effective_network_key(configured: Option<&str>) -> Option<String> {
 /// Record di bootstrap da usare: quelli inclusi (solo per la rete di Latens) più quelli dati.
 pub fn effective_bootstrap_records(network_key: Option<&str>, extra: &[String]) -> Vec<String> {
     let mut out: Vec<String> = if network_key == Some(LATENS_NETWORK_KEY) {
-        LATENS_BOOTSTRAP_RECORDS.iter().map(|r| r.to_string()).collect()
+        LATENS_BOOTSTRAP_RECORDS
+            .iter()
+            .map(|r| r.to_string())
+            .collect()
     } else {
         Vec::new()
     };

@@ -393,7 +393,8 @@ impl App {
         let (network_key, bootstrap, records, bootstrap_server, public_host) = {
             let c = self.config.lock().unwrap();
             let key = crate::control::effective_network_key(c.network_key.as_deref());
-            let records = crate::control::effective_bootstrap_records(key.as_deref(), &c.bootstrap_records);
+            let records =
+                crate::control::effective_bootstrap_records(key.as_deref(), &c.bootstrap_records);
             // L'IP pubblico per il record di bootstrap viene dall'URL pubblico del relay.
             let host = c
                 .relay_public_url
@@ -535,33 +536,30 @@ impl App {
             let still_valid = verified
                 .as_ref()
                 .is_some_and(|(u, t)| *u == url && t.elapsed() < PROBE_VALID_FOR);
-            // Stesso indirizzo già annunciato da un altro nodo: dietro lo stesso router la porta
-            // va a lui, e la prova di raggiungibilità raggiungerebbe il suo relay, non il nostro.
             let dir_now = relays::read_directory(&control).await.unwrap_or_default();
-            let me_relay = relay_id.public();
-            let taken = dir_now.iter().any(|a| {
-                a.node != me_relay
-                    && latens::directory::canonical(&a.url) == latens::directory::canonical(&url)
-            });
-            if taken && manual_url.is_none() && !mapped {
-                verified = None;
-                self.set_relay(true, Some(url), crate::tr!("cli.app.relay_port_taken"));
-                tokio::time::sleep(REACH_EVERY).await;
-                continue;
-            }
             let reachable = if still_valid {
                 true
             } else {
                 let dir = dir_now;
-                match relays::probe_from_network(
+                let before = self.relay_connections();
+                let res = relays::probe_from_network(
                     &control,
                     &url,
                     &dir,
                     &relay_id.public(),
                     Some((&self.wallet, &relay_id)),
                 )
-                .await
-                {
+                .await;
+                // La prova è riuscita ma al nostro relay non è arrivata nessuna connessione:
+                // ha risposto un altro nodo dietro lo stesso indirizzo (stesso router, la porta
+                // inoltrata a lui). Non è il nostro relay: niente annuncio.
+                if res == Some(true) && self.relay_connections() == before {
+                    verified = None;
+                    self.set_relay(true, Some(url), crate::tr!("cli.app.relay_port_taken"));
+                    tokio::time::sleep(REACH_EVERY).await;
+                    continue;
+                }
+                match res {
                     Some(ok) => ok,
                     // Nessun altro relay può verificare (rete appena nata): ci fidiamo della
                     // porta aperta a mano o dal router.
@@ -623,6 +621,16 @@ impl App {
 
     fn set_relay(&self, running: bool, url: Option<String>, note: String) {
         *self.relay.lock().unwrap() = RelayState { running, url, note };
+    }
+
+    /// Connessioni accettate dal relay integrato (0 se non è avviato).
+    fn relay_connections(&self) -> u64 {
+        self.relay_server
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|(h, _)| h.http_connections())
+            .unwrap_or(0)
     }
 
     async fn stop_relay(&self) {
@@ -1659,14 +1667,22 @@ impl App {
     fn fill_rates(&self, views: &mut [DownloadView]) {
         let mut rates = self.dl_rates.lock().unwrap();
         let t = std::time::Instant::now();
-        rates.retain(|h, _| views.iter().any(|d| &d.hash == h && d.state == DlState::Scarica));
+        rates.retain(|h, _| {
+            views
+                .iter()
+                .any(|d| &d.hash == h && d.state == DlState::Scarica)
+        });
         for d in views.iter_mut().filter(|d| d.state == DlState::Scarica) {
             let e = rates.entry(d.hash.clone()).or_insert((t, d.bytes, 0.0));
             let dt = t.duration_since(e.0).as_secs_f64();
             if dt >= 1.0 {
                 let now_rate = d.bytes.saturating_sub(e.1) as f64 / dt;
                 // Media mobile: il valore non salta a ogni lettura.
-                e.2 = if e.2 == 0.0 { now_rate } else { e.2 * 0.7 + now_rate * 0.3 };
+                e.2 = if e.2 == 0.0 {
+                    now_rate
+                } else {
+                    e.2 * 0.7 + now_rate * 0.3
+                };
                 e.0 = t;
                 e.1 = d.bytes;
             }

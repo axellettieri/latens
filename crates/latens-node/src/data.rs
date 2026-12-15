@@ -47,6 +47,12 @@ pub struct RelayHandle {
 }
 
 impl RelayHandle {
+    /// Connessioni HTTP accettate dall'avvio: dice se una prova di raggiungibilità è arrivata
+    /// davvero a questo relay e non a un altro nodo dietro lo stesso indirizzo.
+    pub fn http_connections(&self) -> u64 {
+        self.server.metrics().server.http_connections.get()
+    }
+
     pub async fn shutdown(self) {
         if let Some(p) = self.proxy {
             p.abort();
@@ -578,6 +584,32 @@ impl ProtocolHandler for GatedBlobs {
 #[cfg(test)]
 mod gate_tests {
     use super::*;
+
+    /// La prova di raggiungibilità (GET /ping) si vede nel contatore del relay che la riceve,
+    /// non in quello di un altro relay.
+    #[tokio::test]
+    async fn la_prova_arriva_al_relay_giusto() {
+        let bind: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let (a, url_a) = spawn_relay(bind, vec![], RelayLimits::default())
+            .await
+            .unwrap();
+        let (b, _) = spawn_relay(bind, vec![], RelayLimits::default())
+            .await
+            .unwrap();
+        let (a0, b0) = (a.http_connections(), b.http_connections());
+        let addr: SocketAddr = url_a
+            .as_str()
+            .trim_start_matches("http://")
+            .trim_end_matches('/')
+            .parse()
+            .unwrap();
+        crate::relays::check_relay(addr).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(a.http_connections() > a0);
+        assert_eq!(b.http_connections(), b0);
+        a.shutdown().await;
+        b.shutdown().await;
+    }
     use iroh::{protocol::Router, EndpointAddr, TransportAddr};
     use iroh_blobs::{
         protocol::{ChunkRanges, GetRequest},

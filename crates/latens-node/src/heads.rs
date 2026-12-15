@@ -22,7 +22,11 @@ pub fn app_version() -> (u16, u16, u16) {
 }
 
 pub fn parse_version(v: &str) -> Option<(u16, u16, u16)> {
-    let mut it = v.trim().trim_start_matches('v').split('.').map(|p| p.parse::<u16>().ok());
+    let mut it = v
+        .trim()
+        .trim_start_matches('v')
+        .split('.')
+        .map(|p| p.parse::<u16>().ok());
     Some((it.next()??, it.next()??, it.next().flatten().unwrap_or(0)))
 }
 /// Gruppi della directory delle teste.

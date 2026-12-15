@@ -100,7 +100,12 @@ struct FeedHead {
 }
 
 impl FeedHead {
-    async fn publish(&self, control: &Control, identity: &catalog::Identity, online: bool) -> Result<()> {
+    async fn publish(
+        &self,
+        control: &Control,
+        identity: &catalog::Identity,
+        online: bool,
+    ) -> Result<()> {
         let now = latens_node::app::now_secs();
         let head = latens_node::heads::Head::new(
             identity,
@@ -474,8 +479,7 @@ async fn main() -> Result<()> {
             let id =
                 tokio::task::spawn_blocking(move || PowIdentity::load_or_create(&dir, "relay"))
                     .await??;
-            let net_key =
-                latens_node::control::effective_network_key(net.network_key.as_deref());
+            let net_key = latens_node::control::effective_network_key(net.network_key.as_deref());
             if bootstrap_server && (veilid_port.is_none() || net_key.is_none()) {
                 bail!(
                     "{}",
@@ -488,7 +492,8 @@ async fn main() -> Result<()> {
                 .filter_map(|u| relays::public_socket(u).ok())
                 .min_by_key(|a| a.is_ipv6())
                 .map(|a| a.ip().to_string());
-            let control = start_control_on(&net, veilid_port, bootstrap_server, host, false).await?;
+            let control =
+                start_control_on(&net, veilid_port, bootstrap_server, host, false).await?;
             let issuer = latens_node::credits::Issuer::new(&net.data);
             let every = std::time::Duration::from_secs(latens::directory::ANNOUNCE_EVERY_SECS);
             let mut route: Option<Vec<u8>> = None;
@@ -591,10 +596,7 @@ async fn main() -> Result<()> {
             }
             control.shutdown().await;
         }
-        Cmd::Share {
-            file,
-            net,
-        } => {
+        Cmd::Share { file, net } => {
             let store = FsStore::load(net.data.join("blobs")).await?;
             println!(
                 "{}",
@@ -842,7 +844,11 @@ async fn main() -> Result<()> {
             };
             for c in cmds {
                 println!("===== {c} =====");
-                println!("{}", http_get_local(&addr, &format!("/api/debug?cmd={}", urlencode(&c)), token).await?);
+                println!(
+                    "{}",
+                    http_get_local(&addr, &format!("/api/debug?cmd={}", urlencode(&c)), token)
+                        .await?
+                );
             }
         }
         Cmd::Heads { net } => {
@@ -877,7 +883,10 @@ async fn main() -> Result<()> {
             // un nodo completo (`latens app`) avviato su quella cartella.
             let path = net.data.join("catalogo.sqlite");
             if !path.exists() {
-                bail!("{}", latens_node::tr!("cli.main.no_local_catalog", net.data.display()));
+                bail!(
+                    "{}",
+                    latens_node::tr!("cli.main.no_local_catalog", net.data.display())
+                );
             }
             let db = latens_node::catalog_db::CatalogDb::open(&path)?;
             let t = Instant::now();
@@ -1067,8 +1076,10 @@ async fn start_control_on(
         ),
     }
     let t = Instant::now();
-    let records =
-        latens_node::control::effective_bootstrap_records(net_key.as_deref(), &net.bootstrap_record);
+    let records = latens_node::control::effective_bootstrap_records(
+        net_key.as_deref(),
+        &net.bootstrap_record,
+    );
     let c = VeilidControl::start(
         &latens_node::control::veilid_dir(&net.data, net_key.as_deref()),
         VeilidSettings {

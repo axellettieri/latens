@@ -321,7 +321,10 @@ impl App {
         // Avviso di versione nuova: almeno metà dei nodi accesi (e almeno 2) ne ha una più
         // recente della nostra.
         let mine = heads::app_version();
-        let online: Vec<_> = all.iter().filter(|h| h.online && h.publisher != me).collect();
+        let online: Vec<_> = all
+            .iter()
+            .filter(|h| h.online && h.publisher != me)
+            .collect();
         let newest = online.iter().map(|h| h.app_version).max();
         let newer = newest.filter(|v| *v > mine).map(|v| {
             let n = online.iter().filter(|h| h.app_version > mine).count();
