@@ -784,7 +784,7 @@ async fn main() -> Result<()> {
             let v = &control;
             loop {
                 tokio::select! {
-                    _ = tokio::signal::ctrl_c() => break,
+                    _ = latens_node::app::shutdown_signal() => break,
                     _ = tokio::time::sleep(std::time::Duration::from_secs(600)) => {
                         if let Some(t) = v.traffic() {
                             println!(
