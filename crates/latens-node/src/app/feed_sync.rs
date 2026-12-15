@@ -47,6 +47,19 @@ pub struct CatalogStatus {
     pub feeds_failed: usize,
     /// Registri copiati dall'avvio.
     pub feeds_copied_total: usize,
+    /// Ultimo errore di copia di un registro (pseudonimo: motivo), nell'ultimo giro.
+    pub copy_error: Option<String>,
+    /// Versione più recente in uso nella rete, quanti nodi accesi la usano e su quanti.
+    pub update: Option<(String, usize, usize)>,
+    /// Versione di questa app.
+    pub version: String,
+    /// Teste di nodi con un formato che questa versione non sa leggere (ultimo giro).
+    pub foreign_heads: usize,
+    /// Release scaricabili adesso (almeno una fonte accesa), loro dimensione totale in byte,
+    /// pubblicatori accesi.
+    pub available_releases: u64,
+    pub available_bytes: u64,
+    pub live_publishers: u64,
     /// Contenuto del database: release, fonti, pubblicatori.
     pub releases: u64,
     pub sources: u64,
@@ -238,7 +251,25 @@ impl App {
     }
 
     /// Segnale di vita periodico e lettura periodica delle teste degli altri.
+    /// Numeri del catalogo locale per la scheda Stato (subito all'avvio, poi a ogni giro).
+    fn refresh_catalog_counts(&self) {
+        let db = self.catalog_db.lock().unwrap();
+        let (releases, sources, publishers) = db.counts().unwrap_or_default();
+        let (avail_releases, avail_bytes, live_publishers) =
+            db.available(now_secs()).unwrap_or_default();
+        drop(db);
+        let mut st = self.catalog_status.lock().unwrap();
+        st.releases = releases;
+        st.sources = sources;
+        st.publishers = publishers;
+        st.available_releases = avail_releases;
+        st.available_bytes = avail_bytes;
+        st.live_publishers = live_publishers;
+        st.version = env!("CARGO_PKG_VERSION").to_string();
+    }
+
     pub(super) async fn feed_loop(self: Arc<Self>) {
+        self.refresh_catalog_counts();
         // Serve di nuovo i blocchi conservati (nostri e altrui).
         let own = self.feed.lock().unwrap().blocks.clone();
         let kept = self
@@ -284,9 +315,24 @@ impl App {
             return;
         };
         let now = now_secs();
-        let (all, failed) = heads::read_all(&control, now, 8).await;
+        let (all, failed, foreign) = heads::read_all(&control, now, 8).await;
         let seen = all.len();
         let me = self.identity.public();
+        // Avviso di versione nuova: almeno metà dei nodi accesi (e almeno 2) ne ha una più
+        // recente della nostra.
+        let mine = heads::app_version();
+        let online: Vec<_> = all
+            .iter()
+            .filter(|h| h.online && h.publisher != me)
+            .collect();
+        let newest = online.iter().map(|h| h.app_version).max();
+        let newer = newest.filter(|v| *v > mine).map(|v| {
+            let n = online.iter().filter(|h| h.app_version > mine).count();
+            (v, n)
+        });
+        let update = newer
+            .filter(|(_, n)| *n >= 2 && n * 2 >= online.len())
+            .map(|((a, b, c), n)| (format!("{a}.{b}.{c}"), n, online.len()));
         let mut todo = Vec::new();
         {
             let db = self.catalog_db.lock().unwrap();
@@ -312,28 +358,43 @@ impl App {
             let (me, limit) = (self.clone(), limit.clone());
             jobs.spawn(async move {
                 let _p = limit.acquire().await;
-                me.copy_feed(&h).await.is_ok()
+                match me.copy_feed(&h).await {
+                    Ok(_) => Ok(()),
+                    Err(e) => Err(format!("{}: {e:#}", crate::session::hex(&h.publisher[..6]))),
+                }
             });
         }
-        let (mut copied, mut bad) = (0, 0);
+        let (mut copied, mut bad, mut last_err) = (0, 0, None);
         while let Some(r) = jobs.join_next().await {
-            if matches!(r, Ok(true)) {
-                copied += 1;
-            } else {
-                bad += 1;
+            match r {
+                Ok(Ok(())) => copied += 1,
+                Ok(Err(e)) => {
+                    println!("{}", crate::tr!("cli.app.feed_copy_failed", &e));
+                    last_err = Some(e);
+                    bad += 1;
+                }
+                Err(_) => bad += 1,
             }
         }
         let db = self.catalog_db.lock().unwrap();
         let _ = db.cleanup();
         let (releases, sources, publishers) = db.counts().unwrap_or_default();
+        let (avail_releases, avail_bytes, live_publishers) =
+            db.available(now_secs()).unwrap_or_default();
         drop(db);
         let mut st = self.catalog_status.lock().unwrap();
         st.last_sync = Some(now_secs());
+        st.available_releases = avail_releases;
+        st.available_bytes = avail_bytes;
+        st.live_publishers = live_publishers;
         st.heads_seen = seen;
         st.groups_failed = failed;
+        st.foreign_heads = foreign;
         st.feeds_copied = copied;
         st.feeds_copied_total += copied;
         st.feeds_failed = bad;
+        st.copy_error = last_err;
+        st.update = update;
         st.releases = releases;
         st.sources = sources;
         st.publishers = publishers;

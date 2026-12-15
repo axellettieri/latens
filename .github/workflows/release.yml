@@ -1,0 +1,177 @@
+name: release
+
+# Un tag vX.Y.Z compila tutto e pubblica la release su GitHub. A mano (Run workflow) compila
+# soltanto e lascia i file tra gli artefatti dell'esecuzione, per provarli.
+on:
+  push:
+    tags: ["v*"]
+    # Prove dei pacchetti durante la fase 11: solo artefatti, nessuna release.
+    branches: ["fase-11"]
+    paths: [".github/workflows/release.yml", "packaging/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            arch: x86_64
+            nfpm: amd64
+          - target: aarch64-unknown-linux-musl
+            arch: aarch64
+            nfpm: arm64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Version
+        run: |
+          V=$(grep -m1 '^version' crates/latens-node/Cargo.toml | cut -d'"' -f2)
+          echo "LATENS_VERSION=$V" >> "$GITHUB_ENV"
+      - name: Zig and cargo-zigbuild
+        run: |
+          pip install ziglang
+          cargo install cargo-zigbuild --locked
+      - name: Build (static, musl)
+        run: cargo zigbuild --release -p latens-node --bin latens --bin latens-app --target ${{ matrix.target }}
+      - name: nfpm
+        run: |
+          echo 'deb [trusted=yes] https://repo.goreleaser.com/apt/ /' | sudo tee /etc/apt/sources.list.d/goreleaser.list
+          sudo apt-get update -q
+          sudo apt-get install -y -q nfpm
+      - name: Packages (.deb, .rpm, .tar.gz)
+        run: |
+          set -e
+          B=target/${{ matrix.target }}/release
+          mkdir -p dist
+          export LATENS_BIN=$B/latens NFPM_ARCH=${{ matrix.nfpm }}
+          envsubst < packaging/linux/nfpm.yaml > nfpm.yaml
+          nfpm package -f nfpm.yaml -p deb -t dist/
+          nfpm package -f nfpm.yaml -p rpm -t dist/
+          T=latens-$LATENS_VERSION-linux-${{ matrix.arch }}
+          mkdir -p $T && cp $B/latens $B/latens-app LICENSE-MIT LICENSE-APACHE $T/
+          tar czf dist/$T.tar.gz $T
+      - name: AppImage
+        if: matrix.arch == 'x86_64'
+        run: |
+          set -e
+          B=target/${{ matrix.target }}/release
+          A=Latens.AppDir
+          mkdir -p $A/usr/bin
+          cp $B/latens-app $B/latens $A/usr/bin/
+          cp packaging/appimage/AppRun packaging/appimage/latens.desktop $A/
+          cp packaging/latens.png $A/latens.png
+          curl -sSfL -o appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x appimagetool
+          ARCH=x86_64 ./appimagetool --appimage-extract-and-run $A dist/Latens-$LATENS_VERSION-x86_64.AppImage
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-${{ matrix.arch }}
+          path: dist/*
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - name: Version
+        run: |
+          V=$(grep -m1 '^version' crates/latens-node/Cargo.toml | cut -d'"' -f2)
+          echo "LATENS_VERSION=$V" >> "$GITHUB_ENV"
+      - name: Build (Apple Silicon and Intel)
+        run: |
+          cargo build --release -p latens-node --bin latens --bin latens-app --target aarch64-apple-darwin
+          cargo build --release -p latens-node --bin latens --bin latens-app --target x86_64-apple-darwin
+      - name: Latens.app (universal, ad-hoc signature)
+        run: |
+          set -e
+          mkdir -p dist universal
+          for b in latens latens-app; do
+            lipo -create -output universal/$b target/aarch64-apple-darwin/release/$b target/x86_64-apple-darwin/release/$b
+          done
+          APP=Latens.app
+          mkdir -p $APP/Contents/MacOS $APP/Contents/Resources
+          cp universal/latens-app universal/latens $APP/Contents/MacOS/
+          sed "s/__VERSION__/$LATENS_VERSION/g" packaging/macos/Info.plist > $APP/Contents/Info.plist
+          cp packaging/macos/latens.icns $APP/Contents/Resources/latens.icns
+          codesign --force --deep --sign - $APP
+          ditto -c -k --keepParent $APP dist/Latens-$LATENS_VERSION-macos-universal.zip
+          T=latens-$LATENS_VERSION-macos-universal
+          mkdir -p $T && cp universal/latens LICENSE-MIT LICENSE-APACHE $T/
+          tar czf dist/$T.tar.gz $T
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: dist/*
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Version
+        shell: bash
+        run: |
+          V=$(grep -m1 '^version' crates/latens-node/Cargo.toml | cut -d'"' -f2)
+          echo "LATENS_VERSION=$V" >> "$GITHUB_ENV"
+      - name: Build
+        run: cargo build --release -p latens-node --bin latens --bin latens-app
+      - name: Installer (Inno Setup) and zip
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { choco install innosetup -y --no-progress }
+          New-Item -ItemType Directory -Force dist | Out-Null
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DVersion=$env:LATENS_VERSION" "/DSrc=$PWD\target\release" packaging\windows\latens.iss
+          Move-Item "packaging\windows\Latens-$env:LATENS_VERSION-windows-x64-setup.exe" dist\
+          $z = "latens-$env:LATENS_VERSION-windows-x64"
+          New-Item -ItemType Directory -Force $z | Out-Null
+          Copy-Item target\release\latens.exe, target\release\latens-app.exe, LICENSE-MIT, LICENSE-APACHE $z
+          Compress-Archive -Path $z -DestinationPath "dist\$z.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: dist/*
+
+  release:
+    # Si pubblica anche se manca macOS (i runner macOS di GitHub a volte non arrivano):
+    # i file macOS si aggiungono poi rilanciando i job falliti.
+    if: always() && startsWith(github.ref, 'refs/tags/v') && needs.linux.result == 'success' && needs.windows.result == 'success'
+    needs: [linux, macos, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Names without version (stable links in the README)
+        run: |
+          cd dist
+          V=${GITHUB_REF_NAME#v}
+          for f in *; do
+            n=$(echo "$f" | sed -E "s/-$V-1\./\./; s/-$V-/-/; s/_${V}_/_/; s/-$V\./\./")
+            if [ "$n" != "$f" ]; then mv "$f" "$n"; fi
+          done
+          ls -la
+      - name: Scripts for servers
+        run: cp scripts/latens-remote.ps1 scripts/latens-remote.sh dist/
+      - name: Checksums
+        run: cd dist && sha256sum * > SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          prerelease: false
+          body_path: packaging/RELEASE_NOTES.md
+          files: dist/*

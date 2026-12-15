@@ -2,6 +2,7 @@
 //! e l'applicazione con interfaccia web per l'uso quotidiano.
 
 pub mod app;
+pub mod autostart;
 pub mod catalog;
 pub mod catalog_db;
 pub mod config;

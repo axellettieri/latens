@@ -1,0 +1,31 @@
+Latens è sperimentale: la rete è appena nata. / Latens is experimental: the network has just been born.
+
+**0.1.1:** no false warning about unreadable nodes after an update (old-format heads left behind are ignored and reused); servers and VPS with a public IP on the interface are recognized as reachable; `latens-remote` remembers several servers and can open them all.
+
+## Download
+
+| System | File |
+| --- | --- |
+| Windows 10/11 | `Latens-windows-x64-setup.exe` (installer, no admin rights needed) or `latens-windows-x64.zip` |
+| macOS 11+ (Apple Silicon and Intel) | `Latens-macos-universal.zip` |
+| Linux desktop | `Latens-x86_64.AppImage` |
+| Linux server, Debian / Ubuntu | `latens_amd64.deb` or `latens_arm64.deb` |
+| Linux server, Fedora / RHEL / openSUSE | `latens.x86_64.rpm` or `latens.aarch64.rpm` |
+| Any Linux (static binary) | `latens-linux-x86_64.tar.gz` or `latens-linux-aarch64.tar.gz` |
+
+`SHA256SUMS.txt` contains the checksums of every file.
+
+## Unsigned builds
+
+The builds are not signed with a paid certificate yet.
+
+- **Windows:** SmartScreen may say "Windows protected your PC": click *More info* → *Run anyway*.
+- **macOS:** open the app once, close the warning, then go to *System Settings → Privacy & Security* and click *Open Anyway*. If that button does not appear, run in the Terminal: `xattr -dr com.apple.quarantine /Applications/Latens.app`
+
+## Linux packages
+
+The `.deb` and `.rpm` install Latens as a system service (`latens`), enabled and started. Open the interface with `latens open` (the user who installed with sudo is added to the `latens` group; log out and back in once). Stop it with `sudo systemctl disable --now latens`. Ports to open on the firewall for a full node: 5150 TCP/UDP (message network) and 3340 TCP (data relay).
+
+## Interface of a node on a server
+
+`latens-remote.ps1` (Windows) and `latens-remote.sh` (Linux/macOS) open the web interface of a node on a VPS or headless machine through an SSH tunnel. The first run asks for the server address, SSH user and port. See the README for details.

@@ -1,6 +1,6 @@
 [package]
 name = "latens-node"
-version = "0.0.1"
+version = "0.1.1"
 edition = "2021"
 description = "Latens node: control plane (Veilid) and data plane (iroh relay)"
 license = "MIT OR Apache-2.0"

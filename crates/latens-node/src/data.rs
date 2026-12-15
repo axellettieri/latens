@@ -47,6 +47,12 @@ pub struct RelayHandle {
 }
 
 impl RelayHandle {
+    /// Connessioni HTTP accettate dall'avvio: dice se una prova di raggiungibilità è arrivata
+    /// davvero a questo relay e non a un altro nodo dietro lo stesso indirizzo.
+    pub fn http_connections(&self) -> u64 {
+        self.server.metrics().server.http_connections.get()
+    }
+
     pub async fn shutdown(self) {
         if let Some(p) = self.proxy {
             p.abort();
@@ -123,6 +129,60 @@ pub async fn spawn_relay(
     config.relay = Some(relay);
     let server = Server::spawn(config).await?;
     Ok((RelayHandle { server, proxy }, url))
+}
+
+/// Limite di banda regolabile mentre l'app gira (0 = nessun limite): secchiello di gettoni
+/// con al massimo un secondo di raffica. Uno per gli upload e uno per i download del nodo.
+pub struct RateLimit {
+    bps: std::sync::atomic::AtomicU64,
+    state: std::sync::Mutex<Option<(f64, std::time::Instant)>>,
+}
+
+impl RateLimit {
+    pub const fn new() -> Self {
+        Self {
+            bps: std::sync::atomic::AtomicU64::new(0),
+            state: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// Byte al secondo; 0 = nessun limite.
+    pub fn set(&self, bps: u64) {
+        self.bps.store(bps, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Consuma `n` byte, aspettando se la quota è esaurita.
+    pub async fn take(&self, n: u64) {
+        let bps = self.bps.load(std::sync::atomic::Ordering::Relaxed) as f64;
+        if bps == 0.0 {
+            return;
+        }
+        let wait = {
+            let mut st = self.state.lock().unwrap();
+            let now = std::time::Instant::now();
+            let (mut tokens, last) = st.unwrap_or((bps, now));
+            tokens = (tokens + now.duration_since(last).as_secs_f64() * bps).min(bps) - n as f64;
+            *st = Some((tokens, now));
+            if tokens < 0.0 {
+                Duration::from_secs_f64(-tokens / bps)
+            } else {
+                Duration::ZERO
+            }
+        };
+        if !wait.is_zero() {
+            tokio::time::sleep(wait).await;
+        }
+    }
+}
+
+/// Banda massima dei contenuti che il nodo fornisce (upload) e scarica (download).
+pub static UPLOAD_LIMIT: RateLimit = RateLimit::new();
+pub static DOWNLOAD_LIMIT: RateLimit = RateLimit::new();
+
+/// Applica i limiti della configurazione (Mbit/s, 0 = nessuno).
+pub fn apply_transfer_limits(upload_mbit: u32, download_mbit: u32) {
+    UPLOAD_LIMIT.set(upload_mbit as u64 * 1_000_000 / 8);
+    DOWNLOAD_LIMIT.set(download_mbit as u64 * 1_000_000 / 8);
 }
 
 /// Secchiello di gettoni condiviso: al massimo `bps` byte al secondo, raffica di un secondo.
@@ -424,13 +484,22 @@ fn gated_events(allowed: Arc<HashSet<Hash>>) -> EventSender {
         get_many: RequestMode::Disabled,
         push: RequestMode::Disabled,
         observe: ObserveMode::Disabled,
-        throttle: ThrottleMode::None,
+        // Ogni ~16 KiB inviati il fornitore chiede il permesso: è qui che vale il limite di
+        // upload del nodo.
+        throttle: ThrottleMode::Intercept,
     };
     let (sender, mut rx) = EventSender::channel(32, mask);
     tokio::spawn(async move {
         // Per connessione: (chunk veri chiesti, chunk di riempimento chiesti).
         let mut counts: HashMap<u64, (u64, u64)> = HashMap::new();
         while let Some(msg) = rx.recv().await {
+            if let ProviderMessage::Throttle(m) = msg {
+                tokio::spawn(async move {
+                    UPLOAD_LIMIT.take(m.inner.size).await;
+                    m.tx.send(Ok(())).await.ok();
+                });
+                continue;
+            }
             if let ProviderMessage::GetRequestReceived(m) = msg {
                 let r = &m.inner.request;
                 let c = counts.entry(m.inner.connection_id).or_default();
@@ -515,6 +584,32 @@ impl ProtocolHandler for GatedBlobs {
 #[cfg(test)]
 mod gate_tests {
     use super::*;
+
+    /// La prova di raggiungibilità (GET /ping) si vede nel contatore del relay che la riceve,
+    /// non in quello di un altro relay.
+    #[tokio::test]
+    async fn la_prova_arriva_al_relay_giusto() {
+        let bind: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let (a, url_a) = spawn_relay(bind, vec![], RelayLimits::default())
+            .await
+            .unwrap();
+        let (b, _) = spawn_relay(bind, vec![], RelayLimits::default())
+            .await
+            .unwrap();
+        let (a0, b0) = (a.http_connections(), b.http_connections());
+        let addr: SocketAddr = url_a
+            .as_str()
+            .trim_start_matches("http://")
+            .trim_end_matches('/')
+            .parse()
+            .unwrap();
+        crate::relays::check_relay(addr).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(a.http_connections() > a0);
+        assert_eq!(b.http_connections(), b0);
+        a.shutdown().await;
+        b.shutdown().await;
+    }
     use iroh::{protocol::Router, EndpointAddr, TransportAddr};
     use iroh_blobs::{
         protocol::{ChunkRanges, GetRequest},

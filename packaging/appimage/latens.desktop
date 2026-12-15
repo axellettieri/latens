@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Latens
+Comment=P2P file sharing that is inconvenient to monitor
+Exec=latens-app
+Icon=latens
+Terminal=false
+Categories=Network;FileTransfer;P2P;

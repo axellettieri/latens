@@ -164,9 +164,13 @@ label.check { display: flex; gap: .5em; align-items: baseline; } label.check inp
       <label><span data-i18n="gui.cfg.veilid_port"></span> <small data-i18n="gui.cfg.veilid_port_hint"></small></label>
       <input type="number" name="veilid_port" min="0" max="65535">
       <label><span data-i18n="gui.cfg.relay_limit"></span> <small data-i18n="gui.cfg.relay_limit_hint"></small></label>
-      <input type="number" name="relay_limit_mbit" min="2">
+      <input type="number" name="relay_limit_mbit" min="0">
       <label><span data-i18n="gui.cfg.relay_total"></span> <small data-i18n="gui.cfg.relay_total_hint"></small></label>
       <input type="number" name="relay_total_mbit" min="2">
+      <label><span data-i18n="gui.cfg.upload_limit"></span> <small data-i18n="gui.cfg.zero_unlimited"></small></label>
+      <input type="number" name="upload_limit_mbit" min="0">
+      <label><span data-i18n="gui.cfg.download_limit"></span> <small data-i18n="gui.cfg.zero_unlimited"></small></label>
+      <input type="number" name="download_limit_mbit" min="0">
       <label><span data-i18n="gui.cfg.public_url"></span> <small data-i18n="gui.cfg.public_url_hint"></small></label>
       <input type="text" name="relay_public_url">
       <label><span data-i18n="gui.cfg.max_sources"></span></label>
@@ -177,6 +181,12 @@ label.check { display: flex; gap: .5em; align-items: baseline; } label.check inp
       <p><button class="main" type="submit" data-i18n="gui.cfg.save"></button> <span class="muted" id="cfg-info"></span></p>
       <p class="muted" data-i18n="gui.cfg.restart_note"></p>
     </form>
+    <div class="panel">
+      <h2 data-i18n="gui.life.title"></h2>
+      <label class="check"><input type="checkbox" id="autostart"> <span data-i18n="gui.life.autostart"></span></label>
+      <p class="muted" id="autostart-info"></p>
+      <p><button type="button" id="quit-btn" data-i18n="gui.life.quit"></button> <span class="muted" data-i18n="gui.life.quit_hint"></span></p>
+    </div>
   </section>
 
   <section id="stato">
@@ -322,11 +332,25 @@ const post = (path, body) => api(path, { method: "POST", body: JSON.stringify(bo
 
 const lines = (v) => (v || []).join("\n");
 const unlines = (s) => s.split("\n").map((x) => x.trim()).filter(Boolean);
+async function loadAutostart() {
+  const st = await api("/autostart"); const cb = $("#autostart");
+  cb.checked = st === "On"; cb.disabled = st === "Service";
+  $("#autostart-info").textContent = st === "Service" ? T("gui.life.service") : "";
+}
+$("#autostart").onchange = async (e) => {
+  try { await post("/autostart", { on: e.target.checked }); } catch (err) { $("#autostart-info").textContent = T("gui.error", err.message); }
+  loadAutostart().catch(() => {});
+};
+$("#quit-btn").onclick = async () => {
+  try { await post("/quit", {}); } catch (_) {}
+  document.body.innerHTML = `<p style="padding:40px;font-size:18px">${esc(T("gui.life.closed"))}</p>`;
+};
 async function loadConfig() {
+  loadAutostart().catch(() => {});
   const c = await api("/config"); const f = $("#cfg");
   f.download_folder.value = c.download_folder;
   f.relays.value = lines(c.relays); f.network_key.value = c.network_key || ""; f.bootstrap.value = lines(c.bootstrap);
-  f.relay_port.value = c.relay_port; f.veilid_port.value = c.veilid_port; f.relay_limit_mbit.value = c.relay_limit_mbit; f.relay_total_mbit.value = c.relay_total_mbit || "";
+  f.relay_port.value = c.relay_port; f.veilid_port.value = c.veilid_port; f.relay_limit_mbit.value = c.relay_limit_mbit; f.relay_total_mbit.value = c.relay_total_mbit || ""; f.upload_limit_mbit.value = c.upload_limit_mbit || 0; f.download_limit_mbit.value = c.download_limit_mbit || 0;
   f.relay_public_url.value = c.relay_public_url || ""; f.max_sources.value = c.max_sources; f.max_uploads.value = c.max_uploads; f.hide_sizes.checked = !!c.hide_sizes;
   f.language.value = c.language || "";
   f.dataset.gui = c.gui_port;
@@ -336,7 +360,7 @@ $("#cfg").onsubmit = async (e) => {
   const cfg = {
     shared_folders: [], download_folder: f.download_folder.value.trim(),
     relays: unlines(f.relays.value), network_key: f.network_key.value.trim() || null, bootstrap: unlines(f.bootstrap.value),
-    relay_port: +f.relay_port.value, veilid_port: +f.veilid_port.value, relay_limit_mbit: +f.relay_limit_mbit.value, relay_total_mbit: f.relay_total_mbit.value ? +f.relay_total_mbit.value : null,
+    relay_port: +f.relay_port.value, veilid_port: +f.veilid_port.value, relay_limit_mbit: +f.relay_limit_mbit.value, relay_total_mbit: f.relay_total_mbit.value ? +f.relay_total_mbit.value : null, upload_limit_mbit: +f.upload_limit_mbit.value || 0, download_limit_mbit: +f.download_limit_mbit.value || 0,
     relay_public_url: f.relay_public_url.value.trim() || null, gui_port: +(f.dataset.gui || 0), max_sources: +f.max_sources.value, max_uploads: +f.max_uploads.value, hide_sizes: f.hide_sizes.checked,
     language: f.language.value || null,
   };
@@ -361,11 +385,16 @@ async function refresh() {
     const color = { verde: "var(--ok)", giallo: "var(--warn)", rosso: "var(--bad)" }[st.reach?.status] || "var(--muted)";
     $("#dot i").style.background = color;
     $("#dot span").textContent = st.network_ready ? T("gui.online") : st.network;
-    $("#warnings").innerHTML = st.warnings.map((w) => `<div class="warn">${esc(w)}</div>`).join("");
+    const up = st.catalog && st.catalog.update;
+    $("#warnings").innerHTML = st.warnings.map((w) => `<div class="warn">${esc(w)}</div>`).join("")
+      + (up ? `<div class="warn">${esc(T("gui.update_available", up[0], up[1], up[2], st.catalog.version))} <a href="https://github.com/axellettieri/latens/releases" target="_blank" rel="noopener">${esc(T("gui.update_download"))}</a></div>` : "")
+      + (st.catalog && st.catalog.foreign_heads && !up ? `<div class="warn">${esc(T("gui.foreign_heads", st.catalog.foreign_heads))} <a href="https://github.com/axellettieri/latens/releases" target="_blank" rel="noopener">${esc(T("gui.update_download"))}</a></div>` : "");
 
     const r = st.reach || {};
     $("#status").innerHTML = [
-      [T("gui.st.network"), st.network], [T("gui.st.pseudonym"), st.pseudonym],
+      [T("gui.st.network"), st.network],
+      [T("gui.st.size"), T("gui.st.size_v", (st.veilid_traffic && st.veilid_traffic.network_size) || "—", st.catalog.live_publishers, st.catalog.available_releases, byteStr(st.catalog.available_bytes))],
+      [T("gui.st.pseudonym"), st.pseudonym], [T("gui.st.version"), st.catalog.version || "—"],
       [T("gui.st.reach"), r.summary || T("gui.st.checking")], [T("gui.st.local_ipv4"), r.local_ipv4 || "—"],
       [T("gui.st.public_ipv4"), r.external_ipv4 || "—"], [T("gui.st.upnp"), r.upnp_mapped ? T("gui.yes") : T("gui.no")],
       [T("gui.st.ipv6"), r.ipv6 || "—"], [T("gui.st.relay"), st.relay.note + (st.relay.url ? " — " + st.relay.url : "")],
@@ -472,12 +501,19 @@ function renderReview(rv) {
 }
 function ago(now, t) { if (!t) return "—"; const m = Math.max(0, Math.round((now - t) / 60)); return T("gui.st.minutes_ago", m); }
 function catalogLine(st) {
-  const c = st.catalog;
-  let s = T("gui.st.catalog_own", c.own_seq, ago(st.now, c.head_published));
-  if (c.head_error) s += " — " + T("gui.error", c.head_error);
-  s += "; " + T("gui.st.catalog_sync2", ago(st.now, c.last_sync), c.heads_seen, c.feeds_copied, c.feeds_failed, c.groups_failed, c.feeds_copied_total);
-  s += "; " + T("gui.st.catalog_db", c.releases, c.sources, c.publishers);
-  return s;
+  const c = st.catalog, parts = [];
+  if (c.head_error) parts.push(T("gui.st.cat_own_err", c.head_error));
+  else if (c.head_published) parts.push(T("gui.st.cat_own", ago(st.now, c.head_published)));
+  else parts.push(T("gui.st.cat_own_none"));
+  if (c.last_sync) {
+    let s = T("gui.st.cat_sync", ago(st.now, c.last_sync), c.heads_seen);
+    if (c.feeds_copied) s += T("gui.st.cat_new", c.feeds_copied);
+    parts.push(s);
+  } else parts.push(T("gui.st.cat_sync_none"));
+  if (c.feeds_failed) parts.push(T("gui.st.cat_fail", c.feeds_failed) + (c.copy_error ? " (" + c.copy_error + ")" : ""));
+  if (c.groups_failed) parts.push(T("gui.st.cat_groups", c.groups_failed));
+  parts.push(T("gui.st.cat_db", c.releases, c.publishers));
+  return parts.join("; ");
 }
 api("/pick").then((r) => { if (r && r.available) document.body.classList.add("can-pick"); }).catch(() => {});
 loadI18n().catch(() => refresh()); setInterval(refresh, 2000);

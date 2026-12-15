@@ -257,6 +257,8 @@ pub struct RelayState {
 }
 
 pub struct App {
+    /// "Chiudi Latens" dall'interfaccia: chi tiene acceso il processo lo ascolta.
+    pub quit: tokio::sync::Notify,
     pub data_dir: PathBuf,
     pub config: Mutex<Config>,
     pub store: Store,
@@ -323,6 +325,7 @@ impl App {
         let wallet = Wallet::load(&data_dir);
         let issuer = Issuer::new(&data_dir);
         let slots = UploadSlots::new(config.max_uploads);
+        crate::data::apply_transfer_limits(config.upload_limit_mbit, config.download_limit_mbit);
         let app = Arc::new(App {
             data_dir,
             config: Mutex::new(config),
@@ -352,6 +355,7 @@ impl App {
             announced: Mutex::new(load_announced(&data_dir_for_private)),
             announced_dirty: Default::default(),
             started_at: std::time::Instant::now(),
+            quit: tokio::sync::Notify::new(),
             catalog_db: Mutex::new(crate::catalog_db::CatalogDb::open(
                 &data_dir_for_private.join(feed_sync::CATALOG_DB_FILE),
             )?),
@@ -386,9 +390,18 @@ impl App {
     }
 
     async fn connect(self: Arc<Self>) {
-        let (network_key, bootstrap) = {
+        let (network_key, bootstrap, records, bootstrap_server, public_host) = {
             let c = self.config.lock().unwrap();
-            (c.network_key.clone(), c.bootstrap.clone())
+            let key = crate::control::effective_network_key(c.network_key.as_deref());
+            let records =
+                crate::control::effective_bootstrap_records(key.as_deref(), &c.bootstrap_records);
+            // L'IP pubblico per il record di bootstrap viene dall'URL pubblico del relay.
+            let host = c
+                .relay_public_url
+                .as_deref()
+                .and_then(|u| crate::relays::public_socket(u).ok())
+                .map(|a| a.ip().to_string());
+            (key, c.bootstrap.clone(), records, c.bootstrap_server, host)
         };
         let public = network_key.is_none();
         let port = self.config.lock().unwrap().veilid_port;
@@ -398,9 +411,10 @@ impl App {
             bootstrap: bootstrap.clone(),
             listen_port,
             listen_ip: None,
-            bootstrap_records: Vec::new(),
-            public_host: None,
-            bootstrap_server: false,
+            bootstrap_records: records.clone(),
+            public_host: public_host.clone(),
+            bootstrap_server: bootstrap_server && !public && listen_port.is_some(),
+            bootstrap_only: false,
         };
         let started = match VeilidControl::start(&dir, settings((port != 0).then_some(port))).await
         {
@@ -491,7 +505,7 @@ impl App {
                 .or_else(|| r.external_ipv4.map(|ip| format!("http://{ip}:{port}")))
                 // Un indirizzo privato o CGNAT non è raggiungibile da fuori: inutile provarci.
                 .filter(|u| relays::public_socket(u).is_ok());
-            let mapped = r.upnp_mapped;
+            let mapped = r.upnp_mapped || r.direct_ipv4;
             *self.reach.lock().unwrap() = Some(r);
 
             let Some(url) = candidate else {
@@ -522,19 +536,30 @@ impl App {
             let still_valid = verified
                 .as_ref()
                 .is_some_and(|(u, t)| *u == url && t.elapsed() < PROBE_VALID_FOR);
+            let dir_now = relays::read_directory(&control).await.unwrap_or_default();
             let reachable = if still_valid {
                 true
             } else {
-                let dir = relays::read_directory(&control).await.unwrap_or_default();
-                match relays::probe_from_network(
+                let dir = dir_now;
+                let before = self.relay_connections();
+                let res = relays::probe_from_network(
                     &control,
                     &url,
                     &dir,
                     &relay_id.public(),
                     Some((&self.wallet, &relay_id)),
                 )
-                .await
-                {
+                .await;
+                // La prova è riuscita ma al nostro relay non è arrivata nessuna connessione:
+                // ha risposto un altro nodo dietro lo stesso indirizzo (stesso router, la porta
+                // inoltrata a lui). Non è il nostro relay: niente annuncio.
+                if res == Some(true) && self.relay_connections() == before {
+                    verified = None;
+                    self.set_relay(true, Some(url), crate::tr!("cli.app.relay_port_taken"));
+                    tokio::time::sleep(REACH_EVERY).await;
+                    continue;
+                }
+                match res {
                     Some(ok) => ok,
                     // Nessun altro relay può verificare (rete appena nata): ci fidiamo della
                     // porta aperta a mano o dal router.
@@ -572,6 +597,9 @@ impl App {
                     }
                 }
                 let note = match &announced {
+                    Some((u, _)) if *u == url && limit == 0 => {
+                        crate::tr!("cli.app.relay_announced_unlimited")
+                    }
                     Some((u, _)) if *u == url => {
                         crate::tr!("cli.app.relay_raggiungibile_e_annunciato_nella", limit)
                     }
@@ -593,6 +621,16 @@ impl App {
 
     fn set_relay(&self, running: bool, url: Option<String>, note: String) {
         *self.relay.lock().unwrap() = RelayState { running, url, note };
+    }
+
+    /// Connessioni accettate dal relay integrato (0 se non è avviato).
+    fn relay_connections(&self) -> u64 {
+        self.relay_server
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|(h, _)| h.http_connections())
+            .unwrap_or(0)
     }
 
     async fn stop_relay(&self) {
@@ -621,7 +659,7 @@ impl App {
         }
         self.stop_relay().await;
         let limits = data::RelayLimits {
-            per_client: Some(limit_mbit.saturating_mul(1_000_000 / 8)),
+            per_client: (limit_mbit > 0).then(|| limit_mbit.saturating_mul(1_000_000 / 8)),
             total: total_mbit.map(|m| m as u64 * 1_000_000 / 8),
             load: None,
         };
@@ -1629,14 +1667,22 @@ impl App {
     fn fill_rates(&self, views: &mut [DownloadView]) {
         let mut rates = self.dl_rates.lock().unwrap();
         let t = std::time::Instant::now();
-        rates.retain(|h, _| views.iter().any(|d| &d.hash == h && d.state == DlState::Scarica));
+        rates.retain(|h, _| {
+            views
+                .iter()
+                .any(|d| &d.hash == h && d.state == DlState::Scarica)
+        });
         for d in views.iter_mut().filter(|d| d.state == DlState::Scarica) {
             let e = rates.entry(d.hash.clone()).or_insert((t, d.bytes, 0.0));
             let dt = t.duration_since(e.0).as_secs_f64();
             if dt >= 1.0 {
                 let now_rate = d.bytes.saturating_sub(e.1) as f64 / dt;
                 // Media mobile: il valore non salta a ogni lettura.
-                e.2 = if e.2 == 0.0 { now_rate } else { e.2 * 0.7 + now_rate * 0.3 };
+                e.2 = if e.2 == 0.0 {
+                    now_rate
+                } else {
+                    e.2 * 0.7 + now_rate * 0.3
+                };
                 e.0 = t;
                 e.1 = d.bytes;
             }
@@ -1805,7 +1851,10 @@ pub async fn run_blocking_web(data_dir: PathBuf, headless: bool) -> Result<()> {
     if !headless {
         let _ = open::that(&url);
     }
-    shutdown_signal().await;
+    tokio::select! {
+        _ = shutdown_signal() => {}
+        _ = app.quit.notified() => {}
+    }
     println!("{}", crate::tr!("cli.app.withdrawing"));
     app.shutdown().await;
     Ok(())

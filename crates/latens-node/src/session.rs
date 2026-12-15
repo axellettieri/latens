@@ -1117,6 +1117,11 @@ async fn attempt_source(
         match tokio::time::timeout(PIECE_STALL, get).await {
             Ok(Ok(stats)) => {
                 guard.piece = None;
+                // Limite di download del nodo: si paga il pezzo ricevuto prima di chiedere il
+                // prossimo (pezzi da 4 MiB: la media regge, la raffica resta di un pezzo).
+                crate::data::DOWNLOAD_LIMIT
+                    .take(stats.payload_bytes_read)
+                    .await;
                 conn_bytes += stats.payload_bytes_read;
                 bytes.fetch_add(stats.payload_bytes_read, Ordering::Relaxed);
                 progress

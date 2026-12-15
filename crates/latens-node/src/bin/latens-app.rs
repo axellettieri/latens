@@ -32,8 +32,23 @@ fn fatal(dir: &std::path::Path, msg: &str) -> ! {
     std::process::exit(1);
 }
 
+/// Se Latens è già acceso (indirizzo dell'interfaccia su file e porta che risponde), apre
+/// solo l'interfaccia: un secondo avvio non deve far partire un secondo nodo.
+fn already_running(dir: &std::path::Path) -> Option<String> {
+    let url = std::fs::read_to_string(dir.join(web::GUI_URL_FILE)).ok()?;
+    let url = url.trim().to_string();
+    let addr = url.strip_prefix("http://")?.split('/').next()?.to_string();
+    let addr: std::net::SocketAddr = addr.parse().ok()?;
+    std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(500)).ok()?;
+    Some(url)
+}
+
 fn main() {
     let dir = data_dir();
+    if let Some(url) = already_running(&dir) {
+        let _ = open::that(&url);
+        return;
+    }
     let rt = match tokio::runtime::Runtime::new() {
         Ok(rt) => rt,
         Err(e) => fatal(&dir, &format!("avvio runtime: {e}")),
@@ -47,27 +62,51 @@ fn main() {
         Ok(v) => v,
         Err(e) => fatal(&dir, &format!("avvio di Latens: {e:#}")),
     };
-    let _ = std::fs::write(dir.join("interfaccia.url"), &url);
+    latens_node::autostart::first_run_default(&dir);
 
     // Il runtime continua a lavorare in un thread suo; il thread principale gestisce l'icona.
     let handle = rt.handle().clone();
     std::thread::spawn(move || rt.block_on(std::future::pending::<()>()));
     let _ = open::that(&url);
 
+    // "Chiudi Latens" dall'interfaccia: un segnale da un thread a parte.
+    let (quit_tx, quit_rx) = std::sync::mpsc::channel::<()>();
+    {
+        let (app, handle) = (app.clone(), handle.clone());
+        std::thread::spawn(move || {
+            handle.block_on(app.quit.notified());
+            let _ = quit_tx.send(());
+        });
+    }
+
     // All'uscita le nostre voci spariscono dal catalogo: da spenti non possiamo servirle.
     let on_quit = move || handle.block_on(app.shutdown());
 
     #[cfg(windows)]
-    tray::run(url, on_quit);
+    tray::run(url, quit_rx, on_quit);
 
     #[cfg(not(windows))]
     {
         println!("interfaccia: {url}");
-        let h = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("runtime");
-        h.block_on(latens_node::app::shutdown_signal());
+        let (sig_tx, sig_rx) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            let h = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+            h.block_on(latens_node::app::shutdown_signal());
+            let _ = sig_tx.send(());
+        });
+        // Esce al primo dei due: segnale del sistema o "Chiudi Latens".
+        loop {
+            if quit_rx
+                .recv_timeout(std::time::Duration::from_millis(200))
+                .is_ok()
+                || sig_rx.try_recv().is_ok()
+            {
+                break;
+            }
+        }
         on_quit();
     }
 }
@@ -85,11 +124,24 @@ mod tray {
 
     enum UserEvent {
         Menu(MenuEvent),
+        Quit,
     }
 
-    pub fn run(url: String, on_quit: impl Fn() + 'static) -> ! {
+    pub fn run(
+        url: String,
+        quit_rx: std::sync::mpsc::Receiver<()>,
+        on_quit: impl Fn() + 'static,
+    ) -> ! {
         let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
         let proxy = event_loop.create_proxy();
+        {
+            let proxy = event_loop.create_proxy();
+            std::thread::spawn(move || {
+                if quit_rx.recv().is_ok() {
+                    let _ = proxy.send_event(UserEvent::Quit);
+                }
+            });
+        }
         MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |e: MenuEvent| {
             let _ = proxy.send_event(UserEvent::Menu(e));
         })));
@@ -113,6 +165,11 @@ mod tray {
                         .with_icon(icon())
                         .build()
                         .ok();
+                }
+                Event::UserEvent(UserEvent::Quit) => {
+                    tray.take();
+                    on_quit();
+                    *control_flow = ControlFlow::Exit;
                 }
                 Event::UserEvent(UserEvent::Menu(e)) => {
                     if e.id == open_id {

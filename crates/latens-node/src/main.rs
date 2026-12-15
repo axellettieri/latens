@@ -100,7 +100,12 @@ struct FeedHead {
 }
 
 impl FeedHead {
-    async fn publish(&self, control: &Control, identity: &catalog::Identity, online: bool) -> Result<()> {
+    async fn publish(
+        &self,
+        control: &Control,
+        identity: &catalog::Identity,
+        online: bool,
+    ) -> Result<()> {
         let now = latens_node::app::now_secs();
         let head = latens_node::heads::Head::new(
             identity,
@@ -125,6 +130,32 @@ impl FeedHead {
         )
         .await;
     }
+}
+
+/// GET minimale su 127.0.0.1 (l'interfaccia del nodo stesso), senza dipendenze in più.
+async fn http_get_local(addr: &str, path: &str, token: &str) -> Result<String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut s = tokio::net::TcpStream::connect(addr).await?;
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {addr}\r\nx-latens-token: {token}\r\nConnection: close\r\n\r\n"
+    );
+    s.write_all(req.as_bytes()).await?;
+    let mut buf = Vec::new();
+    tokio::time::timeout(std::time::Duration::from_secs(120), s.read_to_end(&mut buf)).await??;
+    let text = String::from_utf8_lossy(&buf).to_string();
+    Ok(match text.split_once("\r\n\r\n") {
+        Some((_, body)) => body.to_string(),
+        None => text,
+    })
+}
+
+fn urlencode(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
 }
 
 /// Lingua scelta prima di leggere gli argomenti (serve anche per tradurre l'aiuto).
@@ -198,7 +229,7 @@ struct NetOpts {
     /// Relay dati di partenza, separati da virgola. Gli altri arrivano dalla directory della rete.
     #[arg(long, value_delimiter = ',')]
     relays: Vec<String>,
-    /// Chiave della rete Veilid privata di Latens. Senza, si usa la rete Veilid pubblica (solo prove).
+    /// Rete Veilid: senza, la rete privata di Latens; "public" per la rete Veilid pubblica (prove)
     #[arg(long)]
     network_key: Option<String>,
     /// Indirizzo IP su cui ascolta il nodo Veilid (per più nodi sulla stessa macchina)
@@ -268,6 +299,30 @@ enum Cmd {
         /// Cartella in cui salvarlo (il nome è quello originale)
         #[arg(long)]
         out: PathBuf,
+        #[command(flatten)]
+        net: NetOpts,
+    },
+    /// Nodo di solo bootstrap della rete privata, per server a traffico limitato: niente relay dati né condivisioni, e nella rete dei messaggi solo l'accoglienza dei nodi nuovi
+    Bootstrap {
+        /// Porta UDP/TCP del nodo Veilid, da aprire sul firewall
+        #[arg(long, default_value_t = 5150)]
+        veilid_port: u16,
+        /// IP pubblico del server, scritto nel record di bootstrap
+        #[arg(long)]
+        public_host: String,
+        #[command(flatten)]
+        net: NetOpts,
+    },
+    /// Apre nel browser l'interfaccia del nodo acceso (anche il servizio di sistema su Linux)
+    Open {
+        /// Cartella dati del nodo; senza, quella del servizio o quella dell'utente
+        #[arg(long)]
+        data: Option<PathBuf>,
+    },
+    /// Diagnostica della rete dei messaggi di un nodo avviato (`latens app`) sulla cartella dati
+    Diag {
+        /// Comandi di diagnostica di Veilid; senza, una serie di comandi utili
+        cmd: Vec<String>,
         #[command(flatten)]
         net: NetOpts,
     },
@@ -424,7 +479,8 @@ async fn main() -> Result<()> {
             let id =
                 tokio::task::spawn_blocking(move || PowIdentity::load_or_create(&dir, "relay"))
                     .await??;
-            if bootstrap_server && (veilid_port.is_none() || net.network_key.is_none()) {
+            let net_key = latens_node::control::effective_network_key(net.network_key.as_deref());
+            if bootstrap_server && (veilid_port.is_none() || net_key.is_none()) {
                 bail!(
                     "{}",
                     latens_node::tr!("cli.main.bootstrap_server_richiede_veilid_port")
@@ -436,7 +492,8 @@ async fn main() -> Result<()> {
                 .filter_map(|u| relays::public_socket(u).ok())
                 .min_by_key(|a| a.is_ipv6())
                 .map(|a| a.ip().to_string());
-            let control = start_control_on(&net, veilid_port, bootstrap_server, host).await?;
+            let control =
+                start_control_on(&net, veilid_port, bootstrap_server, host, false).await?;
             let issuer = latens_node::credits::Issuer::new(&net.data);
             let every = std::time::Duration::from_secs(latens::directory::ANNOUNCE_EVERY_SECS);
             let mut route: Option<Vec<u8>> = None;
@@ -539,10 +596,7 @@ async fn main() -> Result<()> {
             }
             control.shutdown().await;
         }
-        Cmd::Share {
-            file,
-            net,
-        } => {
+        Cmd::Share { file, net } => {
             let store = FsStore::load(net.data.join("blobs")).await?;
             println!(
                 "{}",
@@ -725,13 +779,85 @@ async fn main() -> Result<()> {
                 latens_node::tr!("cli.main.decifrato_e_salvato_in", saved.display())
             );
         }
+        Cmd::Bootstrap {
+            veilid_port,
+            public_host,
+            net,
+        } => {
+            if latens_node::control::effective_network_key(net.network_key.as_deref()).is_none() {
+                bail!("{}", latens_node::tr!("cli.main.bootstrap_needs_private"));
+            }
+            let control =
+                start_control_on(&net, Some(veilid_port), true, Some(public_host), true).await?;
+            let v = &control;
+            loop {
+                tokio::select! {
+                    _ = latens_node::app::shutdown_signal() => break,
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(600)) => {
+                        if let Some(t) = v.traffic() {
+                            println!(
+                                "{}",
+                                latens_node::tr!(
+                                    "cli.main.bootstrap_status",
+                                    t.peers,
+                                    t.network_size,
+                                    format!("{:.1}", t.bps_down as f64 / 1024.0),
+                                    format!("{:.1}", t.bps_up as f64 / 1024.0)
+                                )
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        Cmd::Open { data } => {
+            let mut dirs: Vec<PathBuf> = data.into_iter().collect();
+            dirs.push(PathBuf::from("/var/lib/latens"));
+            if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+                dirs.push(PathBuf::from(local).join("Latens"));
+            }
+            if let Some(home) = std::env::var_os("HOME") {
+                dirs.push(PathBuf::from(home).join(".local/share/latens"));
+            }
+            let url = dirs
+                .iter()
+                .find_map(|d| std::fs::read_to_string(d.join(latens_node::web::GUI_URL_FILE)).ok())
+                .with_context(|| latens_node::tr!("cli.main.open_no_node"))?;
+            let url = url.trim().to_string();
+            println!("{url}");
+            let _ = open::that(&url);
+        }
+        Cmd::Diag { cmd, net } => {
+            let url = std::fs::read_to_string(net.data.join(latens_node::web::GUI_URL_FILE))
+                .with_context(|| latens_node::tr!("cli.main.diag_no_app", net.data.display()))?;
+            let (base, token) = url.trim().split_once("/#t=").context("interfaccia.txt")?;
+            let addr = base.trim_start_matches("http://").to_string();
+            let cmds = if cmd.is_empty() {
+                vec![
+                    "nodeinfo".to_string(),
+                    "dialinfo".to_string(),
+                    "entries".to_string(),
+                    "route list".to_string(),
+                ]
+            } else {
+                vec![cmd.join(" ")]
+            };
+            for c in cmds {
+                println!("===== {c} =====");
+                println!(
+                    "{}",
+                    http_get_local(&addr, &format!("/api/debug?cmd={}", urlencode(&c)), token)
+                        .await?
+                );
+            }
+        }
         Cmd::Heads { net } => {
             let control = start_control(&net).await?;
             let t = Instant::now();
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)?
                 .as_secs();
-            let (heads, failed) = latens_node::heads::read_all(&control, now, 8).await;
+            let (heads, failed, _) = latens_node::heads::read_all(&control, now, 8).await;
             control.shutdown().await;
             println!(
                 "{}",
@@ -757,7 +883,10 @@ async fn main() -> Result<()> {
             // un nodo completo (`latens app`) avviato su quella cartella.
             let path = net.data.join("catalogo.sqlite");
             if !path.exists() {
-                bail!("{}", latens_node::tr!("cli.main.no_local_catalog", net.data.display()));
+                bail!(
+                    "{}",
+                    latens_node::tr!("cli.main.no_local_catalog", net.data.display())
+                );
             }
             let db = latens_node::catalog_db::CatalogDb::open(&path)?;
             let t = Instant::now();
@@ -925,7 +1054,7 @@ async fn relay_book(net: &NetOpts, control: &Control) -> Result<Arc<RelayBook>> 
 }
 
 async fn start_control(net: &NetOpts) -> Result<Control> {
-    start_control_on(net, None, false, None).await
+    start_control_on(net, None, false, None, false).await
 }
 
 async fn start_control_on(
@@ -933,8 +1062,10 @@ async fn start_control_on(
     listen_port: Option<u16>,
     bootstrap_server: bool,
     public_host: Option<String>,
+    bootstrap_only: bool,
 ) -> Result<Control> {
-    match &net.network_key {
+    let net_key = latens_node::control::effective_network_key(net.network_key.as_deref());
+    match &net_key {
         None => println!(
             "{}",
             latens_node::tr!("cli.main.collegamento_alla_rete_dei_messaggi")
@@ -945,16 +1076,21 @@ async fn start_control_on(
         ),
     }
     let t = Instant::now();
+    let records = latens_node::control::effective_bootstrap_records(
+        net_key.as_deref(),
+        &net.bootstrap_record,
+    );
     let c = VeilidControl::start(
-        &latens_node::control::veilid_dir(&net.data, net.network_key.as_deref()),
+        &latens_node::control::veilid_dir(&net.data, net_key.as_deref()),
         VeilidSettings {
-            network_key: net.network_key.clone(),
+            network_key: net_key.clone(),
             bootstrap: net.bootstrap.clone(),
             listen_port,
             listen_ip: net.veilid_ip,
             bootstrap_server,
-            bootstrap_records: net.bootstrap_record.clone(),
+            bootstrap_records: records,
             public_host,
+            bootstrap_only,
         },
     )
     .await?;

@@ -19,15 +19,22 @@ pub struct Config {
     pub download_folder: PathBuf,
     /// Relay dati noti. Tutti i nodi devono usare la stessa lista (finché non arriva l'elenco nella rete).
     pub relays: Vec<String>,
-    /// Chiave della rete Veilid privata di Latens. Vuota = rete pubblica (solo prove).
+    /// Rete Veilid: vuota = la rete privata di Latens (chiave inclusa nell'app); "public" =
+    /// rete Veilid pubblica (prove); altro = la chiave di un'altra rete privata.
     pub network_key: Option<String>,
     pub bootstrap: Vec<String>,
+    /// Record di bootstrap in più, oltre a quelli inclusi nell'app.
+    pub bootstrap_records: Vec<String>,
+    /// Il nodo fa anche da bootstrap della rete (serve la porta Veilid aperta e
+    /// `relay_public_url` con l'IP pubblico).
+    pub bootstrap_server: bool,
     /// Porta TCP del relay integrato.
     pub relay_port: u16,
     /// Porta UDP/TCP del nodo Veilid (0 = casuale). Aperta sul router, rende il nodo
     /// raggiungibile in entrata: un nodo completo della rete dei messaggi.
     pub veilid_port: u16,
-    /// Banda massima che il relay integrato accetta da ciascun client, in Mbit/s (minimo 2).
+    /// Banda massima che il relay integrato accetta da ciascun client, in Mbit/s (minimo 2;
+    /// 0 = nessun limite per client, vale solo il tetto totale).
     pub relay_limit_mbit: u32,
     /// Banda massima totale del relay integrato, in Mbit/s per direzione (vuoto = nessun tetto).
     pub relay_total_mbit: Option<u32>,
@@ -35,6 +42,11 @@ pub struct Config {
     pub relay_public_url: Option<String>,
     /// Porta dell'interfaccia web su localhost (0 = scelta a caso).
     pub gui_port: u16,
+    /// Banda massima dei contenuti forniti agli altri, in Mbit/s (0 = nessun limite). Non
+    /// tocca il relay integrato, che ha i suoi limiti.
+    pub upload_limit_mbit: u32,
+    /// Banda massima dei propri download, in Mbit/s (0 = nessun limite).
+    pub download_limit_mbit: u32,
     /// Fornitori in parallelo per ogni download.
     pub max_sources: usize,
     /// Upload contemporanei al massimo (tutti i contenuti insieme); oltre, si fa la coda
@@ -56,9 +68,13 @@ impl Default for Config {
             relays: Vec::new(),
             network_key: None,
             bootstrap: Vec::new(),
+            bootstrap_records: Vec::new(),
+            bootstrap_server: false,
+            upload_limit_mbit: 0,
+            download_limit_mbit: 0,
             relay_port: 3340,
             veilid_port: 5150,
-            relay_limit_mbit: 50,
+            relay_limit_mbit: 0,
             relay_total_mbit: None,
             relay_public_url: None,
             gui_port: 0,
@@ -99,7 +115,10 @@ impl Config {
 
     /// Riporta i valori nei limiti ammessi.
     pub fn sanitize(&mut self) {
-        self.relay_limit_mbit = self.relay_limit_mbit.max(MIN_RELAY_MBIT);
+        // 0 = nessun limite per client (vale solo il tetto totale); altrimenti almeno il minimo.
+        if self.relay_limit_mbit != 0 {
+            self.relay_limit_mbit = self.relay_limit_mbit.max(MIN_RELAY_MBIT);
+        }
         self.relay_total_mbit = self
             .relay_total_mbit
             .filter(|t| *t > 0)
@@ -122,9 +141,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn il_limite_del_relay_non_si_azzera() {
+    fn il_limite_del_relay_resta_sopra_il_minimo() {
         let mut c = Config {
-            relay_limit_mbit: 0,
+            relay_limit_mbit: 1,
             max_sources: 0,
             ..Config::default()
         };

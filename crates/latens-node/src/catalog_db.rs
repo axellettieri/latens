@@ -430,6 +430,29 @@ impl CatalogDb {
     }
 
     /// Conteggi per la scheda Stato: (release, fonti, pubblicatori).
+    /// Quello che si può scaricare adesso: release con almeno una fonte accesa, la loro
+    /// dimensione totale, pubblicatori accesi.
+    pub fn available(&self, now: u64) -> Result<(u64, u64, u64)> {
+        let alive_since = now.saturating_sub(LIVENESS_SECS) as i64;
+        Ok(self.conn.query_row(
+            "WITH live AS (SELECT id FROM publishers
+                           WHERE online = 1 AND blocked = 0 AND last_seen >= ?1)
+             SELECT (SELECT COUNT(*) FROM releases WHERE id IN
+                        (SELECT release FROM sources WHERE publisher IN live)),
+                    (SELECT COALESCE(SUM(size), 0) FROM releases WHERE id IN
+                        (SELECT release FROM sources WHERE publisher IN live)),
+                    (SELECT COUNT(*) FROM live)",
+            params![alive_since],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)? as u64,
+                    r.get::<_, i64>(1)? as u64,
+                    r.get::<_, i64>(2)? as u64,
+                ))
+            },
+        )?)
+    }
+
     pub fn counts(&self) -> Result<(u64, u64, u64)> {
         Ok(self.conn.query_row(
             "SELECT (SELECT COUNT(*) FROM releases), (SELECT COUNT(*) FROM sources),

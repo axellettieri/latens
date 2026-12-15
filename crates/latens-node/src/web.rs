@@ -29,12 +29,45 @@ struct Ctx {
     token: String,
 }
 
+/// Scrive un file leggibile solo dal proprietario e dal suo gruppo (su Linux il servizio gira
+/// come utente `latens`, e chi è nel gruppo `latens` può aprire l'interfaccia).
+fn write_private(path: &std::path::Path, data: &[u8]) {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let _ = std::fs::remove_file(path);
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o640)
+            .open(path)
+        {
+            let _ = f.write_all(data);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = std::fs::write(path, data);
+    }
+}
+
+/// File nella cartella dati con l'indirizzo dell'interfaccia e il token.
+pub const GUI_URL_FILE: &str = "interfaccia.txt";
+
 /// Avvia il server e restituisce l'URL da aprire (con il token).
 pub async fn serve(app: Arc<App>) -> Result<String> {
     let port = app.config.lock().unwrap().gui_port;
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
     let addr = listener.local_addr()?;
     let token = hex(&crate::data::random32());
+    // L'indirizzo con il token anche su file (leggibile solo da chi usa la cartella dati):
+    // serve a `latens diag` e a raggiungere l'interfaccia dei server senza leggere il log.
+    write_private(
+        &app.data_dir.join(GUI_URL_FILE),
+        format!("http://{addr}/#t={token}").as_bytes(),
+    );
     let ctx = Ctx {
         app,
         token: token.clone(),
@@ -60,6 +93,9 @@ pub async fn serve(app: Arc<App>) -> Result<String> {
         .route("/private/remove", post(remove_private))
         .route("/shares/rescan", post(rescan))
         .route("/review", get(review))
+        .route("/debug", get(veilid_debug))
+        .route("/quit", post(quit))
+        .route("/autostart", get(get_autostart).post(set_autostart))
         .route("/review/name", post(review_name))
         .route("/review/ignore", post(review_ignore))
         .route("/config", get(get_config).post(set_config))
@@ -521,6 +557,48 @@ async fn shares(State(ctx): State<Ctx>) -> Json<Vec<crate::app::ShareInfo>> {
     Json(ctx.app.shares_view())
 }
 
+/// "Chiudi Latens": il processo esce dopo aver risposto (e dopo la chiusura ordinata).
+async fn quit(State(ctx): State<Ctx>) -> StatusCode {
+    let app = ctx.app.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        app.quit.notify_one();
+    });
+    StatusCode::OK
+}
+
+async fn get_autostart() -> Json<crate::autostart::State> {
+    Json(crate::autostart::state())
+}
+
+#[derive(Deserialize)]
+struct AutostartBody {
+    on: bool,
+}
+
+async fn set_autostart(
+    Json(b): Json<AutostartBody>,
+) -> Result<Json<crate::autostart::State>, (StatusCode, String)> {
+    crate::autostart::set(b.on).map_err(err)?;
+    Ok(Json(crate::autostart::state()))
+}
+
+#[derive(Deserialize)]
+struct DebugQuery {
+    cmd: String,
+}
+
+/// Diagnostica della rete dei messaggi (solo su localhost, con il token come tutto il resto).
+async fn veilid_debug(
+    State(ctx): State<Ctx>,
+    Query(q): Query<DebugQuery>,
+) -> Result<String, (StatusCode, String)> {
+    let Some(c) = ctx.app.control.get() else {
+        return Ok(crate::tr!("cli.web.not_ready_yet"));
+    };
+    c.debug(&q.cmd).await.map_err(err)
+}
+
 async fn review(State(ctx): State<Ctx>) -> Json<crate::app::review::ReviewView> {
     Json(ctx.app.review_view())
 }
@@ -568,10 +646,14 @@ async fn set_config(
         let cur = ctx.app.config.lock().unwrap();
         cfg.published_folders = cur.published_folders.clone();
         cfg.shared_folders = cur.shared_folders.clone();
+        // Impostazioni dei server, che l'interfaccia non mostra.
+        cfg.bootstrap_server = cur.bootstrap_server;
+        cfg.bootstrap_records = cur.bootstrap_records.clone();
     }
     cfg.sanitize();
     cfg.save(&ctx.app.data_dir).map_err(err)?;
     ctx.app.relays.set_configured(&cfg.relays);
+    crate::data::apply_transfer_limits(cfg.upload_limit_mbit, cfg.download_limit_mbit);
     crate::i18n::set_language(cfg.language.as_deref());
     *ctx.app.config.lock().unwrap() = cfg.clone();
     ctx.app.rescan_now();
