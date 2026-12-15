@@ -303,6 +303,10 @@ pub struct VeilidSettings {
 /// è il nome della rete, che la separa dalla rete Veilid pubblica e da ogni altra.
 pub const LATENS_NETWORK_KEY: &str = "latens-v1-2a7513049754fad55a969e12313b0c08";
 
+/// Consenso della DHT nella rete privata (vedi `VeilidControl::start`).
+const PRIVATE_SET_VALUE_COUNT: u32 = 3;
+const PRIVATE_GET_VALUE_COUNT: u32 = 2;
+
 /// Valore di `network_key` nella configurazione che sceglie la rete Veilid pubblica (prove).
 pub const PUBLIC_NETWORK: &str = "public";
 
@@ -442,6 +446,15 @@ impl VeilidControl {
             config.network.network_key_password = Some(k);
         }
         let private = settings.network_key.is_some();
+        if private {
+            // Rete privata ancora piccola: una scrittura nella DHT vale quando l'accettano 3
+            // nodi (5 nella rete pubblica), una lettura quando ne rispondono 2. Con 5 servono
+            // più nodi DHT di quanti la rete ne abbia all'inizio, e le scritture falliscono.
+            let mut internal = config.internal.clone().unwrap_or_default();
+            internal.network.dht.set_value_count = PRIVATE_SET_VALUE_COUNT;
+            internal.network.dht.get_value_count = PRIVATE_GET_VALUE_COUNT;
+            config.internal = Some(internal);
+        }
         if !settings.bootstrap.is_empty() {
             config.network.routing_table.bootstrap = settings.bootstrap.clone();
             if private {
