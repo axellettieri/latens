@@ -294,6 +294,45 @@ pub struct VeilidSettings {
     pub bootstrap_records: Vec<String>,
     /// Indirizzo pubblico (IP) del nodo di bootstrap, per scriverne il record.
     pub public_host: Option<String>,
+    /// Nodo di solo bootstrap (server a traffico limitato): non fa da relay per i messaggi
+    /// degli altri, non fa passare route private e non conserva dati della DHT.
+    pub bootstrap_only: bool,
+}
+
+/// Chiave della rete Veilid privata di Latens. Non è un segreto (sta in ogni eseguibile):
+/// è il nome della rete, che la separa dalla rete Veilid pubblica e da ogni altra.
+pub const LATENS_NETWORK_KEY: &str = "latens-v1-2a7513049754fad55a969e12313b0c08";
+
+/// Valore di `network_key` nella configurazione che sceglie la rete Veilid pubblica (prove).
+pub const PUBLIC_NETWORK: &str = "public";
+
+/// Record dei nodi di bootstrap della rete privata, inclusi nell'app. Altri si aggiungono
+/// dalla configurazione (`bootstrap_records`) o dalla riga di comando.
+pub const LATENS_BOOTSTRAP_RECORDS: &[&str] = &[];
+
+/// Chiave di rete effettiva da una scelta della configurazione: niente = rete di Latens,
+/// "public" = rete Veilid pubblica, altro = una rete privata diversa.
+pub fn effective_network_key(configured: Option<&str>) -> Option<String> {
+    match configured.map(str::trim) {
+        None | Some("") => Some(LATENS_NETWORK_KEY.to_string()),
+        Some(PUBLIC_NETWORK) => None,
+        Some(k) => Some(k.to_string()),
+    }
+}
+
+/// Record di bootstrap da usare: quelli inclusi (solo per la rete di Latens) più quelli dati.
+pub fn effective_bootstrap_records(network_key: Option<&str>, extra: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = if network_key == Some(LATENS_NETWORK_KEY) {
+        LATENS_BOOTSTRAP_RECORDS.iter().map(|r| r.to_string()).collect()
+    } else {
+        Vec::new()
+    };
+    for r in extra {
+        if !out.contains(r) {
+            out.push(r.clone());
+        }
+    }
+    out
 }
 
 #[derive(Clone)]
@@ -328,6 +367,8 @@ pub struct VeilidTraffic {
     pub seconds: u64,
     /// Nodi con cui si è parlato di recente.
     pub peers: usize,
+    /// Stima di Veilid dei nodi raggiungibili nella rete intera.
+    pub network_size: u64,
     #[serde(skip)]
     last: Option<std::time::Instant>,
 }
@@ -418,6 +459,13 @@ impl VeilidControl {
         }
         if settings.bootstrap_server {
             config.network.routing_table.serve_direct_bootstrap = true;
+        }
+        if settings.bootstrap_only {
+            // Resta la convalida degli indirizzi (DIAL), utile ai nodi nuovi e leggera.
+            config.capabilities.disable = [*b"ROUT", *b"TUNL", *b"SGNL", *b"RLAY", *b"DHTV", *b"APPM", *b"BLOC"]
+                .into_iter()
+                .map(veilid_core::VeilidCapability::new)
+                .collect();
         }
         // Rete privata: un relay che conosce il proprio IP pubblico lo dichiara come
         // indirizzo fisso. Senza, un nodo aspetta che altri nodi gli confermino l'indirizzo,
@@ -565,6 +613,10 @@ impl VeilidControl {
                         t.bps_down = down;
                         t.bps_up = up;
                         t.peers = n.peers.len();
+                    }
+                    VeilidUpdate::Attachment(a) => {
+                        state2.lock().unwrap().traffic.network_size =
+                            a.estimated_network_size.as_u64();
                     }
                     VeilidUpdate::Shutdown => break,
                     _ => {}

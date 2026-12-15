@@ -386,9 +386,17 @@ impl App {
     }
 
     async fn connect(self: Arc<Self>) {
-        let (network_key, bootstrap) = {
+        let (network_key, bootstrap, records, bootstrap_server, public_host) = {
             let c = self.config.lock().unwrap();
-            (c.network_key.clone(), c.bootstrap.clone())
+            let key = crate::control::effective_network_key(c.network_key.as_deref());
+            let records = crate::control::effective_bootstrap_records(key.as_deref(), &c.bootstrap_records);
+            // L'IP pubblico per il record di bootstrap viene dall'URL pubblico del relay.
+            let host = c
+                .relay_public_url
+                .as_deref()
+                .and_then(|u| crate::relays::public_socket(u).ok())
+                .map(|a| a.ip().to_string());
+            (key, c.bootstrap.clone(), records, c.bootstrap_server, host)
         };
         let public = network_key.is_none();
         let port = self.config.lock().unwrap().veilid_port;
@@ -398,9 +406,10 @@ impl App {
             bootstrap: bootstrap.clone(),
             listen_port,
             listen_ip: None,
-            bootstrap_records: Vec::new(),
-            public_host: None,
-            bootstrap_server: false,
+            bootstrap_records: records.clone(),
+            public_host: public_host.clone(),
+            bootstrap_server: bootstrap_server && !public && listen_port.is_some(),
+            bootstrap_only: false,
         };
         let started = match VeilidControl::start(&dir, settings((port != 0).then_some(port))).await
         {

@@ -47,6 +47,11 @@ pub struct CatalogStatus {
     pub feeds_failed: usize,
     /// Registri copiati dall'avvio.
     pub feeds_copied_total: usize,
+    /// Release scaricabili adesso (almeno una fonte accesa), loro dimensione totale in byte,
+    /// pubblicatori accesi.
+    pub available_releases: u64,
+    pub available_bytes: u64,
+    pub live_publishers: u64,
     /// Contenuto del database: release, fonti, pubblicatori.
     pub releases: u64,
     pub sources: u64,
@@ -326,9 +331,14 @@ impl App {
         let db = self.catalog_db.lock().unwrap();
         let _ = db.cleanup();
         let (releases, sources, publishers) = db.counts().unwrap_or_default();
+        let (avail_releases, avail_bytes, live_publishers) =
+            db.available(now_secs()).unwrap_or_default();
         drop(db);
         let mut st = self.catalog_status.lock().unwrap();
         st.last_sync = Some(now_secs());
+        st.available_releases = avail_releases;
+        st.available_bytes = avail_bytes;
+        st.live_publishers = live_publishers;
         st.heads_seen = seen;
         st.groups_failed = failed;
         st.feeds_copied = copied;

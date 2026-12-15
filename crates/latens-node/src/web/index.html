@@ -365,7 +365,9 @@ async function refresh() {
 
     const r = st.reach || {};
     $("#status").innerHTML = [
-      [T("gui.st.network"), st.network], [T("gui.st.pseudonym"), st.pseudonym],
+      [T("gui.st.network"), st.network],
+      [T("gui.st.size"), T("gui.st.size_v", (st.veilid_traffic && st.veilid_traffic.network_size) || "—", st.catalog.live_publishers, st.catalog.available_releases, byteStr(st.catalog.available_bytes))],
+      [T("gui.st.pseudonym"), st.pseudonym],
       [T("gui.st.reach"), r.summary || T("gui.st.checking")], [T("gui.st.local_ipv4"), r.local_ipv4 || "—"],
       [T("gui.st.public_ipv4"), r.external_ipv4 || "—"], [T("gui.st.upnp"), r.upnp_mapped ? T("gui.yes") : T("gui.no")],
       [T("gui.st.ipv6"), r.ipv6 || "—"], [T("gui.st.relay"), st.relay.note + (st.relay.url ? " — " + st.relay.url : "")],

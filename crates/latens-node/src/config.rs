@@ -19,9 +19,15 @@ pub struct Config {
     pub download_folder: PathBuf,
     /// Relay dati noti. Tutti i nodi devono usare la stessa lista (finché non arriva l'elenco nella rete).
     pub relays: Vec<String>,
-    /// Chiave della rete Veilid privata di Latens. Vuota = rete pubblica (solo prove).
+    /// Rete Veilid: vuota = la rete privata di Latens (chiave inclusa nell'app); "public" =
+    /// rete Veilid pubblica (prove); altro = la chiave di un'altra rete privata.
     pub network_key: Option<String>,
     pub bootstrap: Vec<String>,
+    /// Record di bootstrap in più, oltre a quelli inclusi nell'app.
+    pub bootstrap_records: Vec<String>,
+    /// Il nodo fa anche da bootstrap della rete (serve la porta Veilid aperta e
+    /// `relay_public_url` con l'IP pubblico).
+    pub bootstrap_server: bool,
     /// Porta TCP del relay integrato.
     pub relay_port: u16,
     /// Porta UDP/TCP del nodo Veilid (0 = casuale). Aperta sul router, rende il nodo
@@ -56,6 +62,8 @@ impl Default for Config {
             relays: Vec::new(),
             network_key: None,
             bootstrap: Vec::new(),
+            bootstrap_records: Vec::new(),
+            bootstrap_server: false,
             relay_port: 3340,
             veilid_port: 5150,
             relay_limit_mbit: 50,
