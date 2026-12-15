@@ -42,6 +42,11 @@ pub struct Config {
     pub relay_public_url: Option<String>,
     /// Porta dell'interfaccia web su localhost (0 = scelta a caso).
     pub gui_port: u16,
+    /// Banda massima dei contenuti forniti agli altri, in Mbit/s (0 = nessun limite). Non
+    /// tocca il relay integrato, che ha i suoi limiti.
+    pub upload_limit_mbit: u32,
+    /// Banda massima dei propri download, in Mbit/s (0 = nessun limite).
+    pub download_limit_mbit: u32,
     /// Fornitori in parallelo per ogni download.
     pub max_sources: usize,
     /// Upload contemporanei al massimo (tutti i contenuti insieme); oltre, si fa la coda
@@ -65,6 +70,8 @@ impl Default for Config {
             bootstrap: Vec::new(),
             bootstrap_records: Vec::new(),
             bootstrap_server: false,
+            upload_limit_mbit: 0,
+            download_limit_mbit: 0,
             relay_port: 3340,
             veilid_port: 5150,
             relay_limit_mbit: 50,

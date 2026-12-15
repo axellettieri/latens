@@ -594,10 +594,14 @@ async fn set_config(
         let cur = ctx.app.config.lock().unwrap();
         cfg.published_folders = cur.published_folders.clone();
         cfg.shared_folders = cur.shared_folders.clone();
+        // Impostazioni dei server, che l'interfaccia non mostra.
+        cfg.bootstrap_server = cur.bootstrap_server;
+        cfg.bootstrap_records = cur.bootstrap_records.clone();
     }
     cfg.sanitize();
     cfg.save(&ctx.app.data_dir).map_err(err)?;
     ctx.app.relays.set_configured(&cfg.relays);
+    crate::data::apply_transfer_limits(cfg.upload_limit_mbit, cfg.download_limit_mbit);
     crate::i18n::set_language(cfg.language.as_deref());
     *ctx.app.config.lock().unwrap() = cfg.clone();
     ctx.app.rescan_now();

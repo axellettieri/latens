@@ -323,6 +323,7 @@ impl App {
         let wallet = Wallet::load(&data_dir);
         let issuer = Issuer::new(&data_dir);
         let slots = UploadSlots::new(config.max_uploads);
+        crate::data::apply_transfer_limits(config.upload_limit_mbit, config.download_limit_mbit);
         let app = Arc::new(App {
             data_dir,
             config: Mutex::new(config),
