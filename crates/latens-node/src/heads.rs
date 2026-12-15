@@ -12,7 +12,17 @@ use crate::control::Control;
 use crate::relays::verify;
 use crate::shards::{pick_slot, read_chain, shard_seed};
 
-pub const HEAD_VERSION: u8 = 1;
+pub const HEAD_VERSION: u8 = 2;
+
+/// Versione dell'app che scrive la testa (dal Cargo.toml): serve all'avviso di aggiornamento.
+pub fn app_version() -> (u16, u16, u16) {
+    parse_version(env!("CARGO_PKG_VERSION")).unwrap_or_default()
+}
+
+pub fn parse_version(v: &str) -> Option<(u16, u16, u16)> {
+    let mut it = v.trim().trim_start_matches('v').split('.').map(|p| p.parse::<u16>().ok());
+    Some((it.next()??, it.next()??, it.next().flatten().unwrap_or(0)))
+}
 /// Gruppi della directory delle teste.
 pub const HEAD_GROUPS: u16 = 64;
 /// Caselle per record e record per gruppo: 64 × 8 = 512 pubblicatori per gruppo, 32.768 in tutto.
@@ -40,6 +50,8 @@ pub struct Head {
     pub online: bool,
     /// Il nodo ha tutto il catalogo e risponde a ricerche (idea per dopo; per ora sempre false).
     pub full_catalog: bool,
+    /// Versione dell'app (maggiore, minore, correzione).
+    pub app_version: (u16, u16, u16),
     pub signature: Vec<u8>,
 }
 
@@ -56,6 +68,7 @@ impl Head {
             self.time,
             self.online,
             self.full_catalog,
+            self.app_version,
         )));
         out
     }
@@ -78,6 +91,7 @@ impl Head {
             time,
             online,
             full_catalog: false,
+            app_version: app_version(),
             signature: Vec::new(),
         };
         h.signature = identity.sign(&h.signing_bytes());
