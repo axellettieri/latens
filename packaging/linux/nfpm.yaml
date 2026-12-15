@@ -1,0 +1,30 @@
+# Pacchetti .deb, .rpm e .apk dallo stesso binario statico (musl): girano su qualunque
+# distribuzione, vecchia o nuova. Usato da .github/workflows/release.yml.
+name: latens
+arch: ${NFPM_ARCH}
+platform: linux
+version: ${LATENS_VERSION}
+section: net
+priority: optional
+maintainer: Axel Lettieri <axellettieri@users.noreply.github.com>
+description: |
+  Latens: P2P file sharing that is inconvenient to monitor.
+  Full node (message network, data relay, catalog) running as a system service.
+  Open the interface with: latens open
+vendor: Latens
+homepage: https://github.com/axellettieri/latens
+license: MIT OR Apache-2.0
+contents:
+  - src: ${LATENS_BIN}
+    dst: /usr/bin/latens
+    file_info:
+      mode: 0755
+  - src: packaging/linux/latens.service
+    dst: /usr/lib/systemd/system/latens.service
+  - src: packaging/linux/latens.desktop
+    dst: /usr/share/applications/latens.desktop
+  - src: packaging/latens.png
+    dst: /usr/share/icons/hicolor/256x256/apps/latens.png
+scripts:
+  postinstall: packaging/linux/postinst.sh
+  preremove: packaging/linux/prerm.sh

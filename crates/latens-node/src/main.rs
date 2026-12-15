@@ -308,6 +308,12 @@ enum Cmd {
         #[command(flatten)]
         net: NetOpts,
     },
+    /// Apre nel browser l'interfaccia del nodo acceso (anche il servizio di sistema su Linux)
+    Open {
+        /// Cartella dati del nodo; senza, quella del servizio o quella dell'utente
+        #[arg(long)]
+        data: Option<PathBuf>,
+    },
     /// Diagnostica della rete dei messaggi di un nodo avviato (`latens app`) sulla cartella dati
     Diag {
         /// Comandi di diagnostica di Veilid; senza, una serie di comandi utili
@@ -801,6 +807,23 @@ async fn main() -> Result<()> {
                     }
                 }
             }
+        }
+        Cmd::Open { data } => {
+            let mut dirs: Vec<PathBuf> = data.into_iter().collect();
+            dirs.push(PathBuf::from("/var/lib/latens"));
+            if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+                dirs.push(PathBuf::from(local).join("Latens"));
+            }
+            if let Some(home) = std::env::var_os("HOME") {
+                dirs.push(PathBuf::from(home).join(".local/share/latens"));
+            }
+            let url = dirs
+                .iter()
+                .find_map(|d| std::fs::read_to_string(d.join(latens_node::web::GUI_URL_FILE)).ok())
+                .with_context(|| latens_node::tr!("cli.main.open_no_node"))?;
+            let url = url.trim().to_string();
+            println!("{url}");
+            let _ = open::that(&url);
         }
         Cmd::Diag { cmd, net } => {
             let url = std::fs::read_to_string(net.data.join(latens_node::web::GUI_URL_FILE))

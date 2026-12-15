@@ -29,6 +29,30 @@ struct Ctx {
     token: String,
 }
 
+/// Scrive un file leggibile solo dal proprietario e dal suo gruppo (su Linux il servizio gira
+/// come utente `latens`, e chi è nel gruppo `latens` può aprire l'interfaccia).
+fn write_private(path: &std::path::Path, data: &[u8]) {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let _ = std::fs::remove_file(path);
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o640)
+            .open(path)
+        {
+            let _ = f.write_all(data);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = std::fs::write(path, data);
+    }
+}
+
 /// File nella cartella dati con l'indirizzo dell'interfaccia e il token.
 pub const GUI_URL_FILE: &str = "interfaccia.txt";
 
@@ -40,9 +64,9 @@ pub async fn serve(app: Arc<App>) -> Result<String> {
     let token = hex(&crate::data::random32());
     // L'indirizzo con il token anche su file (leggibile solo da chi usa la cartella dati):
     // serve a `latens diag` e a raggiungere l'interfaccia dei server senza leggere il log.
-    let _ = std::fs::write(
-        app.data_dir.join(GUI_URL_FILE),
-        format!("http://{addr}/#t={token}"),
+    write_private(
+        &app.data_dir.join(GUI_URL_FILE),
+        format!("http://{addr}/#t={token}").as_bytes(),
     );
     let ctx = Ctx {
         app,
@@ -70,6 +94,8 @@ pub async fn serve(app: Arc<App>) -> Result<String> {
         .route("/shares/rescan", post(rescan))
         .route("/review", get(review))
         .route("/debug", get(veilid_debug))
+        .route("/quit", post(quit))
+        .route("/autostart", get(get_autostart).post(set_autostart))
         .route("/review/name", post(review_name))
         .route("/review/ignore", post(review_ignore))
         .route("/config", get(get_config).post(set_config))
@@ -529,6 +555,32 @@ async fn remove_private(
 
 async fn shares(State(ctx): State<Ctx>) -> Json<Vec<crate::app::ShareInfo>> {
     Json(ctx.app.shares_view())
+}
+
+/// "Chiudi Latens": il processo esce dopo aver risposto (e dopo la chiusura ordinata).
+async fn quit(State(ctx): State<Ctx>) -> StatusCode {
+    let app = ctx.app.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        app.quit.notify_one();
+    });
+    StatusCode::OK
+}
+
+async fn get_autostart() -> Json<crate::autostart::State> {
+    Json(crate::autostart::state())
+}
+
+#[derive(Deserialize)]
+struct AutostartBody {
+    on: bool,
+}
+
+async fn set_autostart(
+    Json(b): Json<AutostartBody>,
+) -> Result<Json<crate::autostart::State>, (StatusCode, String)> {
+    crate::autostart::set(b.on).map_err(err)?;
+    Ok(Json(crate::autostart::state()))
 }
 
 #[derive(Deserialize)]

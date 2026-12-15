@@ -1,0 +1,25 @@
+[Unit]
+Description=Latens P2P node
+Documentation=https://github.com/axellettieri/latens
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=latens
+Group=latens
+Environment=LATENS_SERVICE=1
+StateDirectory=latens
+StateDirectoryMode=0750
+UMask=0027
+ExecStart=/usr/bin/latens app --headless --data /var/lib/latens
+# "Chiudi Latens" dall'interfaccia esce con 0: il servizio resta fermo fino al prossimo avvio.
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=45
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=read-only
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

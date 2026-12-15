@@ -181,6 +181,12 @@ label.check { display: flex; gap: .5em; align-items: baseline; } label.check inp
       <p><button class="main" type="submit" data-i18n="gui.cfg.save"></button> <span class="muted" id="cfg-info"></span></p>
       <p class="muted" data-i18n="gui.cfg.restart_note"></p>
     </form>
+    <div class="panel">
+      <h2 data-i18n="gui.life.title"></h2>
+      <label class="check"><input type="checkbox" id="autostart"> <span data-i18n="gui.life.autostart"></span></label>
+      <p class="muted" id="autostart-info"></p>
+      <p><button type="button" id="quit-btn" data-i18n="gui.life.quit"></button> <span class="muted" data-i18n="gui.life.quit_hint"></span></p>
+    </div>
   </section>
 
   <section id="stato">
@@ -326,7 +332,21 @@ const post = (path, body) => api(path, { method: "POST", body: JSON.stringify(bo
 
 const lines = (v) => (v || []).join("\n");
 const unlines = (s) => s.split("\n").map((x) => x.trim()).filter(Boolean);
+async function loadAutostart() {
+  const st = await api("/autostart"); const cb = $("#autostart");
+  cb.checked = st === "On"; cb.disabled = st === "Service";
+  $("#autostart-info").textContent = st === "Service" ? T("gui.life.service") : "";
+}
+$("#autostart").onchange = async (e) => {
+  try { await post("/autostart", { on: e.target.checked }); } catch (err) { $("#autostart-info").textContent = T("gui.error", err.message); }
+  loadAutostart().catch(() => {});
+};
+$("#quit-btn").onclick = async () => {
+  try { await post("/quit", {}); } catch (_) {}
+  document.body.innerHTML = `<p style="padding:40px;font-size:18px">${esc(T("gui.life.closed"))}</p>`;
+};
 async function loadConfig() {
+  loadAutostart().catch(() => {});
   const c = await api("/config"); const f = $("#cfg");
   f.download_folder.value = c.download_folder;
   f.relays.value = lines(c.relays); f.network_key.value = c.network_key || ""; f.bootstrap.value = lines(c.bootstrap);

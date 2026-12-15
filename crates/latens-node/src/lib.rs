@@ -9,6 +9,7 @@ pub mod content;
 pub mod control;
 pub mod credits;
 pub mod data;
+pub mod autostart;
 pub mod feed;
 pub mod foreground;
 pub mod heads;

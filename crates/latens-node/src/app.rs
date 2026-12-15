@@ -257,6 +257,8 @@ pub struct RelayState {
 }
 
 pub struct App {
+    /// "Chiudi Latens" dall'interfaccia: chi tiene acceso il processo lo ascolta.
+    pub quit: tokio::sync::Notify,
     pub data_dir: PathBuf,
     pub config: Mutex<Config>,
     pub store: Store,
@@ -353,6 +355,7 @@ impl App {
             announced: Mutex::new(load_announced(&data_dir_for_private)),
             announced_dirty: Default::default(),
             started_at: std::time::Instant::now(),
+            quit: tokio::sync::Notify::new(),
             catalog_db: Mutex::new(crate::catalog_db::CatalogDb::open(
                 &data_dir_for_private.join(feed_sync::CATALOG_DB_FILE),
             )?),
@@ -1815,7 +1818,10 @@ pub async fn run_blocking_web(data_dir: PathBuf, headless: bool) -> Result<()> {
     if !headless {
         let _ = open::that(&url);
     }
-    shutdown_signal().await;
+    tokio::select! {
+        _ = shutdown_signal() => {}
+        _ = app.quit.notified() => {}
+    }
     println!("{}", crate::tr!("cli.app.withdrawing"));
     app.shutdown().await;
     Ok(())

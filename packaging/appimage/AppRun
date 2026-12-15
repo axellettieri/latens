@@ -1,0 +1,4 @@
+#!/bin/sh
+# AppImage: app con interfaccia nel browser, dati in ~/.local/share/latens.
+HERE="$(dirname "$(readlink -f "$0")")"
+exec "$HERE/usr/bin/latens-app" "$@"
