@@ -4,12 +4,12 @@ Prima versione pubblica di Latens, sperimentale: la rete è appena nata. / First
 
 | System | File |
 | --- | --- |
-| Windows 10/11 | `Latens-…-windows-x64-setup.exe` (installer, no admin rights needed) or the `.zip` |
-| macOS 11+ (Apple Silicon and Intel) | `Latens-…-macos-universal.zip` |
-| Linux desktop | `Latens-…-x86_64.AppImage` |
-| Linux server, Debian / Ubuntu | `latens_…_amd64.deb` or `_arm64.deb` |
-| Linux server, Fedora / RHEL / openSUSE | `latens-….x86_64.rpm` or `.aarch64.rpm` |
-| Any Linux (static binary) | `latens-…-linux-x86_64.tar.gz` or `-aarch64.tar.gz` |
+| Windows 10/11 | `Latens-windows-x64-setup.exe` (installer, no admin rights needed) or `latens-windows-x64.zip` |
+| macOS 11+ (Apple Silicon and Intel) | `Latens-macos-universal.zip` |
+| Linux desktop | `Latens-x86_64.AppImage` |
+| Linux server, Debian / Ubuntu | `latens_amd64.deb` or `latens_arm64.deb` |
+| Linux server, Fedora / RHEL / openSUSE | `latens.x86_64.rpm` or `latens.aarch64.rpm` |
+| Any Linux (static binary) | `latens-linux-x86_64.tar.gz` or `latens-linux-aarch64.tar.gz` |
 
 `SHA256SUMS.txt` contains the checksums of every file.
 

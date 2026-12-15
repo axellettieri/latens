@@ -155,10 +155,19 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+      - name: Names without version (stable links in the README)
+        run: |
+          cd dist
+          V=${GITHUB_REF_NAME#v}
+          for f in *; do
+            n=$(echo "$f" | sed -E "s/-$V-1\./\./; s/-$V-/-/; s/_${V}_/_/; s/-$V\./\./")
+            if [ "$n" != "$f" ]; then mv "$f" "$n"; fi
+          done
+          ls -la
       - name: Checksums
         run: cd dist && sha256sum * > SHA256SUMS.txt
       - uses: softprops/action-gh-release@v2
         with:
-          prerelease: true
+          prerelease: false
           body_path: packaging/RELEASE_NOTES.md
           files: dist/*
