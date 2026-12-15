@@ -535,10 +535,24 @@ impl App {
             let still_valid = verified
                 .as_ref()
                 .is_some_and(|(u, t)| *u == url && t.elapsed() < PROBE_VALID_FOR);
+            // Stesso indirizzo già annunciato da un altro nodo: dietro lo stesso router la porta
+            // va a lui, e la prova di raggiungibilità raggiungerebbe il suo relay, non il nostro.
+            let dir_now = relays::read_directory(&control).await.unwrap_or_default();
+            let me_relay = relay_id.public();
+            let taken = dir_now.iter().any(|a| {
+                a.node != me_relay
+                    && latens::directory::canonical(&a.url) == latens::directory::canonical(&url)
+            });
+            if taken && manual_url.is_none() && !mapped {
+                verified = None;
+                self.set_relay(true, Some(url), crate::tr!("cli.app.relay_port_taken"));
+                tokio::time::sleep(REACH_EVERY).await;
+                continue;
+            }
             let reachable = if still_valid {
                 true
             } else {
-                let dir = relays::read_directory(&control).await.unwrap_or_default();
+                let dir = dir_now;
                 match relays::probe_from_network(
                     &control,
                     &url,
@@ -585,6 +599,9 @@ impl App {
                     }
                 }
                 let note = match &announced {
+                    Some((u, _)) if *u == url && limit == 0 => {
+                        crate::tr!("cli.app.relay_announced_unlimited")
+                    }
                     Some((u, _)) if *u == url => {
                         crate::tr!("cli.app.relay_raggiungibile_e_annunciato_nella", limit)
                     }
