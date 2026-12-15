@@ -127,6 +127,32 @@ impl FeedHead {
     }
 }
 
+/// GET minimale su 127.0.0.1 (l'interfaccia del nodo stesso), senza dipendenze in più.
+async fn http_get_local(addr: &str, path: &str, token: &str) -> Result<String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut s = tokio::net::TcpStream::connect(addr).await?;
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {addr}\r\nx-latens-token: {token}\r\nConnection: close\r\n\r\n"
+    );
+    s.write_all(req.as_bytes()).await?;
+    let mut buf = Vec::new();
+    tokio::time::timeout(std::time::Duration::from_secs(120), s.read_to_end(&mut buf)).await??;
+    let text = String::from_utf8_lossy(&buf).to_string();
+    Ok(match text.split_once("\r\n\r\n") {
+        Some((_, body)) => body.to_string(),
+        None => text,
+    })
+}
+
+fn urlencode(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
 /// Lingua scelta prima di leggere gli argomenti (serve anche per tradurre l'aiuto).
 fn early_language() -> &'static str {
     let args: Vec<String> = std::env::args().collect();
@@ -279,6 +305,13 @@ enum Cmd {
         /// IP pubblico del server, scritto nel record di bootstrap
         #[arg(long)]
         public_host: String,
+        #[command(flatten)]
+        net: NetOpts,
+    },
+    /// Diagnostica della rete dei messaggi di un nodo avviato (`latens app`) sulla cartella dati
+    Diag {
+        /// Comandi di diagnostica di Veilid; senza, una serie di comandi utili
+        cmd: Vec<String>,
         #[command(flatten)]
         net: NetOpts,
     },
@@ -767,6 +800,26 @@ async fn main() -> Result<()> {
                         }
                     }
                 }
+            }
+        }
+        Cmd::Diag { cmd, net } => {
+            let url = std::fs::read_to_string(net.data.join(latens_node::web::GUI_URL_FILE))
+                .with_context(|| latens_node::tr!("cli.main.diag_no_app", net.data.display()))?;
+            let (base, token) = url.trim().split_once("/#t=").context("interfaccia.txt")?;
+            let addr = base.trim_start_matches("http://").to_string();
+            let cmds = if cmd.is_empty() {
+                vec![
+                    "nodeinfo".to_string(),
+                    "dialinfo".to_string(),
+                    "entries".to_string(),
+                    "route list".to_string(),
+                ]
+            } else {
+                vec![cmd.join(" ")]
+            };
+            for c in cmds {
+                println!("===== {c} =====");
+                println!("{}", http_get_local(&addr, &format!("/api/debug?cmd={}", urlencode(&c)), token).await?);
             }
         }
         Cmd::Heads { net } => {

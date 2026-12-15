@@ -29,12 +29,21 @@ struct Ctx {
     token: String,
 }
 
+/// File nella cartella dati con l'indirizzo dell'interfaccia e il token.
+pub const GUI_URL_FILE: &str = "interfaccia.txt";
+
 /// Avvia il server e restituisce l'URL da aprire (con il token).
 pub async fn serve(app: Arc<App>) -> Result<String> {
     let port = app.config.lock().unwrap().gui_port;
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
     let addr = listener.local_addr()?;
     let token = hex(&crate::data::random32());
+    // L'indirizzo con il token anche su file (leggibile solo da chi usa la cartella dati):
+    // serve a `latens diag` e a raggiungere l'interfaccia dei server senza leggere il log.
+    let _ = std::fs::write(
+        app.data_dir.join(GUI_URL_FILE),
+        format!("http://{addr}/#t={token}"),
+    );
     let ctx = Ctx {
         app,
         token: token.clone(),
@@ -60,6 +69,7 @@ pub async fn serve(app: Arc<App>) -> Result<String> {
         .route("/private/remove", post(remove_private))
         .route("/shares/rescan", post(rescan))
         .route("/review", get(review))
+        .route("/debug", get(veilid_debug))
         .route("/review/name", post(review_name))
         .route("/review/ignore", post(review_ignore))
         .route("/config", get(get_config).post(set_config))
@@ -519,6 +529,22 @@ async fn remove_private(
 
 async fn shares(State(ctx): State<Ctx>) -> Json<Vec<crate::app::ShareInfo>> {
     Json(ctx.app.shares_view())
+}
+
+#[derive(Deserialize)]
+struct DebugQuery {
+    cmd: String,
+}
+
+/// Diagnostica della rete dei messaggi (solo su localhost, con il token come tutto il resto).
+async fn veilid_debug(
+    State(ctx): State<Ctx>,
+    Query(q): Query<DebugQuery>,
+) -> Result<String, (StatusCode, String)> {
+    let Some(c) = ctx.app.control.get() else {
+        return Ok(crate::tr!("cli.web.not_ready_yet"));
+    };
+    c.debug(&q.cmd).await.map_err(err)
 }
 
 async fn review(State(ctx): State<Ctx>) -> Json<crate::app::review::ReviewView> {

@@ -146,6 +146,19 @@ impl Control {
         }
     }
 
+    /// Comando di diagnostica di Veilid (`entries`, `nodeinfo`, `route list`...), per la
+    /// scheda di diagnostica e per i server senza interfaccia.
+    pub async fn debug(&self, cmd: &str) -> Result<String> {
+        match self {
+            Control::Mem(_) => Ok(String::new()),
+            Control::Veilid(c) => c
+                .api
+                .debug(cmd.to_string())
+                .await
+                .map_err(|e| anyhow!("{e}")),
+        }
+    }
+
     /// Traffico della rete dei messaggi (solo Veilid).
     pub fn traffic(&self) -> Option<VeilidTraffic> {
         match self {
