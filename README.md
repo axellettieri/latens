@@ -6,7 +6,31 @@ A P2P file sharing network where linking an IP address to a transfer is costly:
 anonymous multi-hop control messages, fast single-relay data transfers,
 relay chosen at random by neither party.
 
-Work in progress.
+Work in progress: the network has just been born.
+
+## Download
+
+Get the latest version from **[Releases](https://github.com/axellettieri/latens/releases/latest)**:
+
+| System | File to download |
+| --- | --- |
+| Windows 10/11 | `Latens-…-windows-x64-setup.exe` (installer, no administrator rights needed) |
+| macOS 11+ (Apple Silicon and Intel) | `Latens-…-macos-universal.zip` (**not tested yet**) |
+| Linux desktop | `Latens-…-x86_64.AppImage`, or the `.deb` / `.rpm` below |
+| Linux, Debian / Ubuntu and derivatives | `latens_…_amd64.deb` (`_arm64.deb` for ARM) |
+| Linux, Fedora / RHEL / openSUSE | `latens-….x86_64.rpm` (`.aarch64.rpm` for ARM) |
+| Any Linux (static binary) | `latens-…-linux-x86_64.tar.gz` (`-aarch64` for ARM) |
+
+The Windows and macOS builds are **not signed** with a paid certificate:
+
+- **Windows:** SmartScreen may say "Windows protected your PC": click *More info* → *Run anyway*.
+- **macOS:** open the app once, close the warning, then go to *System Settings → Privacy &
+  Security* and click *Open Anyway*. If the button does not appear, run in the Terminal:
+  `xattr -dr com.apple.quarantine /Applications/Latens.app`
+
+The Linux `.deb` and `.rpm` install Latens as a system service (`latens`), enabled and started;
+open the interface with `latens open` (log out and back in once after installing). For a full
+node open 5150 TCP/UDP (message network) and 3340 TCP (data relay) on the firewall.
 
 ## Layout
 
