@@ -10,16 +10,16 @@ Work in progress: the network has just been born.
 
 ## Download
 
-Get the latest version from **[Releases](https://github.com/axellettieri/latens/releases/latest)**:
-
-| System | File to download |
+| System | Download |
 | --- | --- |
-| Windows 10/11 | `Latens-…-windows-x64-setup.exe` (installer, no administrator rights needed) |
-| macOS 11+ (Apple Silicon and Intel) | `Latens-…-macos-universal.zip` (**not tested yet**) |
-| Linux desktop | `Latens-…-x86_64.AppImage`, or the `.deb` / `.rpm` below |
-| Linux, Debian / Ubuntu and derivatives | `latens_…_amd64.deb` (`_arm64.deb` for ARM) |
-| Linux, Fedora / RHEL / openSUSE | `latens-….x86_64.rpm` (`.aarch64.rpm` for ARM) |
-| Any Linux (static binary) | `latens-…-linux-x86_64.tar.gz` (`-aarch64` for ARM) |
+| Windows 10/11 | [Installer](https://github.com/axellettieri/latens/releases/latest/download/Latens-windows-x64-setup.exe) (no administrator rights needed) · [portable zip](https://github.com/axellettieri/latens/releases/latest/download/latens-windows-x64.zip) |
+| macOS 11+, Apple Silicon and Intel (**not tested yet**) | [Latens.app](https://github.com/axellettieri/latens/releases/latest/download/Latens-macos-universal.zip) · [command line](https://github.com/axellettieri/latens/releases/latest/download/latens-macos-universal.tar.gz) |
+| Linux desktop | [AppImage](https://github.com/axellettieri/latens/releases/latest/download/Latens-x86_64.AppImage) |
+| Linux, Debian / Ubuntu and derivatives | [.deb x86_64](https://github.com/axellettieri/latens/releases/latest/download/latens_amd64.deb) · [.deb ARM64](https://github.com/axellettieri/latens/releases/latest/download/latens_arm64.deb) |
+| Linux, Fedora / RHEL / openSUSE | [.rpm x86_64](https://github.com/axellettieri/latens/releases/latest/download/latens.x86_64.rpm) · [.rpm ARM64](https://github.com/axellettieri/latens/releases/latest/download/latens.aarch64.rpm) |
+| Any Linux, static binary | [x86_64](https://github.com/axellettieri/latens/releases/latest/download/latens-linux-x86_64.tar.gz) · [ARM64](https://github.com/axellettieri/latens/releases/latest/download/latens-linux-aarch64.tar.gz) |
+
+Checksums: [SHA256SUMS.txt](https://github.com/axellettieri/latens/releases/latest/download/SHA256SUMS.txt) · all versions: [Releases](https://github.com/axellettieri/latens/releases).
 
 The Windows and macOS builds are **not signed** with a paid certificate:
 
