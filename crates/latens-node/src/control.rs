@@ -495,8 +495,11 @@ impl VeilidControl {
             config.network.routing_table.serve_direct_bootstrap = true;
         }
         if settings.bootstrap_only {
-            // Resta la convalida degli indirizzi (DIAL), utile ai nodi nuovi e leggera.
-            config.capabilities.disable = [*b"ROUT", *b"TUNL", *b"SGNL", *b"RLAY", *b"DHTV", *b"APPM", *b"BLOC"]
+            // Restano le quattro capacità di "connettività" (RLAY, SGNL, ROUT, DIAL): Veilid
+            // conta come nodi utili solo quelli che le hanno tutte, e un nodo con meno di 4
+            // nodi così resta "in attesa di bootstrap" e non diventa mai pronto. Si spengono
+            // la DHT e i messaggi delle app; il resto del traffico lo limita il sistema (tc).
+            config.capabilities.disable = [*b"TUNL", *b"DHTV", *b"APPM", *b"BLOC"]
                 .into_iter()
                 .map(veilid_core::VeilidCapability::new)
                 .collect();
