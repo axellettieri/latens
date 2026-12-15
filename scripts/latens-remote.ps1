@@ -65,7 +65,7 @@ function Open-Server([string]$n) {
   # server-setup.sh, o avvio a mano.
   $remote = 'cat /var/lib/latens/interfaccia.txt 2>/dev/null || cat ~/latens-app/interfaccia.txt 2>/dev/null || cat ~/.local/share/latens/interfaccia.txt 2>/dev/null || (grep -qs latens.bootstrap /etc/systemd/system/latens.service && echo BOOTSTRAP)'
   Write-Host "[$n] Leggo l'indirizzo dell'interfaccia da $target..."
-  $url = "$(ssh -p $sshPort $target $remote)".Trim()
+  $url = "$(ssh -o ConnectTimeout=15 -p $sshPort $target $remote)".Trim()
   if ($url -eq 'BOOTSTRAP') {
     Write-Host "[$n] Questo server fa solo da nodo di bootstrap (latens bootstrap): non ha un'interfaccia web."
     return
