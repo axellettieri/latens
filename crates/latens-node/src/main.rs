@@ -851,7 +851,7 @@ async fn main() -> Result<()> {
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)?
                 .as_secs();
-            let (heads, failed) = latens_node::heads::read_all(&control, now, 8).await;
+            let (heads, failed, _) = latens_node::heads::read_all(&control, now, 8).await;
             control.shutdown().await;
             println!(
                 "{}",

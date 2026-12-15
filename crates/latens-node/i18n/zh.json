@@ -416,6 +416,7 @@
  "gui.traffic.total": "；启动以来 ↓ {0} ↑ {1}（约每天 {2}）",
  "gui.update_available": "Latens {0} 已发布：{2} 个在线节点中有 {1} 个在使用（你的是 {3}）。",
  "gui.update_download": "从 GitHub 下载",
+ "gui.foreign_heads": "网络中有 {0} 个节点使用了此版本无法读取的 Latens 格式，因此收不到它们的目录。如果它们的版本更新，请更新。",
  "gui.yes": "是",
  "help.about": "Latens：难以监控的 P2P 文件共享",
  "help.arg.announce": "在网络目录中公告中继",

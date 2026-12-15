@@ -416,6 +416,7 @@
  "gui.traffic.total": "。起動以降 ↓ {0} ↑ {1} (1 日あたり約 {2})",
  "gui.update_available": "Latens {0} が利用可能です: オンラインの {2} ノード中 {1} ノードが使用中（あなたは {3}）。",
  "gui.update_download": "GitHub からダウンロード",
+ "gui.foreign_heads": "ネットワーク上の {0} 台のノードが、このバージョンでは読めない Latens 形式を使っているため、そのカタログが届きません。相手が新しいバージョンなら、更新してください。",
  "gui.yes": "はい",
  "help.about": "Latens: 監視しにくい P2P ファイル共有",
  "help.arg.announce": "ネットワークのディレクトリにリレーを告知する",

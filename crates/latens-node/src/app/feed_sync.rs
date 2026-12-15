@@ -53,6 +53,8 @@ pub struct CatalogStatus {
     pub update: Option<(String, usize, usize)>,
     /// Versione di questa app.
     pub version: String,
+    /// Teste di nodi con un formato che questa versione non sa leggere (ultimo giro).
+    pub foreign_heads: usize,
     /// Release scaricabili adesso (almeno una fonte accesa), loro dimensione totale in byte,
     /// pubblicatori accesi.
     pub available_releases: u64,
@@ -313,7 +315,7 @@ impl App {
             return;
         };
         let now = now_secs();
-        let (all, failed) = heads::read_all(&control, now, 8).await;
+        let (all, failed, foreign) = heads::read_all(&control, now, 8).await;
         let seen = all.len();
         let me = self.identity.public();
         // Avviso di versione nuova: almeno metà dei nodi accesi (e almeno 2) ne ha una più
@@ -384,6 +386,7 @@ impl App {
         st.live_publishers = live_publishers;
         st.heads_seen = seen;
         st.groups_failed = failed;
+        st.foreign_heads = foreign;
         st.feeds_copied = copied;
         st.feeds_copied_total += copied;
         st.feeds_failed = bad;

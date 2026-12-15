@@ -23,3 +23,7 @@ The builds are not signed with a paid certificate yet.
 ## Linux packages
 
 The `.deb` and `.rpm` install Latens as a system service (`latens`), enabled and started. Open the interface with `latens open` (the user who installed with sudo is added to the `latens` group; log out and back in once). Stop it with `sudo systemctl disable --now latens`. Ports to open on the firewall for a full node: 5150 TCP/UDP (message network) and 3340 TCP (data relay).
+
+## Interface of a node on a server
+
+`latens-remote.ps1` (Windows) and `latens-remote.sh` (Linux/macOS) open the web interface of a node on a VPS or headless machine through an SSH tunnel. The first run asks for the server address, SSH user and port. See the README for details.

@@ -416,6 +416,7 @@
  "gui.traffic.total": "; seit dem Start ↓ {0} ↑ {1} (≈ {2} pro Tag)",
  "gui.update_available": "Latens {0} ist verfügbar: {1} der {2} Knoten online nutzen sie (du hast {3}).",
  "gui.update_download": "Von GitHub herunterladen",
+ "gui.foreign_heads": "{0} Knoten im Netz verwenden ein Latens-Format, das diese Version nicht lesen kann, daher kommen ihre Kataloge nicht an. Wenn sie eine neuere Version nutzen, aktualisiere.",
  "gui.yes": "ja",
  "help.about": "Latens: schwer zu überwachendes P2P-Filesharing",
  "help.arg.announce": "Kündigt das Relay im Netzverzeichnis an",

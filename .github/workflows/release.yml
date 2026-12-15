@@ -164,6 +164,8 @@ jobs:
             if [ "$n" != "$f" ]; then mv "$f" "$n"; fi
           done
           ls -la
+      - name: Scripts for servers
+        run: cp scripts/latens-remote.ps1 scripts/latens-remote.sh dist/
       - name: Checksums
         run: cd dist && sha256sum * > SHA256SUMS.txt
       - uses: softprops/action-gh-release@v2

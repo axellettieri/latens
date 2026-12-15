@@ -416,6 +416,7 @@
  "gui.traffic.total": "; sinds de start ↓ {0} ↑ {1} (≈ {2} per dag)",
  "gui.update_available": "Latens {0} is beschikbaar: {1} van de {2} online knooppunten gebruiken het (jij hebt {3}).",
  "gui.update_download": "Download het van GitHub",
+ "gui.foreign_heads": "{0} knooppunten in het netwerk gebruiken een Latens-formaat dat deze versie niet kan lezen, dus hun catalogi komen niet aan. Als ze een nieuwere versie hebben, werk dan bij.",
  "gui.yes": "ja",
  "help.about": "Latens: P2P-bestandsdeling die moeilijk te volgen is",
  "help.arg.announce": "Kondigt de relay aan in de netwerkgids",

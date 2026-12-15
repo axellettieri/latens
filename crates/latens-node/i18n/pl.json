@@ -416,6 +416,7 @@
  "gui.traffic.total": "; od uruchomienia ↓ {0} ↑ {1} (≈ {2} dziennie)",
  "gui.update_available": "Dostępny jest Latens {0}: używa go {1} z {2} węzłów online (masz {3}).",
  "gui.update_download": "Pobierz z GitHuba",
+ "gui.foreign_heads": "{0} węzłów w sieci używa formatu Latens, którego ta wersja nie potrafi odczytać, więc ich katalogi nie docierają. Jeśli mają nowszą wersję, zaktualizuj.",
  "gui.yes": "tak",
  "help.about": "Latens: udostępnianie plików P2P trudne do monitorowania",
  "help.arg.announce": "Ogłasza przekaźnik w katalogu sieci",

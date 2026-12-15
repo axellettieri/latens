@@ -32,6 +32,23 @@ The Linux `.deb` and `.rpm` install Latens as a system service (`latens`), enabl
 open the interface with `latens open` (log out and back in once after installing). For a full
 node open 5150 TCP/UDP (message network) and 3340 TCP (data relay) on the firewall.
 
+### Interface of a node on a server (VPS, headless machine)
+
+The web interface only listens on the server's `127.0.0.1`, so you reach it from your own
+computer through an SSH tunnel. These scripts do it in one step: the first time they ask for
+the server address, SSH user and port and save them, then they read the interface address on
+the server, open the tunnel and the browser.
+
+- **Windows:** [latens-remote.ps1](https://github.com/axellettieri/latens/releases/latest/download/latens-remote.ps1),
+  run with `powershell -ExecutionPolicy Bypass -File latens-remote.ps1`. Close the tunnel
+  window to end it.
+- **Linux / macOS:** [latens-remote.sh](https://github.com/axellettieri/latens/releases/latest/download/latens-remote.sh),
+  run with `bash latens-remote.sh`. Ctrl+C ends the tunnel.
+
+Add a name to keep several servers (`latens-remote.ps1 vps2`, `bash latens-remote.sh vps2`);
+`-Reset` / `--reset` asks for the settings again. The SSH user must be able to read the data
+folder: with the `.deb`/`.rpm` package that means being in the `latens` group.
+
 ## Layout
 
 | Path | What |

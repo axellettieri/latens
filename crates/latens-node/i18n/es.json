@@ -416,6 +416,7 @@
  "gui.traffic.total": "; desde el inicio ↓ {0} ↑ {1} (≈ {2} al día)",
  "gui.update_available": "Latens {0} está disponible: la usan {1} de los {2} nodos conectados (tú tienes la {3}).",
  "gui.update_download": "Descárgala de GitHub",
+ "gui.foreign_heads": "{0} nodos de la red usan un formato de Latens que esta versión no sabe leer, así que sus catálogos no llegan. Si tienen una versión más reciente, actualiza.",
  "gui.yes": "sí",
  "help.about": "Latens: compartición de archivos P2P difícil de vigilar",
  "help.arg.announce": "Anuncia el relay en el directorio de la red",

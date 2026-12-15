@@ -12,7 +12,9 @@ use crate::control::Control;
 use crate::relays::verify;
 use crate::shards::{pick_slot, read_chain, shard_seed};
 
-pub const HEAD_VERSION: u8 = 2;
+/// Formato della testa. Cambia solo se cambiano i campi fissi: le aggiunte vanno in `ext`,
+/// che le versioni precedenti conservano e ignorano.
+pub const HEAD_VERSION: u8 = 3;
 
 /// Versione dell'app che scrive la testa (dal Cargo.toml): serve all'avviso di aggiornamento.
 pub fn app_version() -> (u16, u16, u16) {
@@ -52,6 +54,9 @@ pub struct Head {
     pub full_catalog: bool,
     /// Versione dell'app (maggiore, minore, correzione).
     pub app_version: (u16, u16, u16),
+    /// Campi aggiunti dalle versioni future (etichetta, valore): chi non li conosce li ignora,
+    /// ma restano firmati.
+    pub ext: Vec<(u16, Vec<u8>)>,
     pub signature: Vec<u8>,
 }
 
@@ -69,6 +74,7 @@ impl Head {
             self.online,
             self.full_catalog,
             self.app_version,
+            &self.ext,
         )));
         out
     }
@@ -92,6 +98,7 @@ impl Head {
             online,
             full_catalog: false,
             app_version: app_version(),
+            ext: Vec::new(),
             signature: Vec::new(),
         };
         h.signature = identity.sign(&h.signing_bytes());
@@ -124,9 +131,20 @@ fn group_keys(group: u8) -> GroupKeys {
     }
 }
 
-fn read_head(seal_key: &Bytes32, data: &[u8], now: u64) -> Option<Head> {
-    let h: Head = decode(&open(seal_key, data)?)?;
-    h.valid(now).then_some(h)
+/// Una casella della directory delle teste.
+enum Slot {
+    Head(Head),
+    /// Si apre con la chiave del gruppo ma non si legge: un nodo con un formato diverso. Non
+    /// la si prende finché ci sono caselle libere, e la si conta per l'avviso nella scheda Stato.
+    Foreign,
+}
+
+fn read_slot(seal_key: &Bytes32, data: &[u8], now: u64) -> Option<Slot> {
+    let plain = open(seal_key, data)?;
+    let Some(h) = decode::<Head>(&plain).filter(|h| h.version == HEAD_VERSION) else {
+        return Some(Slot::Foreign);
+    };
+    h.valid(now).then_some(Slot::Head(h))
 }
 
 fn random24() -> [u8; 24] {
@@ -149,9 +167,10 @@ pub async fn publish_head(
     if let Some((shard, idx)) = hint {
         let seed = shard_seed(&keys.owner_seed, shard);
         let current = control.read_slot(&seed, HEAD_SLOTS, idx).await?;
-        let usable = match current.and_then(|d| read_head(&keys.seal_key, &d, now)) {
+        let usable = match current.and_then(|d| read_slot(&keys.seal_key, &d, now)) {
             None => true,
-            Some(h) => h.publisher == head.publisher,
+            Some(Slot::Head(h)) => h.publisher == head.publisher,
+            Some(Slot::Foreign) => false,
         };
         if usable {
             control.write_slot(&seed, HEAD_SLOTS, idx, sealed).await?;
@@ -159,15 +178,18 @@ pub async fn publish_head(
         }
     }
     let chain = read_chain(control, &keys.owner_seed, HEAD_SLOTS, HEAD_SHARDS, |d| {
-        read_head(&keys.seal_key, d, now)
+        read_slot(&keys.seal_key, d, now)
     })
     .await?;
     let (shard, idx) = pick_slot(
         &chain,
         HEAD_SLOTS,
         HEAD_SHARDS,
-        |h| h.publisher == head.publisher,
-        |h| h.time,
+        |s| matches!(s, Slot::Head(h) if h.publisher == head.publisher),
+        |s| match s {
+            Slot::Head(h) => h.time,
+            Slot::Foreign => 0,
+        },
     );
     control
         .write_slot(
@@ -180,18 +202,27 @@ pub async fn publish_head(
     Ok((shard, idx))
 }
 
-/// Legge le teste valide di un gruppo, una per pubblicatore (la più recente).
-pub async fn read_group(control: &Control, group: u8, now: u64) -> Result<Vec<Head>> {
+/// Legge le teste valide di un gruppo, una per pubblicatore (la più recente), e conta le
+/// caselle di formato sconosciuto.
+pub async fn read_group(control: &Control, group: u8, now: u64) -> Result<(Vec<Head>, usize)> {
     let keys = group_keys(group);
     let chain = read_chain(control, &keys.owner_seed, HEAD_SLOTS, HEAD_SHARDS, |d| {
-        read_head(&keys.seal_key, d, now)
+        read_slot(&keys.seal_key, d, now)
     })
     .await?;
     let mut best: std::collections::HashMap<Bytes32, Head> = Default::default();
-    for h in chain
+    let mut foreign = 0;
+    for slot in chain
         .into_iter()
         .flat_map(|s| s.slots.into_iter().flatten())
     {
+        let h = match slot {
+            Slot::Head(h) => h,
+            Slot::Foreign => {
+                foreign += 1;
+                continue;
+            }
+        };
         let newer = best
             .get(&h.publisher)
             .is_none_or(|old| (h.seq, h.time) > (old.seq, old.time));
@@ -199,12 +230,13 @@ pub async fn read_group(control: &Control, group: u8, now: u64) -> Result<Vec<He
             best.insert(h.publisher, h);
         }
     }
-    Ok(best.into_values().collect())
+    Ok((best.into_values().collect(), foreign))
 }
 
 /// Legge tutti i gruppi, al massimo `parallel` alla volta. Un gruppo illeggibile viene saltato
-/// (al giro successivo si riprova): restituisce le teste e quanti gruppi non hanno risposto.
-pub async fn read_all(control: &Control, now: u64, parallel: usize) -> (Vec<Head>, usize) {
+/// (al giro successivo si riprova): restituisce le teste, quanti gruppi non hanno risposto e
+/// quante caselle hanno un formato che questa versione non sa leggere.
+pub async fn read_all(control: &Control, now: u64, parallel: usize) -> (Vec<Head>, usize, usize) {
     let limit = std::sync::Arc::new(tokio::sync::Semaphore::new(parallel.max(1)));
     let mut jobs = tokio::task::JoinSet::new();
     for g in 0..HEAD_GROUPS as u8 {
@@ -214,14 +246,17 @@ pub async fn read_all(control: &Control, now: u64, parallel: usize) -> (Vec<Head
             read_group(&control, g, now).await
         });
     }
-    let (mut heads, mut failed) = (Vec::new(), 0);
+    let (mut heads, mut failed, mut foreign) = (Vec::new(), 0, 0);
     while let Some(res) = jobs.join_next().await {
         match res {
-            Ok(Ok(mut h)) => heads.append(&mut h),
+            Ok(Ok((mut h, f))) => {
+                heads.append(&mut h);
+                foreign += f;
+            }
             _ => failed += 1,
         }
     }
-    (heads, failed)
+    (heads, failed, foreign)
 }
 
 #[cfg(test)]
@@ -249,8 +284,8 @@ mod tests {
         assert_eq!(publish_head(&c, &ha2, Some(at), NOW).await.unwrap(), at);
         let ha3 = Head::new(&a, 3, Some([5; 32]), None, NOW + 20, false);
         assert_eq!(publish_head(&c, &ha3, None, NOW).await.unwrap(), at);
-        let (heads, failed) = read_all(&c, NOW + 30, 8).await;
-        assert_eq!(failed, 0);
+        let (heads, failed, foreign) = read_all(&c, NOW + 30, 8).await;
+        assert_eq!((failed, foreign), (0, 0));
         assert_eq!(heads.len(), 2);
         let got_a = heads.iter().find(|h| h.publisher == a.public()).unwrap();
         assert_eq!(got_a.seq, 3);
@@ -270,6 +305,7 @@ mod tests {
         assert!(read_group(&c, group_of(&a.public()), NOW)
             .await
             .unwrap()
+            .0
             .is_empty());
         // Testa vera ma più vecchia di una settimana: non conta più.
         let old = Head::new(&a, 1, None, None, NOW, true);
@@ -278,13 +314,49 @@ mod tests {
         assert!(read_group(&c, group_of(&a.public()), later)
             .await
             .unwrap()
+            .0
             .is_empty());
         assert_eq!(
             read_group(&c, group_of(&a.public()), NOW)
                 .await
                 .unwrap()
+                .0
                 .len(),
             1
         );
+    }
+
+    /// Una testa di una versione futura con campi in più (in `ext`) resta leggibile.
+    #[tokio::test]
+    async fn campi_futuri_ignorati_ma_firmati() {
+        let c = Control::Mem(MemControl::default());
+        let a = ident();
+        let mut h = Head::new(&a, 1, None, None, NOW, true);
+        h.ext = vec![(7, b"novita".to_vec())];
+        h.signature = a.sign(&h.signing_bytes());
+        publish_head(&c, &h, None, NOW).await.unwrap();
+        let (got, foreign) = read_group(&c, group_of(&a.public()), NOW).await.unwrap();
+        assert_eq!((got.len(), foreign), (1, 0));
+        assert_eq!(got[0].ext, h.ext);
+        // Toccare `ext` dopo la firma la rende falsa.
+        let mut forged = h.clone();
+        forged.ext[0].1 = b"altro".to_vec();
+        assert!(!forged.valid(NOW));
+    }
+
+    /// Una casella di formato sconosciuto si conta e non si sovrascrive se c'è posto.
+    #[tokio::test]
+    async fn formato_sconosciuto_contato_e_rispettato() {
+        let c = Control::Mem(MemControl::default());
+        let a = ident();
+        let keys = group_keys(group_of(&a.public()));
+        let seed = shard_seed(&keys.owner_seed, 0);
+        let alien = seal(&keys.seal_key, &[9u8, 1, 2, 3], random24());
+        c.write_slot(&seed, HEAD_SLOTS, 0, alien).await.unwrap();
+        let h = Head::new(&a, 1, None, None, NOW, true);
+        let at = publish_head(&c, &h, Some((0, 0)), NOW).await.unwrap();
+        assert_ne!(at, (0, 0));
+        let (got, foreign) = read_group(&c, group_of(&a.public()), NOW).await.unwrap();
+        assert_eq!((got.len(), foreign), (1, 1));
     }
 }
