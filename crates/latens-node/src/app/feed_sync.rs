@@ -47,6 +47,8 @@ pub struct CatalogStatus {
     pub feeds_failed: usize,
     /// Registri copiati dall'avvio.
     pub feeds_copied_total: usize,
+    /// Ultimo errore di copia di un registro (pseudonimo: motivo), nell'ultimo giro.
+    pub copy_error: Option<String>,
     /// Release scaricabili adesso (almeno una fonte accesa), loro dimensione totale in byte,
     /// pubblicatori accesi.
     pub available_releases: u64,
@@ -317,15 +319,22 @@ impl App {
             let (me, limit) = (self.clone(), limit.clone());
             jobs.spawn(async move {
                 let _p = limit.acquire().await;
-                me.copy_feed(&h).await.is_ok()
+                match me.copy_feed(&h).await {
+                    Ok(_) => Ok(()),
+                    Err(e) => Err(format!("{}: {e:#}", crate::session::hex(&h.publisher[..6]))),
+                }
             });
         }
-        let (mut copied, mut bad) = (0, 0);
+        let (mut copied, mut bad, mut last_err) = (0, 0, None);
         while let Some(r) = jobs.join_next().await {
-            if matches!(r, Ok(true)) {
-                copied += 1;
-            } else {
-                bad += 1;
+            match r {
+                Ok(Ok(())) => copied += 1,
+                Ok(Err(e)) => {
+                    println!("{}", crate::tr!("cli.app.feed_copy_failed", &e));
+                    last_err = Some(e);
+                    bad += 1;
+                }
+                Err(_) => bad += 1,
             }
         }
         let db = self.catalog_db.lock().unwrap();
@@ -344,6 +353,7 @@ impl App {
         st.feeds_copied = copied;
         st.feeds_copied_total += copied;
         st.feeds_failed = bad;
+        st.copy_error = last_err;
         st.releases = releases;
         st.sources = sources;
         st.publishers = publishers;

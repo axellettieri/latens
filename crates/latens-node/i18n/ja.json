@@ -11,6 +11,7 @@
  "cli.app.creazione": "{0} を作成しています",
  "cli.app.download_non_trovato": "ダウンロードが見つかりません",
  "cli.app.errore": "エラー: {0}",
+ "cli.app.feed_copy_failed": "feed copy failed: {0}",
  "cli.app.hashing": "ハッシュを計算中",
  "cli.app.identita_del_relay_non_disponibile": "リレーの ID を利用できません: {0}",
  "cli.app.interfaccia": "インターフェース: {0}",

@@ -11,6 +11,7 @@
  "cli.app.creazione": "creating {0}",
  "cli.app.download_non_trovato": "download not found",
  "cli.app.errore": "error: {0}",
+ "cli.app.feed_copy_failed": "feed copy failed: {0}",
  "cli.app.hashing": "computing hash",
  "cli.app.identita_del_relay_non_disponibile": "relay identity not available: {0}",
  "cli.app.interfaccia": "interface: {0}",

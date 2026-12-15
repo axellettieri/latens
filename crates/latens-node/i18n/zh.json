@@ -11,6 +11,7 @@
  "cli.app.creazione": "正在创建 {0}",
  "cli.app.download_non_trovato": "未找到下载",
  "cli.app.errore": "错误：{0}",
+ "cli.app.feed_copy_failed": "feed copy failed: {0}",
  "cli.app.hashing": "正在计算哈希",
  "cli.app.identita_del_relay_non_disponibile": "中继身份不可用：{0}",
  "cli.app.interfaccia": "界面：{0}",

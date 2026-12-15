@@ -11,6 +11,7 @@
  "cli.app.creazione": "création de {0}",
  "cli.app.download_non_trovato": "téléchargement introuvable",
  "cli.app.errore": "erreur : {0}",
+ "cli.app.feed_copy_failed": "feed copy failed: {0}",
  "cli.app.hashing": "calcul du hash",
  "cli.app.identita_del_relay_non_disponibile": "identité du relais indisponible : {0}",
  "cli.app.interfaccia": "interface : {0}",

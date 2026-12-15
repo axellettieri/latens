@@ -11,6 +11,7 @@
  "cli.app.creazione": "tworzenie {0}",
  "cli.app.download_non_trovato": "nie znaleziono pobierania",
  "cli.app.errore": "błąd: {0}",
+ "cli.app.feed_copy_failed": "feed copy failed: {0}",
  "cli.app.hashing": "obliczanie skrótu",
  "cli.app.identita_del_relay_non_disponibile": "tożsamość przekaźnika niedostępna: {0}",
  "cli.app.interfaccia": "interfejs: {0}",

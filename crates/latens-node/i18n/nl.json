@@ -11,6 +11,7 @@
  "cli.app.creazione": "{0} aanmaken",
  "cli.app.download_non_trovato": "download niet gevonden",
  "cli.app.errore": "fout: {0}",
+ "cli.app.feed_copy_failed": "feed copy failed: {0}",
  "cli.app.hashing": "hash berekenen",
  "cli.app.identita_del_relay_non_disponibile": "identiteit van de relay niet beschikbaar: {0}",
  "cli.app.interfaccia": "interface: {0}",

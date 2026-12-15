@@ -478,6 +478,7 @@ function catalogLine(st) {
   let s = T("gui.st.catalog_own", c.own_seq, ago(st.now, c.head_published));
   if (c.head_error) s += " — " + T("gui.error", c.head_error);
   s += "; " + T("gui.st.catalog_sync2", ago(st.now, c.last_sync), c.heads_seen, c.feeds_copied, c.feeds_failed, c.groups_failed, c.feeds_copied_total);
+  if (c.copy_error) s += " — " + T("gui.error", c.copy_error);
   s += "; " + T("gui.st.catalog_db", c.releases, c.sources, c.publishers);
   return s;
 }

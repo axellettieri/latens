@@ -11,6 +11,7 @@
  "cli.app.creazione": "створення {0}",
  "cli.app.download_non_trovato": "завантаження не знайдено",
  "cli.app.errore": "помилка: {0}",
+ "cli.app.feed_copy_failed": "feed copy failed: {0}",
  "cli.app.hashing": "обчислення хешу",
  "cli.app.identita_del_relay_non_disponibile": "ідентичність ретранслятора недоступна: {0}",
  "cli.app.interfaccia": "інтерфейс: {0}",
