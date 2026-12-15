@@ -33,7 +33,8 @@ pub struct Config {
     /// Porta UDP/TCP del nodo Veilid (0 = casuale). Aperta sul router, rende il nodo
     /// raggiungibile in entrata: un nodo completo della rete dei messaggi.
     pub veilid_port: u16,
-    /// Banda massima che il relay integrato accetta da ciascun client, in Mbit/s (minimo 2).
+    /// Banda massima che il relay integrato accetta da ciascun client, in Mbit/s (minimo 2;
+    /// 0 = nessun limite per client, vale solo il tetto totale).
     pub relay_limit_mbit: u32,
     /// Banda massima totale del relay integrato, in Mbit/s per direzione (vuoto = nessun tetto).
     pub relay_total_mbit: Option<u32>,
@@ -107,7 +108,10 @@ impl Config {
 
     /// Riporta i valori nei limiti ammessi.
     pub fn sanitize(&mut self) {
-        self.relay_limit_mbit = self.relay_limit_mbit.max(MIN_RELAY_MBIT);
+        // 0 = nessun limite per client (vale solo il tetto totale); altrimenti almeno il minimo.
+        if self.relay_limit_mbit != 0 {
+            self.relay_limit_mbit = self.relay_limit_mbit.max(MIN_RELAY_MBIT);
+        }
         self.relay_total_mbit = self
             .relay_total_mbit
             .filter(|t| *t > 0)
@@ -130,9 +134,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn il_limite_del_relay_non_si_azzera() {
+    fn il_limite_del_relay_resta_sopra_il_minimo() {
         let mut c = Config {
-            relay_limit_mbit: 0,
+            relay_limit_mbit: 1,
             max_sources: 0,
             ..Config::default()
         };

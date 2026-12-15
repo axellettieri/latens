@@ -234,7 +234,7 @@
  "gui.cfg.public_url": "Vaste openbare URL van de relay",
  "gui.cfg.public_url_hint": "meestal leeg: het huidige adres wordt automatisch gedetecteerd en opnieuw gecontroleerd, ook met een dynamisch IP",
  "gui.cfg.relay_limit": "Maximale relaybandbreedte per client, in Mbit/s",
- "gui.cfg.relay_limit_hint": "minimaal 2: als relay dienen is verplicht",
+ "gui.cfg.relay_limit_hint": "minimaal 2 (relay zijn is verplicht); 0 = geen limiet per client, alleen het totale plafond geldt",
  "gui.cfg.relay_port": "Poort van de ingebouwde relay",
  "gui.cfg.relay_total": "Maximale totale relaybandbreedte, in Mbit/s",
  "gui.cfg.relay_total_hint": "leeg = geen limiet; geldt voor alle clients samen",

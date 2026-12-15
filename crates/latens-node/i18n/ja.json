@@ -234,7 +234,7 @@
  "gui.cfg.public_url": "リレーの固定公開 URL",
  "gui.cfg.public_url_hint": "通常は空: 現在のアドレスは動的 IP でも自動で検出・再確認されます",
  "gui.cfg.relay_limit": "クライアントあたりのリレー最大帯域 (Mbit/s)",
- "gui.cfg.relay_limit_hint": "最小 2: リレーとしての動作は必須です",
+ "gui.cfg.relay_limit_hint": "最小 2（リレーは必須）。0 = クライアントごとの制限なし、合計の上限のみ適用",
  "gui.cfg.relay_port": "内蔵リレーのポート",
  "gui.cfg.relay_total": "リレーの最大総帯域 (Mbit/s)",
  "gui.cfg.relay_total_hint": "空 = 上限なし。全クライアントの合計に適用",

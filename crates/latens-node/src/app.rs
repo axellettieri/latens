@@ -630,7 +630,7 @@ impl App {
         }
         self.stop_relay().await;
         let limits = data::RelayLimits {
-            per_client: Some(limit_mbit.saturating_mul(1_000_000 / 8)),
+            per_client: (limit_mbit > 0).then(|| limit_mbit.saturating_mul(1_000_000 / 8)),
             total: total_mbit.map(|m| m as u64 * 1_000_000 / 8),
             load: None,
         };

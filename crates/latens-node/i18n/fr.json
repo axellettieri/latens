@@ -234,7 +234,7 @@
  "gui.cfg.public_url": "URL publique fixe du relais",
  "gui.cfg.public_url_hint": "généralement vide : l'adresse actuelle est détectée et revérifiée automatiquement, même avec une IP dynamique",
  "gui.cfg.relay_limit": "Bande passante maximale du relais par client, en Mbit/s",
- "gui.cfg.relay_limit_hint": "minimum 2 : servir de relais est obligatoire",
+ "gui.cfg.relay_limit_hint": "minimum 2 (servir de relais est obligatoire) ; 0 = pas de limite par client, seul le plafond total s'applique",
  "gui.cfg.relay_port": "Port du relais intégré",
  "gui.cfg.relay_total": "Bande passante totale maximale du relais, en Mbit/s",
  "gui.cfg.relay_total_hint": "vide = aucune limite ; s'applique à tous les clients ensemble",

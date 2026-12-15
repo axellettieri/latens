@@ -234,7 +234,7 @@
  "gui.cfg.public_url": "URL pública fixa do relay",
  "gui.cfg.public_url_hint": "normalmente vazia: o endereço atual é detectado e reverificado automaticamente, mesmo com IP dinâmico",
  "gui.cfg.relay_limit": "Largura de banda máxima do relay por cliente, em Mbit/s",
- "gui.cfg.relay_limit_hint": "mínimo 2: servir de relay é obrigatório",
+ "gui.cfg.relay_limit_hint": "mínimo 2 (servir de relay é obrigatório); 0 = sem limite por cliente, vale só o teto total",
  "gui.cfg.relay_port": "Porta do relay integrado",
  "gui.cfg.relay_total": "Largura de banda total máxima do relay, em Mbit/s",
  "gui.cfg.relay_total_hint": "vazio = sem limite; vale para todos os clientes juntos",

@@ -234,7 +234,7 @@
  "gui.cfg.public_url": "中继的固定公共 URL",
  "gui.cfg.public_url_hint": "通常留空：即使是动态 IP，也会自动检测并重新检查当前地址",
  "gui.cfg.relay_limit": "每个客户端的中继最大带宽（Mbit/s）",
- "gui.cfg.relay_limit_hint": "最少 2：担任中继是必需的",
+ "gui.cfg.relay_limit_hint": "最少 2（必须充当中继）；0 = 不限制每个客户端，只适用总上限",
  "gui.cfg.relay_port": "内置中继端口",
  "gui.cfg.relay_total": "中继最大总带宽（Mbit/s）",
  "gui.cfg.relay_total_hint": "留空 = 不限；适用于所有客户端合计",

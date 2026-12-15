@@ -234,7 +234,7 @@
  "gui.cfg.public_url": "Stały publiczny URL przekaźnika",
  "gui.cfg.public_url_hint": "zwykle puste: bieżący adres jest wykrywany i ponownie sprawdzany automatycznie, także przy dynamicznym IP",
  "gui.cfg.relay_limit": "Maksymalne pasmo przekaźnika na klienta, w Mbit/s",
- "gui.cfg.relay_limit_hint": "minimum 2: działanie jako przekaźnik jest obowiązkowe",
+ "gui.cfg.relay_limit_hint": "minimum 2 (bycie relayem jest obowiązkowe); 0 = bez limitu na klienta, obowiązuje tylko limit całkowity",
  "gui.cfg.relay_port": "Port wbudowanego przekaźnika",
  "gui.cfg.relay_total": "Maksymalne łączne pasmo przekaźnika, w Mbit/s",
  "gui.cfg.relay_total_hint": "puste = bez limitu; dotyczy wszystkich klientów razem",
