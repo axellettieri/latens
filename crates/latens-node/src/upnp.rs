@@ -19,6 +19,8 @@ pub struct Reachability {
     pub external_ipv4: Option<Ipv4Addr>,
     /// Porta aperta automaticamente sul router.
     pub upnp_mapped: bool,
+    /// IPv4 pubblico direttamente sulla macchina, senza router in mezzo (VPS, server).
+    pub direct_ipv4: bool,
     /// IPv6 globale della macchina, se c'è.
     pub ipv6: Option<Ipv6Addr>,
     /// Sintesi per l'interfaccia: verde, giallo o rosso.
@@ -99,8 +101,20 @@ pub async fn check_and_map(port: u16) -> Reachability {
         }
     }
 
+    // Nessun router con un IP pubblico, ma la macchina ne ha uno suo: un VPS o un server.
+    if r.external_ipv4.is_none() {
+        if let Some(local) = r.local_ipv4.filter(|ip| !is_non_public_v4(*ip)) {
+            r.external_ipv4 = Some(local);
+            r.direct_ipv4 = true;
+        }
+    }
+
     let public_v4 = r.external_ipv4.is_some_and(|ip| !is_non_public_v4(ip));
     (r.status, r.summary) = match (public_v4, r.upnp_mapped, r.ipv6) {
+        (true, _, _) if r.direct_ipv4 => (
+            Status::Verde,
+            crate::tr!("cli.upnp.direct_public_ip", port),
+        ),
         (true, true, _) => (
             Status::Verde,
             crate::tr!("cli.upnp.porta_aperta_automaticamente_sul_router", port),

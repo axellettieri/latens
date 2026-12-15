@@ -138,16 +138,21 @@ fn group_keys(group: u8) -> GroupKeys {
 /// Una casella della directory delle teste.
 enum Slot {
     Head(Head),
-    /// Si apre con la chiave del gruppo ma non si legge: un nodo con un formato diverso. Non
-    /// la si prende finché ci sono caselle libere, e la si conta per l'avviso nella scheda Stato.
-    Foreign,
+    /// Testa di un formato più recente del nostro: un nodo aggiornato. Non la si prende finché
+    /// ci sono caselle libere, e la si conta per l'avviso nella scheda Stato. Le teste di formati
+    /// più vecchi sono resti di nodi che si sono aggiornati: contano come caselle libere.
+    Foreign { publisher: Option<Bytes32> },
 }
 
 fn read_slot(seal_key: &Bytes32, data: &[u8], now: u64) -> Option<Slot> {
     let plain = open(seal_key, data)?;
-    let Some(h) = decode::<Head>(&plain).filter(|h| h.version == HEAD_VERSION) else {
-        return Some(Slot::Foreign);
-    };
+    // Ogni formato comincia con la versione (un byte) e lo pseudonimo (32 byte).
+    let version = *plain.first()?;
+    if version > HEAD_VERSION {
+        let publisher = plain.get(1..33).and_then(|p| Bytes32::try_from(p).ok());
+        return Some(Slot::Foreign { publisher });
+    }
+    let h = decode::<Head>(&plain).filter(|h| h.version == HEAD_VERSION)?;
     h.valid(now).then_some(Slot::Head(h))
 }
 
@@ -174,7 +179,7 @@ pub async fn publish_head(
         let usable = match current.and_then(|d| read_slot(&keys.seal_key, &d, now)) {
             None => true,
             Some(Slot::Head(h)) => h.publisher == head.publisher,
-            Some(Slot::Foreign) => false,
+            Some(Slot::Foreign { publisher }) => publisher == Some(head.publisher),
         };
         if usable {
             control.write_slot(&seed, HEAD_SLOTS, idx, sealed).await?;
@@ -189,10 +194,13 @@ pub async fn publish_head(
         &chain,
         HEAD_SLOTS,
         HEAD_SHARDS,
-        |s| matches!(s, Slot::Head(h) if h.publisher == head.publisher),
+        |s| match s {
+            Slot::Head(h) => h.publisher == head.publisher,
+            Slot::Foreign { publisher } => *publisher == Some(head.publisher),
+        },
         |s| match s {
             Slot::Head(h) => h.time,
-            Slot::Foreign => 0,
+            Slot::Foreign { .. } => 0,
         },
     );
     control
@@ -222,7 +230,7 @@ pub async fn read_group(control: &Control, group: u8, now: u64) -> Result<(Vec<H
     {
         let h = match slot {
             Slot::Head(h) => h,
-            Slot::Foreign => {
+            Slot::Foreign { .. } => {
                 foreign += 1;
                 continue;
             }
@@ -355,12 +363,30 @@ mod tests {
         let a = ident();
         let keys = group_keys(group_of(&a.public()));
         let seed = shard_seed(&keys.owner_seed, 0);
-        let alien = seal(&keys.seal_key, &[9u8, 1, 2, 3], random24());
+        let alien = seal(&keys.seal_key, &[HEAD_VERSION + 1, 1, 2, 3], random24());
         c.write_slot(&seed, HEAD_SLOTS, 0, alien).await.unwrap();
         let h = Head::new(&a, 1, None, None, NOW, true);
         let at = publish_head(&c, &h, Some((0, 0)), NOW).await.unwrap();
         assert_ne!(at, (0, 0));
         let (got, foreign) = read_group(&c, group_of(&a.public()), NOW).await.unwrap();
         assert_eq!((got.len(), foreign), (1, 1));
+    }
+
+    /// La testa di un formato più vecchio (resto di un nodo aggiornato) non si conta e la casella
+    /// si riusa.
+    #[tokio::test]
+    async fn formato_vecchio_ignorato_e_riusato() {
+        let c = Control::Mem(MemControl::default());
+        let a = ident();
+        let keys = group_keys(group_of(&a.public()));
+        let seed = shard_seed(&keys.owner_seed, 0);
+        let mut old = vec![HEAD_VERSION - 1];
+        old.extend_from_slice(&a.public());
+        let stale = seal(&keys.seal_key, &old, random24());
+        c.write_slot(&seed, HEAD_SLOTS, 0, stale).await.unwrap();
+        let h = Head::new(&a, 1, None, None, NOW, true);
+        assert_eq!(publish_head(&c, &h, Some((0, 0)), NOW).await.unwrap(), (0, 0));
+        let (got, foreign) = read_group(&c, group_of(&a.public()), NOW).await.unwrap();
+        assert_eq!((got.len(), foreign), (1, 0));
     }
 }

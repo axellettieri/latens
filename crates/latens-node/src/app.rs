@@ -505,7 +505,7 @@ impl App {
                 .or_else(|| r.external_ipv4.map(|ip| format!("http://{ip}:{port}")))
                 // Un indirizzo privato o CGNAT non è raggiungibile da fuori: inutile provarci.
                 .filter(|u| relays::public_socket(u).is_ok());
-            let mapped = r.upnp_mapped;
+            let mapped = r.upnp_mapped || r.direct_ipv4;
             *self.reach.lock().unwrap() = Some(r);
 
             let Some(url) = candidate else {

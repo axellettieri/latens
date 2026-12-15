@@ -1,4 +1,6 @@
-Prima versione pubblica di Latens, sperimentale: la rete è appena nata. / First public release of Latens, experimental: the network has just been born.
+Latens è sperimentale: la rete è appena nata. / Latens is experimental: the network has just been born.
+
+**0.1.1:** no false warning about unreadable nodes after an update (old-format heads left behind are ignored and reused); servers and VPS with a public IP on the interface are recognized as reachable; `latens-remote` remembers several servers and can open them all.
 
 ## Download
 

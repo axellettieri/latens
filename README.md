@@ -45,8 +45,10 @@ the server, open the tunnel and the browser.
 - **Linux / macOS:** [latens-remote.sh](https://github.com/axellettieri/latens/releases/latest/download/latens-remote.sh),
   run with `bash latens-remote.sh`. Ctrl+C ends the tunnel.
 
-Add a name to keep several servers (`latens-remote.ps1 vps2`, `bash latens-remote.sh vps2`);
-`-Reset` / `--reset` asks for the settings again. The SSH user must be able to read the data
+Without arguments the script shows the saved servers: pick one by number, `t` opens them
+all, `n` adds a server, `c2` deletes the second. With a name it opens that server directly
+(`latens-remote.ps1 vps2`, `bash latens-remote.sh vps2`); `-Reset` / `--reset` asks for its
+settings again. The SSH user must be able to read the data
 folder: with the `.deb`/`.rpm` package that means being in the `latens` group.
 
 ## Layout
