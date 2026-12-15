@@ -61,9 +61,13 @@ open_server() {
   target="$user@$host"
   # Il file con l'indirizzo dell'interfaccia: installazione con il pacchetto, con
   # server-setup.sh, o avvio a mano.
-  local remote='cat /var/lib/latens/interfaccia.txt 2>/dev/null || cat ~/latens-app/interfaccia.txt 2>/dev/null || cat ~/.local/share/latens/interfaccia.txt 2>/dev/null'
+  local remote='cat /var/lib/latens/interfaccia.txt 2>/dev/null || cat ~/latens-app/interfaccia.txt 2>/dev/null || cat ~/.local/share/latens/interfaccia.txt 2>/dev/null || (grep -qs latens.bootstrap /etc/systemd/system/latens.service && echo BOOTSTRAP)'
   echo "[$n] Leggo l'indirizzo dell'interfaccia da $target..."
   url=$(ssh -p "$port" "$target" "$remote" | tr -d '\r\n')
+  if [ "$url" = BOOTSTRAP ]; then
+    echo "[$n] Questo server fa solo da nodo di bootstrap (latens bootstrap): non ha un'interfaccia web."
+    return 1
+  fi
   if [ -z "$url" ]; then
     echo "[$n] Indirizzo dell'interfaccia non trovato. Controlla che Latens sia avviato"
     echo "     e che l'utente $user possa leggere la cartella dati (con il pacchetto: gruppo latens)."
