@@ -38,7 +38,19 @@ pub struct RelayLimits {
     pub total: Option<u64>,
     /// Misura del traffico da usare (None = contatori di sistema). Serve ai test.
     pub load: Option<Arc<crate::load::NetLoad>>,
+    /// Firma con l'identità del relay: con questa il relay risponde a `GET /latens-id?n=…`
+    /// e chi lo verifica sa che all'indirizzo risponde proprio il relay annunciato.
+    pub signer: Option<RelaySigner>,
 }
+
+/// Firma con l'identità di un relay.
+pub type RelaySigner = Arc<dyn Fn(&[u8]) -> Vec<u8> + Send + Sync>;
+
+/// Prefisso dei messaggi firmati dalla prova d'identità del relay.
+pub const RELAY_ID_DOMAIN: &[u8] = b"latens v1 relay identity";
+
+/// Percorso della prova d'identità.
+pub const RELAY_ID_PATH: &str = "/latens-id?n=";
 
 /// Relay in esecuzione: il server iroh ed eventualmente il proxy che applica il tetto totale.
 pub struct RelayHandle {
@@ -88,23 +100,32 @@ pub async fn spawn_relay(
         }
         None => format!("http://{outer_addr}").parse()?,
     };
-    let (listener, proxy) = match limits.total.filter(|t| *t > 0) {
-        None => (outer, None),
-        Some(bps) => {
-            let inner = std::net::TcpListener::bind(("127.0.0.1", 0))
-                .with_context(|| crate::tr!("cli.data.bind_interno_del_relay"))?;
-            let inner_addr = inner.local_addr()?;
-            outer.set_nonblocking(true)?;
-            let outer = tokio::net::TcpListener::from_std(outer)?;
-            let load = limits
+    // Il proxy davanti al relay serve per il tetto totale e per la prova d'identità.
+    let bps = limits.total.unwrap_or(0);
+    let (listener, proxy) = if bps == 0 && limits.signer.is_none() {
+        (outer, None)
+    } else {
+        let inner = std::net::TcpListener::bind(("127.0.0.1", 0))
+            .with_context(|| crate::tr!("cli.data.bind_interno_del_relay"))?;
+        let inner_addr = inner.local_addr()?;
+        outer.set_nonblocking(true)?;
+        let outer = tokio::net::TcpListener::from_std(outer)?;
+        let load = (bps > 0).then(|| {
+            limits
                 .load
                 .clone()
-                .unwrap_or_else(crate::load::NetLoad::spawn_monitor);
-            (
-                inner,
-                Some(tokio::spawn(throttled_proxy(outer, inner_addr, bps, load))),
-            )
-        }
+                .unwrap_or_else(crate::load::NetLoad::spawn_monitor)
+        });
+        (
+            inner,
+            Some(tokio::spawn(throttled_proxy(
+                outer,
+                inner_addr,
+                bps,
+                load,
+                limits.signer.clone(),
+            ))),
+        )
     };
     let local_port = listener.local_addr()?.port();
     let mut relay = RelayConfig::from_http_listener(listener)?;
@@ -226,10 +247,17 @@ async fn throttled_proxy(
     outer: tokio::net::TcpListener,
     inner: SocketAddr,
     bps: u64,
-    load: Arc<crate::load::NetLoad>,
+    load: Option<Arc<crate::load::NetLoad>>,
+    signer: Option<RelaySigner>,
 ) {
-    let up = Arc::new(Bucket::new(bps));
-    let down = Arc::new(Bucket::new(bps));
+    let (up, down) = if bps > 0 {
+        (
+            Some(Arc::new(Bucket::new(bps))),
+            Some(Arc::new(Bucket::new(bps))),
+        )
+    } else {
+        (None, None)
+    };
     // Connessioni contemporanee al massimo: oltre, le nuove si chiudono subito.
     let slots = Arc::new(tokio::sync::Semaphore::new(MAX_PROXY_CONNECTIONS));
     loop {
@@ -245,12 +273,20 @@ async fn throttled_proxy(
             drop(client);
             continue;
         };
-        let (up, down, load) = (up.clone(), down.clone(), load.clone());
+        let (up, down, load, signer) = (up.clone(), down.clone(), load.clone(), signer.clone());
         tokio::spawn(async move {
             let _permit = permit;
+            if let Some(signer) = &signer {
+                if answer_identity(&mut client, signer).await {
+                    return;
+                }
+            }
             // Linea satura: niente connessioni nuove (le verifiche /ping passano sempre,
             // altrimenti un relay pieno verrebbe scambiato per irraggiungibile).
-            if crate::load::saturated(load.bytes_per_sec(), bps) {
+            if load
+                .as_ref()
+                .is_some_and(|l| crate::load::saturated(l.bytes_per_sec(), bps))
+            {
                 let mut head = [0u8; 16];
                 let n = match tokio::time::timeout(Duration::from_secs(5), client.peek(&mut head))
                     .await
@@ -281,10 +317,83 @@ async fn throttled_proxy(
     }
 }
 
+/// Se la connessione chiede la prova d'identità, risponde con la firma del numero ricevuto
+/// e restituisce `true`. Le altre richieste passano al relay senza essere consumate.
+async fn answer_identity(client: &mut tokio::net::TcpStream, signer: &RelaySigner) -> bool {
+    use tokio::io::AsyncWriteExt;
+    let want = format!("GET {RELAY_ID_PATH}");
+    let mut head = [0u8; 128];
+    let mut n = 0;
+    for _ in 0..20 {
+        n = match tokio::time::timeout(Duration::from_secs(2), client.peek(&mut head)).await {
+            Ok(Ok(n)) => n,
+            _ => return false,
+        };
+        // Basta capire se è la prova (prefisso) e, se lo è, avere tutto il numero.
+        let enough_to_decide = n >= want.len() || !want.as_bytes().starts_with(&head[..n]);
+        if n == 0
+            || (enough_to_decide
+                && (!head[..n].starts_with(want.as_bytes()) || n >= want.len() + 64))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    if !head[..n].starts_with(want.as_bytes()) || n < want.len() + 64 {
+        return false;
+    }
+    // Si consuma la richiesta prima di rispondere: chiudere con byte non letti nel buffer
+    // farebbe arrivare un reset invece della risposta.
+    {
+        use tokio::io::AsyncReadExt;
+        let mut sink = vec![0u8; n];
+        if client.read_exact(&mut sink).await.is_err() {
+            return true;
+        }
+        let mut rest = [0u8; 512];
+        while !sink.windows(4).any(|w| w == b"\r\n\r\n") && sink.len() < 2048 {
+            match tokio::time::timeout(Duration::from_millis(500), client.read(&mut rest)).await {
+                Ok(Ok(k)) if k > 0 => sink.extend_from_slice(&rest[..k]),
+                _ => break,
+            }
+        }
+    }
+    let hexn = &head[want.len()..want.len() + 64];
+    let Some(nonce) = std::str::from_utf8(hexn).ok().and_then(unhex32) else {
+        let _ = client
+            .write_all(
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+        return true;
+    };
+    let mut msg = RELAY_ID_DOMAIN.to_vec();
+    msg.extend_from_slice(&nonce);
+    let sig: String = signer(&msg).iter().map(|b| format!("{b:02x}")).collect();
+    let resp = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sig}",
+        sig.len()
+    );
+    let _ = client.write_all(resp.as_bytes()).await;
+    let _ = client.shutdown().await;
+    true
+}
+
+fn unhex32(s: &str) -> Option<[u8; 32]> {
+    if s.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, o) in out.iter_mut().enumerate() {
+        *o = u8::from_str_radix(s.get(2 * i..2 * i + 2)?, 16).ok()?;
+    }
+    Some(out)
+}
+
 async fn pump(
     mut from: tokio::net::tcp::OwnedReadHalf,
     mut to: tokio::net::tcp::OwnedWriteHalf,
-    bucket: Arc<Bucket>,
+    bucket: Option<Arc<Bucket>>,
 ) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut buf = vec![0u8; 16 * 1024];
@@ -293,7 +402,9 @@ async fn pump(
             Ok(0) | Err(_) => return,
             Ok(n) => n,
         };
-        bucket.take(n).await;
+        if let Some(b) = &bucket {
+            b.take(n).await;
+        }
         if to.write_all(&buf[..n]).await.is_err() {
             return;
         }
@@ -599,6 +710,39 @@ impl ProtocolHandler for GatedBlobs {
 #[cfg(test)]
 mod gate_tests {
     use super::*;
+
+    /// La prova d'identità risponde solo con la firma dell'identità giusta, e il relay continua
+    /// a funzionare normalmente dietro il proxy.
+    #[tokio::test]
+    async fn prova_identita_del_relay() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = Arc::new(crate::relays::PowIdentity::load_or_create(dir.path(), "relay").unwrap());
+        let other = crate::relays::PowIdentity::load_or_create(dir.path(), "altro").unwrap();
+        let signer: RelaySigner = {
+            let id = id.clone();
+            Arc::new(move |m: &[u8]| id.sign(m))
+        };
+        let limits = RelayLimits {
+            signer: Some(signer),
+            ..Default::default()
+        };
+        let bind: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let (relay, url) = spawn_relay(bind, vec![], limits).await.unwrap();
+        let addr: SocketAddr = url
+            .as_str()
+            .trim_start_matches("http://")
+            .trim_end_matches('/')
+            .parse()
+            .unwrap();
+        crate::relays::check_relay(addr).await.unwrap();
+        crate::relays::check_identity(addr, &id.public())
+            .await
+            .unwrap();
+        assert!(crate::relays::check_identity(addr, &other.public())
+            .await
+            .is_err());
+        relay.shutdown().await;
+    }
 
     /// La prova di raggiungibilità (GET /ping) si vede nel contatore del relay che la riceve,
     /// non in quello di un altro relay.

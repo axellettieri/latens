@@ -303,21 +303,30 @@ impl App {
                 {
                     last_heartbeat = now;
                 }
-                self.sync_catalog().await;
+                // La nostra testa non c'è più (casella sovrascritta da qualcun altro, anche
+                // apposta): si riscrive subito invece di aspettare il segnale di vita.
+                if self.sync_catalog().await
+                    && now_secs().saturating_sub(last_heartbeat) > 120
+                    && self.publish_own_head(true).await.is_ok()
+                {
+                    last_heartbeat = now_secs();
+                }
             }
             tokio::time::sleep(SYNC_EVERY).await;
         }
     }
 
-    /// Legge le teste di tutti e copia i registri che hanno blocchi nuovi.
-    pub(super) async fn sync_catalog(self: &Arc<Self>) {
+    /// Legge le teste di tutti e copia i registri che hanno blocchi nuovi. Restituisce `true`
+    /// se la directory è stata letta tutta e la nostra testa non c'era.
+    pub(super) async fn sync_catalog(self: &Arc<Self>) -> bool {
         let Some(control) = self.control.get().cloned() else {
-            return;
+            return false;
         };
         let now = now_secs();
         let (all, failed, foreign) = heads::read_all(&control, now, 8).await;
         let seen = all.len();
         let me = self.identity.public();
+        let own_missing = failed == 0 && !all.iter().any(|h| h.publisher == me);
         // Avviso di versione nuova: almeno metà dei nodi accesi (e almeno 2) ne ha una più
         // recente della nostra.
         let mine = heads::app_version();
@@ -430,6 +439,7 @@ impl App {
         st.releases = releases;
         st.sources = sources;
         st.publishers = publishers;
+        own_missing
     }
 
     /// Scarica (via relay, come una release) un blocco e lo controlla.

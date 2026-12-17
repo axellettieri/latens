@@ -144,14 +144,16 @@ pub async fn read_directory(control: &Control) -> Result<Vec<RelayAnnounce>> {
         |d| read_announce(&keys.seal_key, d, t),
     )
     .await?;
-    let mut by_url: HashMap<String, RelayAnnounce> = HashMap::new();
+    // Uno per URL e identità: chi annuncia l'URL di un altro non nasconde il vero relay,
+    // e la prova d'identità dirà quale dei due risponde davvero.
+    let mut by_url: HashMap<(String, Bytes32), RelayAnnounce> = HashMap::new();
     for a in chain
         .into_iter()
         .flat_map(|s| s.slots.into_iter().flatten())
     {
-        let url = canonical(&a.url);
-        if by_url.get(&url).is_none_or(|old| old.created < a.created) {
-            by_url.insert(url, a);
+        let key = (canonical(&a.url), a.node);
+        if by_url.get(&key).is_none_or(|old| old.created < a.created) {
+            by_url.insert(key, a);
         }
     }
     // Al massimo un URL per famiglia (IPv4, IPv6) per identità di relay: il più recente.
@@ -326,6 +328,49 @@ pub async fn check_relay(addr: SocketAddr) -> Result<()> {
     }
 }
 
+/// Controlla che all'indirizzo risponda il relay con l'identità `node`: gli si chiede di
+/// firmare un numero casuale (`GET /latens-id?n=…`). Senza questa prova chiunque potrebbe
+/// annunciare l'URL di un altro relay come proprio.
+pub async fn check_identity(addr: SocketAddr, node: &Bytes32) -> Result<()> {
+    let nonce = crate::data::random32();
+    let hexn: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
+    let fut = async {
+        let mut s = tokio::net::TcpStream::connect(addr).await?;
+        let req = format!(
+            "GET {}{hexn} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n",
+            crate::data::RELAY_ID_PATH
+        );
+        s.write_all(req.as_bytes()).await?;
+        let mut buf = Vec::with_capacity(512);
+        let mut chunk = [0u8; 512];
+        while buf.len() < 1024 {
+            let n = s.read(&mut chunk).await?;
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        anyhow::Ok(String::from_utf8_lossy(&buf).into_owned())
+    };
+    let resp = match tokio::time::timeout(Duration::from_secs(5), fut).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => bail!("{e}"),
+        Err(_) => bail!("{}", crate::tr!("cli.relays.nessuna_risposta_entro_s")),
+    };
+    let body = resp.split("\r\n\r\n").nth(1).unwrap_or("").trim();
+    let sig: Vec<u8> = (0..body.len() / 2)
+        .filter_map(|i| u8::from_str_radix(body.get(2 * i..2 * i + 2)?, 16).ok())
+        .collect();
+    let mut msg = crate::data::RELAY_ID_DOMAIN.to_vec();
+    msg.extend_from_slice(&nonce);
+    anyhow::ensure!(
+        resp.starts_with("HTTP/1.1 200") && sig.len() == 64 && verify(node, &msg, &sig),
+        "{}",
+        crate::tr!("cli.relays.identity_mismatch")
+    );
+    Ok(())
+}
+
 /// Servizio di verifica offerto dai relay: altri nodi chiedono "prova a raggiungermi".
 /// Chi supera la verifica riceve gettoni di contributo firmati alla cieca da `issuer`.
 /// Restituisce la route da mettere nell'annuncio. Al massimo una verifica ogni 2 s.
@@ -355,7 +400,17 @@ pub async fn serve_probes(control: &Control, issuer: Arc<Issuer>) -> Result<Vec<
                         Ok(a)
                     }) {
                         Err(_) => unreachable(),
-                        Ok(addr) => match check_relay(addr).await {
+                        // La chiamata dev'essere firmata dall'identità che chiede, e all'indirizzo
+                        // deve rispondere proprio quell'identità: niente prove per URL altrui.
+                        Ok(_) if !verify(&p.node, &p.signing_bytes(), &p.signature) => {
+                            unreachable()
+                        }
+                        Ok(addr) => match async {
+                            check_relay(addr).await?;
+                            check_identity(addr, &p.node).await
+                        }
+                        .await
+                        {
                             Err(_) => unreachable(),
                             Ok(()) => {
                                 // Gettoni solo al proprietario dell'URL: la richiesta deve essere
@@ -606,12 +661,17 @@ impl RelayBook {
         let mut alive = Vec::new();
         let mut checks = tokio::task::JoinSet::new();
         let mut to_check = Vec::new();
+        let mut node_of: HashMap<String, (String, Bytes32)> = HashMap::new();
+        let mut fresh_ok: std::collections::HashSet<String> = Default::default();
         for a in &dir {
             let url = canonical(&a.url);
-            let cached = self.state.lock().unwrap().checked.get(&url).copied();
+            let key = format!("{url}|{}", crate::session::hex(&a.node));
+            node_of.insert(key.clone(), (url.clone(), a.node));
+            let cached = self.state.lock().unwrap().checked.get(&key).copied();
             match cached {
                 Some((ok, at, fails)) if at.elapsed() < recheck_after(ok, fails) => {
                     if ok {
+                        fresh_ok.insert(url.clone());
                         alive.push(url);
                     }
                 }
@@ -620,9 +680,9 @@ impl RelayBook {
                     if ok {
                         alive.push(url.clone());
                     }
-                    to_check.push(url);
+                    to_check.push(key);
                 }
-                None => to_check.push(url),
+                None => to_check.push(key),
             }
         }
         to_check.sort();
@@ -630,7 +690,10 @@ impl RelayBook {
         shuffle(&mut to_check);
         to_check.truncate(MAX_CHECKS_PER_REFRESH);
         let slots = Arc::new(tokio::sync::Semaphore::new(PARALLEL_CHECKS));
-        for url in to_check {
+        for key in to_check {
+            let Some((url, node)) = node_of.get(&key).cloned() else {
+                continue;
+            };
             {
                 let slots = slots.clone();
                 {
@@ -639,30 +702,41 @@ impl RelayBook {
                         let ok = match public_socket(&url) {
                             // Il nostro relay si controlla da localhost: dall'interno della rete
                             // di casa l'IP pubblico può non essere raggiungibile (NAT loopback).
-                            Ok(addr) => match own_local(&url) {
-                                Some(local) => check_relay(local).await.is_ok(),
-                                None => check_relay(addr).await.is_ok(),
-                            },
+                            Ok(addr) => {
+                                let target = own_local(&url).unwrap_or(addr);
+                                check_relay(target).await.is_ok()
+                                    && check_identity(target, &node).await.is_ok()
+                            }
                             Err(_) => false,
                         };
-                        (url, ok)
+                        (key, url, ok)
                     });
                 }
             }
         }
-        while let Some(Ok((url, ok))) = checks.join_next().await {
+        let mut failed = Vec::new();
+        let mut verified_now: std::collections::HashSet<String> = Default::default();
+        while let Some(Ok((key, url, ok))) = checks.join_next().await {
             let mut st = self.state.lock().unwrap();
-            let fails = match st.checked.get(&url) {
+            let fails = match st.checked.get(&key) {
                 Some((_, _, f)) if !ok => f + 1,
                 _ if !ok => 1,
                 _ => 0,
             };
-            st.checked.insert(url.clone(), (ok, Instant::now(), fails));
+            st.checked.insert(key, (ok, Instant::now(), fails));
             drop(st);
             if ok {
+                verified_now.insert(url.clone());
                 alive.push(url);
             } else {
-                alive.retain(|u| u != &url);
+                failed.push(url);
+            }
+        }
+        // Un URL è vivo se almeno un'identità ha superato la prova: chi l'ha annunciato
+        // senza esserne il proprietario fallisce, il vero relay resta.
+        for u in failed {
+            if !fresh_ok.contains(&u) && !verified_now.contains(&u) {
+                alive.retain(|a| a != &u);
             }
         }
         alive.sort();

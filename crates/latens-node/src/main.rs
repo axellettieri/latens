@@ -452,6 +452,15 @@ async fn main() -> Result<()> {
             bootstrap_server,
             net,
         } => {
+            let dir = net.data.clone();
+            let id = Arc::new(
+                tokio::task::spawn_blocking(move || PowIdentity::load_or_create(&dir, "relay"))
+                    .await??,
+            );
+            let signer: data::RelaySigner = {
+                let id = id.clone();
+                Arc::new(move |m: &[u8]| id.sign(m))
+            };
             let limits = data::RelayLimits {
                 per_client: limit_mbit.map(|m| {
                     m.max(latens_node::config::MIN_RELAY_MBIT)
@@ -460,6 +469,7 @@ async fn main() -> Result<()> {
                 total: total_mbit
                     .map(|m| m.max(latens_node::config::MIN_RELAY_MBIT) as u64 * 1_000_000 / 8),
                 load: None,
+                signer: Some(signer),
             };
             let (_server, url) = data::spawn_relay(bind, public_url.clone(), limits).await?;
             println!("{}", latens_node::tr!("cli.main.relay_attivo", url));
@@ -476,10 +486,6 @@ async fn main() -> Result<()> {
                 relays::public_socket(u)
                     .with_context(|| latens_node::tr!("cli.main.public_url_dev_essere_http", u))?;
             }
-            let dir = net.data.clone();
-            let id =
-                tokio::task::spawn_blocking(move || PowIdentity::load_or_create(&dir, "relay"))
-                    .await??;
             let net_key = latens_node::control::effective_network_key(net.network_key.as_deref());
             if bootstrap_server && (veilid_port.is_none() || net_key.is_none()) {
                 bail!(
@@ -1185,12 +1191,14 @@ async fn demo(
                 per_client: None,
                 total: Some(10_000_000 / 8),
                 load: Some(load),
+                signer: None,
             }
         } else {
             data::RelayLimits {
                 per_client: None,
                 total: relay_total_mbit.map(|m| m as u64 * 1_000_000 / 8),
                 load: None,
+                signer: None,
             }
         };
         let (s, url) = data::spawn_relay(([127, 0, 0, 1], 0).into(), vec![], limits).await?;
@@ -1354,6 +1362,7 @@ async fn demo_content(
                 per_client: None,
                 total: Some(10_000_000 / 8),
                 load: Some(load),
+                signer: None,
             }
         } else {
             data::RelayLimits::default()

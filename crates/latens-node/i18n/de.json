@@ -469,5 +469,6 @@
  "help.cmd.share-private": "Gibt eine Datei privat frei: gibt den weiterzugebenden Code aus, kündigt sie nicht an, stellt sie bis Strg+C bereit",
  "help.cmd.simulate": "Simulation mit vielen Knoten in einem Prozess: echte Relays auf 127.0.0.1, Nachrichtennetz im Speicher mit Verzögerungen, Chaos zur Halbzeit (Anbieter und Relays abgeschaltet)",
  "cli.session.offer_too_big": "Angebot abgelehnt: angegebene Größe zu groß ({0} Byte)",
- "cli.relays.probe_negative": "von dort nicht erreichbar"
+ "cli.relays.probe_negative": "von dort nicht erreichbar",
+ "cli.relays.identity_mismatch": "unter der Adresse antwortet ein Relay mit einer anderen Identität"
 }

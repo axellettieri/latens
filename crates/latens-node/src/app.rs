@@ -466,7 +466,7 @@ impl App {
             match tokio::task::spawn_blocking(move || PowIdentity::load_or_create(&dir, "relay"))
                 .await
             {
-                Ok(Ok(id)) => id,
+                Ok(Ok(id)) => Arc::new(id),
                 Ok(Err(e)) => {
                     return self.set_relay(
                         false,
@@ -516,7 +516,11 @@ impl App {
             };
 
             // Relay integrato in ascolto con l'URL attuale (riparte se l'IP è cambiato).
-            if let Err(e) = self.ensure_relay(port, limit, total, &url).await {
+            let signer: data::RelaySigner = {
+                let id = relay_id.clone();
+                Arc::new(move |m: &[u8]| id.sign(m))
+            };
+            if let Err(e) = self.ensure_relay(port, limit, total, &url, signer).await {
                 self.set_relay(
                     false,
                     None,
@@ -647,6 +651,7 @@ impl App {
         limit_mbit: u32,
         total_mbit: Option<u32>,
         url: &str,
+        signer: data::RelaySigner,
     ) -> Result<()> {
         let same = self
             .relay_server
@@ -662,6 +667,7 @@ impl App {
             per_client: (limit_mbit > 0).then(|| limit_mbit.saturating_mul(1_000_000 / 8)),
             total: total_mbit.map(|m| m as u64 * 1_000_000 / 8),
             load: None,
+            signer: Some(signer),
         };
         let (server, _) =
             data::spawn_relay(([0, 0, 0, 0], port).into(), vec![url.to_string()], limits).await?;

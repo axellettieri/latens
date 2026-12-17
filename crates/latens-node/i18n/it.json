@@ -469,5 +469,6 @@
  "help.cmd.share-private": "Condivide un file in privato: stampa il codice da passare, non lo annuncia, lo serve fino a Ctrl+C",
  "help.cmd.simulate": "Simulazione con molti nodi in un processo: relay veri su 127.0.0.1, rete dei messaggi in memoria con ritardi, caos a metà prova (fornitori e relay spenti)",
  "cli.session.offer_too_big": "offerta rifiutata: dimensione dichiarata troppo grande ({0} byte)",
- "cli.relays.probe_negative": "non raggiungibile da lì"
+ "cli.relays.probe_negative": "non raggiungibile da lì",
+ "cli.relays.identity_mismatch": "all'indirizzo risponde un relay con un'altra identità"
 }
