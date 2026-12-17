@@ -1,0 +1,539 @@
+#!/usr/bin/env python3
+"""Banco di prova: molti nodi Latens veri su una sola macchina Linux, per misurare il
+traffico di Veilid e di Latens al crescere della rete.
+
+Ogni nodo vive in un suo namespace di rete con un indirizzo proprio (198.18.0.0/15, il blocco
+riservato ai test di prestazioni: sembra pubblico ai nodi, ma non esce dalla macchina), è
+collegato a un bridge comune con ritardi, perdite e banda simulati (tc netem) e forma con gli
+altri una rete Veilid privata con una chiave nuova a ogni prova: nessun contatto con la rete
+Latens vera. Il traffico di ogni nodo si legge dai contatori della sua interfaccia, quindi
+conta tutto quello che il nodo manda e riceve.
+
+Va eseguito come root su una VM dedicata (servono `ip`, `tc`, `curl`):
+
+  sudo python3 testbed.py run --bin ./latens --nodes 50 --hours 2 --out risultati/n50
+  sudo python3 testbed.py run --bin ./latens --nodes 50 --mode veilid --hours 2 --out risultati/v50
+  sudo python3 testbed.py sweep --bin ./latens --sizes 7,20,50,100,200 --hours 2 --out risultati
+  sudo python3 testbed.py clean
+
+Modi:
+  app     nodi Latens completi (`latens app --headless`), con file condivisi, ricerche e download
+  veilid  nodi Veilid senza carico Latens (`latens bootstrap`): il costo di Veilid da solo
+"""
+
+import argparse
+import json
+import math
+import os
+import random
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+
+BRIDGE = "ltbr0"
+NET_PREFIX = "198.18."            # nodi: 198.18.a.b, bridge: 198.19.255.254/15
+BRIDGE_IP = "198.19.255.254"
+PREFIX_LEN = 15
+WORDS = ("alpine debian ubuntu fedora arch gentoo linux kernel manuale guida concerto "
+         "documentario lezione podcast album demo archivio foto mappa dataset corso tesi "
+         "ricetta romanzo saggio rivista fumetto video audio raccolta progetto").split()
+# Classi di connessione come nel modello: (quota, download Mbit/s, upload Mbit/s, ritardo ms).
+NETEM = True
+LINKS = [(0.35, 500, 200, 8), (0.30, 80, 20, 18), (0.15, 150, 30, 30), (0.15, 60, 15, 45), (0.05, 1000, 1000, 4)]
+
+
+def sh(cmd, check=True, quiet=False):
+    r = subprocess.run(cmd, shell=True, capture_output=True, text=True)
+    if check and r.returncode != 0:
+        raise RuntimeError(f"{cmd}\n{r.stderr.strip()}")
+    if not quiet and r.returncode != 0:
+        print(f"  (ignorato) {cmd}: {r.stderr.strip()[:200]}")
+    return r.stdout
+
+
+def node_ip(i):
+    return f"{NET_PREFIX}{i // 250}.{i % 250 + 2}"
+
+
+def ns(i):
+    return f"lt{i}"
+
+
+def require_root():
+    if os.geteuid() != 0:
+        sys.exit("serve root (namespace di rete, bridge e tc)")
+    for tool in ("ip", "tc", "curl"):
+        if not shutil.which(tool):
+            sys.exit(f"manca il comando {tool}")
+
+
+# ----------------------------------------------------------------------------- rete
+def setup_bridge():
+    if os.path.exists(f"/sys/class/net/{BRIDGE}"):
+        return
+    sh(f"ip link add {BRIDGE} type bridge")
+    sh(f"ip addr add {BRIDGE_IP}/{PREFIX_LEN} dev {BRIDGE}")
+    sh(f"ip link set {BRIDGE} up")
+    # Il bridge non inoltra fuori: nessuna regola NAT, e i namespace non hanno un gateway.
+    for f in ("/proc/sys/net/bridge/bridge-nf-call-iptables",):
+        if os.path.exists(f):
+            with open(f, "w") as fh:
+                fh.write("0")
+
+
+def add_node_net(i, link, loss):
+    n, h, c = ns(i), f"lt{i}h", f"lt{i}n"
+    sh(f"ip netns add {n}")
+    sh(f"ip link add {h} type veth peer name {c}")
+    sh(f"ip link set {c} netns {n}")
+    sh(f"ip link set {h} master {BRIDGE} up")
+    sh(f"ip netns exec {n} ip addr add {node_ip(i)}/{PREFIX_LEN} dev {c}")
+    sh(f"ip netns exec {n} ip link set {c} up")
+    sh(f"ip netns exec {n} ip link set lo up")
+    if not NETEM:
+        return
+    _, down, up, delay = link
+    # Lato bridge: quello che il nodo riceve (download). Lato nodo: quello che manda (upload).
+    jitter = max(1, delay // 4)
+    sh(f"tc qdisc add dev {h} root netem delay {delay}ms {jitter}ms loss {loss}% rate {down}mbit limit 10000")
+    sh(f"ip netns exec {n} tc qdisc add dev {c} root netem delay {delay}ms {jitter}ms loss {loss}% rate {up}mbit limit 10000")
+
+
+def clean():
+    for line in sh("ip netns list", check=False, quiet=True).splitlines():
+        name = line.split()[0] if line.strip() else ""
+        if re.fullmatch(r"lt\d+", name):
+            pids = sh(f"ip netns pids {name}", check=False, quiet=True).split()
+            for p in pids:
+                try:
+                    os.kill(int(p), signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            sh(f"ip netns del {name}", check=False, quiet=True)
+    if os.path.exists(f"/sys/class/net/{BRIDGE}"):
+        sh(f"ip link del {BRIDGE}", check=False, quiet=True)
+    print("pulito: namespace lt*, bridge e processi dei nodi")
+
+
+# ----------------------------------------------------------------------------- nodi
+class Node:
+    def __init__(self, i, role, data, link):
+        self.i, self.role, self.data, self.link = i, role, data, link
+        self.proc = None
+        self.log = None
+        self.token = None
+        self.started = None
+
+    @property
+    def iface(self):
+        return f"lt{self.i}h"
+
+    def counters(self):
+        base = f"/sys/class/net/{self.iface}/statistics/"
+        try:
+            # Sul lato bridge: rx = quello che il nodo ha mandato, tx = quello che ha ricevuto.
+            sent = int(open(base + "rx_bytes").read())
+            recv = int(open(base + "tx_bytes").read())
+            return sent, recv
+        except OSError:
+            return 0, 0
+
+    def proc_stats(self):
+        if not self.proc or self.proc.poll() is not None:
+            return 0, 0.0
+        try:
+            rss = 0
+            for line in open(f"/proc/{self.proc.pid}/status"):
+                if line.startswith("VmRSS:"):
+                    rss = int(line.split()[1])
+            f = open(f"/proc/{self.proc.pid}/stat").read().rsplit(")", 1)[1].split()
+            cpu = (int(f[11]) + int(f[12])) / os.sysconf("SC_CLK_TCK")
+            return rss, cpu
+        except OSError:
+            return 0, 0.0
+
+    def start(self, binary, argv, env):
+        os.makedirs(self.data, exist_ok=True)
+        self.log = open(os.path.join(self.data, "nodo.log"), "a")
+        self.proc = subprocess.Popen(
+            ["ip", "netns", "exec", ns(self.i), binary] + argv,
+            stdout=self.log, stderr=subprocess.STDOUT, env=env, cwd=self.data,
+            start_new_session=True)
+        self.started = time.time()
+
+    def stop(self, timeout=20):
+        if self.proc and self.proc.poll() is None:
+            self.proc.send_signal(signal.SIGTERM)
+            try:
+                self.proc.wait(timeout)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+        self.proc = None
+        self.token = None
+
+    def alive(self):
+        return self.proc is not None and self.proc.poll() is None
+
+    def api(self, path, method="GET", body=None, timeout=8):
+        """Chiamata all'interfaccia web del nodo (ascolta su 127.0.0.1 nel suo namespace)."""
+        if not self.token:
+            try:
+                url = open(os.path.join(self.data, "interfaccia.txt")).read().strip()
+            except OSError:
+                return None
+            m = re.match(r"http://127\.0\.0\.1:(\d+)/#t=([0-9a-f]{64})", url)
+            if not m:
+                return None
+            self.port, self.token = m.group(1), m.group(2)
+        cmd = ["ip", "netns", "exec", ns(self.i), "curl", "-s", "-m", str(timeout),
+               "-X", method, "-H", f"x-latens-token: {self.token}", "-H", "content-type: application/json"]
+        if body is not None:
+            cmd += ["--data", json.dumps(body)]
+        cmd.append(f"http://127.0.0.1:{self.port}/api{path}")
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout + 5)
+        except subprocess.TimeoutExpired:
+            return None
+        if r.returncode != 0 or not r.stdout:
+            return None
+        try:
+            return json.loads(r.stdout)
+        except json.JSONDecodeError:
+            return None
+
+
+def make_files(folder, n, rng):
+    os.makedirs(folder, exist_ok=True)
+    for k in range(n):
+        name = "-".join(rng.sample(WORDS, 3)) + f"-{rng.randrange(10**6)}.bin"
+        with open(os.path.join(folder, name), "wb") as f:
+            f.write(os.urandom(rng.randint(2048, 65536)))
+
+
+def start_bootstraps(args, key, root, rng):
+    """Avvia i nodi di bootstrap e ne raccoglie i record."""
+    boots, records = [], []
+    for i in range(args.bootstraps):
+        n = Node(i, "bootstrap", os.path.join(root, f"nodo{i:04d}"), LINKS[-1])
+        add_node_net(i, LINKS[-1], 0)
+        n.start(args.bin, ["bootstrap", "--network-key", key, "--public-host", node_ip(i),
+                           "--veilid-port", "5150", "--data", n.data], env_for())
+        boots.append(n)
+    deadline = time.time() + 120
+    while time.time() < deadline and len(records) < len(boots):
+        records = []
+        for n in boots:
+            try:
+                txt = open(os.path.join(n.data, "nodo.log")).read()
+            except OSError:
+                txt = ""
+            m = re.search(r"bootstrap record: (\S+)", txt)
+            if m:
+                records.append(m.group(1))
+        time.sleep(1)
+    if len(records) < len(boots):
+        raise RuntimeError("i bootstrap non hanno stampato il loro record entro 2 minuti (vedi nodo*.log)")
+    return boots, records
+
+
+def env_for():
+    env = dict(os.environ)
+    env["LATENS_LANG"] = "en"
+    env["RUST_LOG"] = env.get("RUST_LOG", "warn")
+    return env
+
+
+def write_app_config(n, key, records, files):
+    cfg = {
+        "network_key": key,
+        "bootstrap_records": records,
+        "veilid_port": 5150,
+        "relay_port": 3340,
+        "gui_port": 8080,
+        "download_folder": os.path.join(n.data, "scaricati"),
+        "shared_folders": [os.path.join(n.data, "condivisi")] if files else [],
+        "sample_network": False,
+        "max_uploads": 4,
+    }
+    os.makedirs(n.data, exist_ok=True)
+    with open(os.path.join(n.data, "config.json"), "w") as f:
+        json.dump(cfg, f, indent=1)
+
+
+# ----------------------------------------------------------------------------- prova
+def run(args):
+    global NETEM
+    require_root()
+    NETEM = not args.no_netem
+    rng = random.Random(args.seed)
+    clean()
+    setup_bridge()
+    key = f"latens-testbed-{rng.randrange(16**12):012x}"
+    root = os.path.abspath(args.out)
+    if os.path.exists(root) and os.listdir(root) and not args.force:
+        sys.exit(f"{root} non è vuota (usa --force)")
+    os.makedirs(root, exist_ok=True)
+    meta = {"args": vars(args), "network_key": key, "inizio": time.time()}
+
+    print(f"bootstrap: {args.bootstraps}")
+    boots, records = start_bootstraps(args, key, root, rng)
+    meta["bootstrap_records"] = records
+    nodes = list(boots)
+    weights = [l[0] for l in LINKS]
+    print(f"nodi: {args.nodes} in modo {args.mode}")
+    for k in range(args.nodes):
+        i = args.bootstraps + k
+        link = rng.choices(LINKS, weights)[0]
+        add_node_net(i, link, args.loss)
+        role = "condivide" if rng.random() < args.share_frac else "passivo"
+        n = Node(i, role, os.path.join(root, f"nodo{i:04d}"), link)
+        if args.mode == "app":
+            files = 0
+            if role == "condivide":
+                files = max(1, int(math.exp(math.log(args.files_median) + 1.0 * rng.gauss(0, 1))))
+                files = min(files, 400)
+                make_files(os.path.join(n.data, "condivisi"), files, rng)
+            write_app_config(n, key, records, files)
+            n.start(args.bin, ["app", "--headless", "--data", n.data], env_for())
+        else:
+            n.start(args.bin, ["bootstrap", "--network-key", key, "--public-host", node_ip(i),
+                               "--veilid-port", "5150", "--data", n.data]
+                    + sum((["--bootstrap-record", r] for r in records), []), env_for())
+        nodes.append(n)
+        time.sleep(args.stagger)
+    with open(os.path.join(root, "meta.json"), "w") as f:
+        json.dump(meta, f, indent=1)
+
+    traffic = open(os.path.join(root, "traffico.csv"), "a")
+    traffic.write("t,nodo,ruolo,acceso,inviati,ricevuti,rss_kb,cpu_s\n")
+    status = open(os.path.join(root, "stato.csv"), "a")
+    status.write("t,nodo,teste_viste,registri_copiati,release_disponibili,veilid_giu_bps,veilid_su_bps,pari\n")
+    events = open(os.path.join(root, "eventi.csv"), "a")
+    events.write("t,nodo,evento,dettaglio\n")
+
+    t0 = time.time()
+    end = t0 + args.hours * 3600
+    next_sample = t0
+    next_status = t0 + 60
+    churn = {}
+    if args.churn:
+        for n in nodes[args.bootstraps:]:
+            churn[n.i] = t0 + rng.weibullvariate(args.session_h * 3600, 0.55)
+    stop = {"now": False}
+    signal.signal(signal.SIGINT, lambda *_: stop.update(now=True))
+    signal.signal(signal.SIGTERM, lambda *_: stop.update(now=True))
+    print(f"misura per {args.hours} ore (Ctrl+C per fermare prima)")
+    try:
+        while time.time() < end and not stop["now"]:
+            now = time.time()
+            if now >= next_sample:
+                for n in nodes:
+                    s, r = n.counters()
+                    rss, cpu = n.proc_stats()
+                    traffic.write(f"{now - t0:.0f},{n.i},{n.role},{int(n.alive())},{s},{r},{rss},{cpu:.1f}\n")
+                traffic.flush()
+                next_sample = now + args.sample
+            if now >= next_status and args.mode == "app":
+                for n in nodes[args.bootstraps:]:
+                    if not n.alive():
+                        continue
+                    st = n.api("/status")
+                    if not st:
+                        continue
+                    c = st.get("catalog", {}) or {}
+                    v = st.get("veilid_traffic") or {}
+                    status.write(f"{now - t0:.0f},{n.i},{c.get('heads_seen', '')},{c.get('feeds_copied_total', '')},"
+                                 f"{c.get('available_releases', '')},{v.get('bps_down', '')},{v.get('bps_up', '')},{v.get('peers', '')}\n")
+                status.flush()
+                next_status = now + args.status_every
+            # Ricerche e download: ogni nodo acceso, in media downloads_per_hour all'ora.
+            if args.mode == "app" and args.downloads_per_hour > 0:
+                p = args.downloads_per_hour * args.tick / 3600
+                for n in nodes[args.bootstraps:]:
+                    if n.alive() and rng.random() < p:
+                        hits = n.api("/search?q=" + rng.choice(WORDS))
+                        hits = (hits or {}).get("hits", []) if isinstance(hits, dict) else (hits or [])
+                        if hits:
+                            h = rng.choice(hits)
+                            n.api("/downloads", "POST", {"hash": h["hash"], "name": h["name"], "kind": h.get("kind", "file")})
+                            events.write(f"{now - t0:.0f},{n.i},download,{h['hash'][:16]}\n")
+            # Andirivieni.
+            if args.churn:
+                for n in nodes[args.bootstraps:]:
+                    if now >= churn[n.i]:
+                        if n.alive():
+                            n.stop()
+                            churn[n.i] = now + rng.lognormvariate(math.log(args.offline_h * 3600), 1.0)
+                            events.write(f"{now - t0:.0f},{n.i},spento,\n")
+                        else:
+                            argv = (["app", "--headless", "--data", n.data] if args.mode == "app" else
+                                    ["bootstrap", "--network-key", key, "--public-host", node_ip(n.i),
+                                     "--veilid-port", "5150", "--data", n.data]
+                                    + sum((["--bootstrap-record", r] for r in records), []))
+                            n.start(args.bin, argv, env_for())
+                            churn[n.i] = now + rng.weibullvariate(args.session_h * 3600, 0.55)
+                            events.write(f"{now - t0:.0f},{n.i},acceso,\n")
+                events.flush()
+            time.sleep(args.tick)
+    finally:
+        print("fermo i nodi")
+        for n in nodes:
+            n.stop(timeout=5)
+        traffic.close()
+        status.close()
+        events.close()
+        meta["fine"] = time.time()
+        with open(os.path.join(root, "meta.json"), "w") as f:
+            json.dump(meta, f, indent=1)
+        if not args.keep:
+            clean()
+    summarize(root)
+
+
+def summarize(root):
+    """Byte al giorno per nodo (dal primo al penultimo campione, esclusi i primi 15 minuti
+    di avvio) e memoria, per ruolo. Scrive riassunto.json."""
+    rows = []
+    with open(os.path.join(root, "traffico.csv")) as f:
+        next(f)
+        for line in f:
+            t, i, role, on, s, r, rss, cpu = line.strip().split(",")
+            rows.append((float(t), int(i), role, int(on), int(s), int(r), int(rss), float(cpu)))
+    if not rows:
+        return
+    warm = 900
+    by = {}
+    for t, i, role, on, s, r, rss, cpu in rows:
+        if t < warm:
+            continue
+        d = by.setdefault(i, {"ruolo": role, "t": [], "s": [], "r": [], "rss": []})
+        d["t"].append(t)
+        d["s"].append(s)
+        d["r"].append(r)
+        d["rss"].append(rss)
+    out = {"per_ruolo": {}, "nodi": len(by)}
+    roles = {}
+    for i, d in by.items():
+        if len(d["t"]) < 2 or d["t"][-1] - d["t"][0] < 600:
+            continue
+        dt = d["t"][-1] - d["t"][0]
+        day = 86400 / dt
+        roles.setdefault(d["ruolo"], []).append(((d["s"][-1] - d["s"][0]) * day,
+                                                 (d["r"][-1] - d["r"][0]) * day,
+                                                 max(d["rss"])))
+    for role, vals in roles.items():
+        vals.sort(key=lambda v: v[0] + v[1])
+        tot = [v[0] + v[1] for v in vals]
+        out["per_ruolo"][role] = {
+            "nodi": len(vals),
+            "mb_giorno_mediana": tot[len(tot) // 2] / 1e6,
+            "mb_giorno_p95": tot[min(len(tot) - 1, int(len(tot) * 0.95))] / 1e6,
+            "mb_giorno_max": tot[-1] / 1e6,
+            "inviati_mb_giorno_mediana": sorted(v[0] for v in vals)[len(vals) // 2] / 1e6,
+            "rss_mb_max": max(v[2] for v in vals) / 1024,
+        }
+    with open(os.path.join(root, "riassunto.json"), "w") as f:
+        json.dump(out, f, indent=1)
+    print(json.dumps(out, indent=1))
+
+
+def check():
+    """Controlla che la macchina permetta la prova: namespace, bridge, netem, collegamento TCP
+    e UDP tra due namespace."""
+    require_root()
+    clean()
+    setup_bridge()
+    ok = True
+    try:
+        for i in (0, 1):
+            add_node_net(i, LINKS[1], 0)
+        srv = subprocess.Popen(["ip", "netns", "exec", ns(0), sys.executable, "-c",
+                                "import socket;s=socket.socket();s.bind(('0.0.0.0',5150));s.listen(1);"
+                                "u=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);u.bind(('0.0.0.0',5150));"
+                                "c,_=s.accept();c.send(b'ok');d,a=u.recvfrom(10);u.sendto(d,a)"])
+        time.sleep(1)
+        probe = ("import socket;s=socket.create_connection(('%s',5150),3);print('tcp',s.recv(2).decode());"
+                 "u=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);u.settimeout(3);u.sendto(b'ok',('%s',5150));"
+                 "print('udp',u.recvfrom(10)[0].decode())") % (node_ip(0), node_ip(0))
+        r = subprocess.run(["ip", "netns", "exec", ns(1), sys.executable, "-c", probe],
+                           capture_output=True, text=True, timeout=15)
+        print(r.stdout.strip() or r.stderr.strip())
+        ok = "tcp ok" in r.stdout and "udp ok" in r.stdout
+        srv.kill()
+    except Exception as e:
+        print(f"errore: {e}")
+        ok = False
+    finally:
+        clean()
+    print("macchina pronta per il banco di prova" if ok else "PROBLEMA: i namespace non si parlano (vedi sopra)")
+    return ok
+
+
+def sweep(args):
+    for n in [int(x) for x in args.sizes.split(",")]:
+        for mode in args.modes.split(","):
+            sub = argparse.Namespace(**vars(args))
+            sub.nodes, sub.mode = n, mode
+            sub.out = os.path.join(args.out, f"{mode}_{n:04d}")
+            sub.force = True
+            print(f"=== {mode}, {n} nodi ===")
+            run(sub)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    def common(p):
+        p.add_argument("--bin", required=True, help="binario latens (Linux statico della release)")
+        p.add_argument("--mode", default="app", choices=["app", "veilid"])
+        p.add_argument("--bootstraps", type=int, default=3)
+        p.add_argument("--hours", type=float, default=2.0)
+        p.add_argument("--share-frac", type=float, default=0.3)
+        p.add_argument("--files-median", type=float, default=20)
+        p.add_argument("--downloads-per-hour", type=float, default=0.5)
+        p.add_argument("--loss", type=float, default=0.2, help="perdita dei pacchetti in %%")
+        p.add_argument("--churn", action="store_true", help="accende e spegne i nodi come nel modello")
+        p.add_argument("--session-h", type=float, default=1.0)
+        p.add_argument("--offline-h", type=float, default=1.0)
+        p.add_argument("--stagger", type=float, default=0.5, help="secondi tra un avvio e l'altro")
+        p.add_argument("--sample", type=float, default=60, help="secondi tra due letture dei contatori")
+        p.add_argument("--status-every", type=float, default=300)
+        p.add_argument("--tick", type=float, default=5)
+        p.add_argument("--seed", type=int, default=1)
+        p.add_argument("--keep", action="store_true", help="non pulire la rete alla fine")
+        p.add_argument("--no-netem", action="store_true", help="niente ritardi e banda simulati (solo per prove veloci)")
+        p.add_argument("--force", action="store_true")
+
+    p = sub.add_parser("run")
+    common(p)
+    p.add_argument("--nodes", type=int, default=20)
+    p.add_argument("--out", required=True)
+    p = sub.add_parser("sweep")
+    common(p)
+    p.add_argument("--sizes", default="7,20,50,100,200")
+    p.add_argument("--modes", default="veilid,app")
+    p.add_argument("--out", required=True)
+    sub.add_parser("clean")
+    sub.add_parser("check")
+    p = sub.add_parser("summary")
+    p.add_argument("dir")
+    a = ap.parse_args()
+    if a.cmd == "clean":
+        require_root()
+        clean()
+    elif a.cmd == "check":
+        sys.exit(0 if check() else 1)
+    elif a.cmd == "summary":
+        summarize(a.dir)
+    elif a.cmd == "run":
+        run(a)
+    else:
+        sweep(a)
+
+
+if __name__ == "__main__":
+    main()
