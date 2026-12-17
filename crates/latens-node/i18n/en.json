@@ -472,5 +472,10 @@
  "cli.relays.probe_negative": "not reachable from there",
  "cli.relays.identity_mismatch": "the address is answered by a relay with a different identity",
  "cli.web.token_rotated": "an interface opening code was used by someone else: token changed, open the interface again",
- "cli.app.sha_mismatch": "the file's SHA-256 is not the one declared by whoever shares it: file discarded and source reported"
+ "cli.app.sha_mismatch": "the file's SHA-256 is not the one declared by whoever shares it: file discarded and source reported",
+ "gui.low_disk": "Less than 1 GB free on the data folder's disk: the catalog and new downloads are paused until you free some space.",
+ "gui.catalog_full": "The catalog takes {0} out of at most {1} (25% of the available space): the most redundant registers make room for new ones.",
+ "cli.app.not_enough_space": "not enough space on {0}: at least 1 GB must stay free besides the file",
+ "gui.search.stop": "Stop",
+ "gui.search.stopped": "Search stopped."
 }

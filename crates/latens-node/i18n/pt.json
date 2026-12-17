@@ -472,5 +472,10 @@
  "cli.relays.probe_negative": "inacessível a partir daí",
  "cli.relays.identity_mismatch": "no endereço responde um relay com outra identidade",
  "cli.web.token_rotated": "um código de abertura da interface foi usado por outra pessoa: token alterado, volta a abrir a interface",
- "cli.app.sha_mismatch": "o SHA-256 do ficheiro não é o declarado por quem o partilha: ficheiro descartado e fonte assinalada"
+ "cli.app.sha_mismatch": "o SHA-256 do ficheiro não é o declarado por quem o partilha: ficheiro descartado e fonte assinalada",
+ "gui.low_disk": "Menos de 1 GB livre no disco da pasta de dados: o catálogo e os novos downloads ficam parados até libertares espaço.",
+ "gui.catalog_full": "O catálogo ocupa {0} de um máximo de {1} (25% do espaço disponível): os registos mais redundantes dão lugar aos novos.",
+ "cli.app.not_enough_space": "espaço insuficiente em {0}: deve ficar pelo menos 1 GB livre além do ficheiro",
+ "gui.search.stop": "Parar",
+ "gui.search.stopped": "Pesquisa interrompida."
 }

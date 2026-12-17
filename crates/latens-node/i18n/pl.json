@@ -472,5 +472,10 @@
  "cli.relays.probe_negative": "nieosiągalny stamtąd",
  "cli.relays.identity_mismatch": "pod tym adresem odpowiada przekaźnik o innej tożsamości",
  "cli.web.token_rotated": "ktoś inny użył kodu otwarcia interfejsu: token zmieniony, otwórz interfejs ponownie",
- "cli.app.sha_mismatch": "SHA-256 pliku nie zgadza się z deklaracją udostępniającego: plik odrzucony, źródło zgłoszone"
+ "cli.app.sha_mismatch": "SHA-256 pliku nie zgadza się z deklaracją udostępniającego: plik odrzucony, źródło zgłoszone",
+ "gui.low_disk": "Mniej niż 1 GB wolnego miejsca na dysku folderu danych: katalog i nowe pobierania są wstrzymane, dopóki nie zwolnisz miejsca.",
+ "gui.catalog_full": "Katalog zajmuje {0} z maksymalnie {1} (25% dostępnego miejsca): najbardziej zbędne rejestry ustępują miejsca nowym.",
+ "cli.app.not_enough_space": "za mało miejsca na {0}: poza plikiem musi zostać co najmniej 1 GB wolnego",
+ "gui.search.stop": "Przerwij",
+ "gui.search.stopped": "Wyszukiwanie przerwane."
 }

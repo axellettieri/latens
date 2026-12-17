@@ -472,5 +472,10 @@
  "cli.relays.probe_negative": "non raggiungibile da lì",
  "cli.relays.identity_mismatch": "all'indirizzo risponde un relay con un'altra identità",
  "cli.web.token_rotated": "un codice di apertura dell'interfaccia è stato usato da qualcun altro: token cambiato, riapri l'interfaccia",
- "cli.app.sha_mismatch": "lo SHA-256 del file non è quello dichiarato da chi lo condivide: file scartato e fonte segnalata"
+ "cli.app.sha_mismatch": "lo SHA-256 del file non è quello dichiarato da chi lo condivide: file scartato e fonte segnalata",
+ "gui.low_disk": "Meno di 1 GB libero sul disco della cartella dati: catalogo e download nuovi sono fermi finché non liberi spazio.",
+ "gui.catalog_full": "Il catalogo occupa {0} su un massimo di {1} (25% dello spazio disponibile): i registri più ridondanti lasciano posto ai nuovi.",
+ "cli.app.not_enough_space": "spazio insufficiente su {0}: serve almeno 1 GB libero oltre al file",
+ "gui.search.stop": "Interrompi",
+ "gui.search.stopped": "Ricerca interrotta."
 }

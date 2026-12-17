@@ -89,6 +89,7 @@ pub async fn serve(app: Arc<App>) -> Result<String> {
     let api = Router::new()
         .route("/status", get(status))
         .route("/search", get(search))
+        .route("/search/cancel", post(cancel_search))
         .route("/downloads", get(downloads).post(add_download))
         .route("/downloads/remove", post(remove_download))
         .route("/downloads/retry", post(retry_download))
@@ -444,11 +445,34 @@ struct HitView {
     sha256: Option<String>,
 }
 
+/// Una ricerca è in corso (solo allora `cancel` interrompe il database: l'interruzione
+/// fermerebbe qualsiasi istruzione in corso sulla stessa connessione).
+static SEARCHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+async fn cancel_search(State(ctx): State<Ctx>) -> StatusCode {
+    if SEARCHING.load(std::sync::atomic::Ordering::SeqCst) {
+        ctx.app.catalog_interrupt.interrupt();
+    }
+    StatusCode::NO_CONTENT
+}
+
 async fn search(
     State(ctx): State<Ctx>,
     Query(q): Query<SearchQuery>,
 ) -> Result<Json<Vec<HitView>>, (StatusCode, String)> {
-    let hits = ctx.app.search(&q.q).map_err(err)?;
+    // Fuori dai thread del server web (la ricerca può durare), interrompibile da
+    // `/search/cancel`.
+    let app = ctx.app.clone();
+    let query = q.q.clone();
+    let hits = tokio::task::spawn_blocking(move || {
+        SEARCHING.store(true, std::sync::atomic::Ordering::SeqCst);
+        let r = app.search(&query);
+        SEARCHING.store(false, std::sync::atomic::Ordering::SeqCst);
+        r
+    })
+    .await
+    .map_err(err)?
+    .map_err(err)?;
     Ok(Json(
         hits.into_iter()
             .map(|(h, verdict)| HitView {

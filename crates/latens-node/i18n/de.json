@@ -472,5 +472,10 @@
  "cli.relays.probe_negative": "von dort nicht erreichbar",
  "cli.relays.identity_mismatch": "unter der Adresse antwortet ein Relay mit einer anderen Identität",
  "cli.web.token_rotated": "ein Öffnungscode der Oberfläche wurde von jemand anderem benutzt: Token geändert, öffne die Oberfläche erneut",
- "cli.app.sha_mismatch": "der SHA-256 der Datei ist nicht der vom Anbieter angegebene: Datei verworfen und Quelle gemeldet"
+ "cli.app.sha_mismatch": "der SHA-256 der Datei ist nicht der vom Anbieter angegebene: Datei verworfen und Quelle gemeldet",
+ "gui.low_disk": "Weniger als 1 GB frei auf dem Datenträger des Datenordners: Katalog und neue Downloads pausieren, bis du Platz schaffst.",
+ "gui.catalog_full": "Der Katalog belegt {0} von höchstens {1} (25 % des verfügbaren Platzes): die redundantesten Register machen Platz für neue.",
+ "cli.app.not_enough_space": "nicht genug Platz auf {0}: neben der Datei muss mindestens 1 GB frei bleiben",
+ "gui.search.stop": "Abbrechen",
+ "gui.search.stopped": "Suche abgebrochen."
 }

@@ -323,6 +323,8 @@ pub struct App {
     scan_lock: tokio::sync::Mutex<()>,
     /// Catalogo locale replicato (fase 10).
     pub catalog_db: Mutex<crate::catalog_db::CatalogDb>,
+    /// Per fermare una ricerca in corso (pulsante Interrompi) senza aspettare il database.
+    pub catalog_interrupt: rusqlite::InterruptHandle,
     /// Il nostro registro nel catalogo locale.
     feed: Mutex<feed_sync::LocalFeed>,
     /// Nomi scelti a mano e proposte ignorate (riquadro "Release da rivedere").
@@ -348,6 +350,10 @@ impl App {
         let issuer = Issuer::new(&data_dir);
         let slots = UploadSlots::new(config.max_uploads);
         crate::data::apply_transfer_limits(config.upload_limit_mbit, config.download_limit_mbit);
+        let catalog_db = crate::catalog_db::CatalogDb::open(
+            &data_dir_for_private.join(feed_sync::CATALOG_DB_FILE),
+        )?;
+        let catalog_interrupt = catalog_db.interrupt_handle();
         let app = Arc::new(App {
             data_dir,
             config: Mutex::new(config),
@@ -378,9 +384,8 @@ impl App {
             announced_dirty: Default::default(),
             started_at: std::time::Instant::now(),
             quit: tokio::sync::Notify::new(),
-            catalog_db: Mutex::new(crate::catalog_db::CatalogDb::open(
-                &data_dir_for_private.join(feed_sync::CATALOG_DB_FILE),
-            )?),
+            catalog_db: Mutex::new(catalog_db),
+            catalog_interrupt,
             feed: Mutex::new(feed_sync::LocalFeed::load(&data_dir_for_private)),
             review: Mutex::new(review::ReviewState::load(&data_dir_for_private)),
             catalog_status: Mutex::new(Default::default()),
@@ -1490,6 +1495,19 @@ impl App {
                 "{}",
                 crate::tr!("cli.app.nessun_relay_noto_aggiungine_uno")
             );
+            // Spazio: il file passa dallo store (cartella dati) e poi va copiato nella
+            // cartella dei download; su entrambi deve restare almeno il minimo libero.
+            let need = opts.expected_size.unwrap_or(0);
+            let min = crate::config::MIN_FREE_BYTES;
+            for place in [self.data_dir.as_path(), folder.as_path()] {
+                if let Some(free) = crate::config::free_space(place) {
+                    anyhow::ensure!(
+                        free >= need.saturating_add(min),
+                        "{}",
+                        crate::tr!("cli.app.not_enough_space", place.display())
+                    );
+                }
+            }
             let me = self.clone();
             let watcher = tokio::spawn(async move {
                 // Passa a "scarica" appena arriva la prima fonte.

@@ -79,7 +79,8 @@ label.check { display: flex; gap: .5em; align-items: baseline; } label.check inp
     <div class="panel">
       <form id="search-form" class="row">
         <input type="text" id="q" data-i18n-ph="gui.search.placeholder" autofocus>
-        <button class="main" type="submit" data-i18n="gui.search.button"></button>
+        <button class="main" type="submit" id="search-go" data-i18n="gui.search.button" disabled></button>
+        <button class="main" type="button" id="search-stop" data-i18n="gui.search.stop" hidden></button>
         <button class="small" type="button" id="search-clear" data-i18n-title="gui.search.clear">✕</button>
       </form>
       <p class="muted" id="search-info" style="margin:10px 0 0" data-i18n="gui.search.hint"></p>
@@ -272,14 +273,28 @@ async function addShared(path) {
 }
 $("#sf-form").onsubmit = (e) => { e.preventDefault(); const p = $("#sf-path").value.trim(); if (p) addShared(p); };
 
+// Una ricerca parte solo se è abbastanza specifica: un hash, o almeno una parola di 3 lettere.
+function queryOk(q) {
+  q = q.trim();
+  if (/^[0-9a-fA-F]{64}$/.test(q)) return true;
+  return q.split(/[^\p{L}\p{N}]+/u).some((w) => [...w].length >= 3);
+}
+$("#q").addEventListener("input", () => { $("#search-go").disabled = !queryOk($("#q").value); });
+let searchAbort = null;
+$("#search-stop").onclick = async () => {
+  if (searchAbort) searchAbort.abort();
+  try { await post("/search/cancel", {}); } catch (_) {}
+};
 $("#search-form").onsubmit = async (e) => {
   e.preventDefault();
-  const q = $("#q").value.trim(); if (!q) return;
+  const q = $("#q").value.trim(); if (!queryOk(q)) return;
   $("#search-info").textContent = T("gui.search.running");
   const body = $("#results tbody"); body.innerHTML = "";
+  searchAbort = new AbortController();
+  $("#search-go").hidden = true; $("#search-stop").hidden = false;
   try {
     const t = performance.now();
-    const hits = await api("/search?q=" + encodeURIComponent(q));
+    const hits = await api("/search?q=" + encodeURIComponent(q), { signal: searchAbort.signal });
     $("#search-info").textContent = T("gui.search.results", hits.length, ((performance.now() - t) / 1000).toFixed(1));
     if (!hits.length) body.innerHTML = `<tr><td colspan="5" class="empty">${esc(T("gui.search.none"))}</td></tr>`;
     const flagged = hits.filter((h) => h.verdict === "segnalato").length;
@@ -303,11 +318,16 @@ $("#search-form").onsubmit = async (e) => {
     }
     const sf = $("#show-flagged");
     if (sf) sf.onclick = (ev) => { ev.preventDefault(); body.querySelectorAll("tr.hidden").forEach((r) => r.classList.remove("hidden")); sf.remove(); };
-  } catch (err) { $("#search-info").textContent = T("gui.error", err.message); }
+  } catch (err) {
+    $("#search-info").textContent = err.name === "AbortError" ? T("gui.search.stopped") : T("gui.error", err.message);
+  } finally {
+    searchAbort = null;
+    $("#search-go").hidden = false; $("#search-stop").hidden = true;
+  }
 };
 
 $("#search-clear").onclick = () => {
-  $("#q").value = ""; $("#results tbody").innerHTML = ""; $("#search-info").textContent = T("gui.search.hint"); $("#q").focus();
+  $("#q").value = ""; $("#search-go").disabled = true; $("#results tbody").innerHTML = ""; $("#search-info").textContent = T("gui.search.hint"); $("#q").focus();
 };
 
 $("#rescan").onclick = async () => { await api("/shares/rescan", { method: "POST" }); refresh(); };
@@ -398,7 +418,9 @@ async function refresh() {
     const up = st.catalog && st.catalog.update;
     $("#warnings").innerHTML = st.warnings.map((w) => `<div class="warn">${esc(w)}</div>`).join("")
       + (up ? `<div class="warn">${esc(T("gui.update_available", up[0], up[1], up[2], st.catalog.version))} <a href="https://github.com/axellettieri/latens/releases" target="_blank" rel="noopener">${esc(T("gui.update_download"))}</a></div>` : "")
-      + (st.catalog && st.catalog.foreign_heads && !up ? `<div class="warn">${esc(T("gui.foreign_heads", st.catalog.foreign_heads))} <a href="https://github.com/axellettieri/latens/releases" target="_blank" rel="noopener">${esc(T("gui.update_download"))}</a></div>` : "");
+      + (st.catalog && st.catalog.foreign_heads && !up ? `<div class="warn">${esc(T("gui.foreign_heads", st.catalog.foreign_heads))} <a href="https://github.com/axellettieri/latens/releases" target="_blank" rel="noopener">${esc(T("gui.update_download"))}</a></div>` : "")
+      + (st.catalog && st.catalog.low_disk ? `<div class="warn">${esc(T("gui.low_disk"))}</div>` : "")
+      + (st.catalog && st.catalog.catalog_cap && st.catalog.catalog_bytes >= st.catalog.catalog_cap * 0.9 ? `<div class="warn">${esc(T("gui.catalog_full", byteStr(st.catalog.catalog_bytes), byteStr(st.catalog.catalog_cap)))}</div>` : "");
 
     const r = st.reach || {};
     $("#status").innerHTML = [

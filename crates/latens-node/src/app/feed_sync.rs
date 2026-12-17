@@ -55,6 +55,11 @@ pub struct CatalogStatus {
     pub version: String,
     /// Teste di nodi con un formato che questa versione non sa leggere (ultimo giro).
     pub foreign_heads: usize,
+    /// Meno di 1 GB libero sul disco del catalogo: copie ferme.
+    pub low_disk: bool,
+    /// Spazio occupato dal catalogo e suo tetto (25% dello spazio disponibile).
+    pub catalog_bytes: u64,
+    pub catalog_cap: u64,
     /// Release scaricabili adesso (almeno una fonte accesa), loro dimensione totale in byte,
     /// pubblicatori accesi.
     pub available_releases: u64,
@@ -378,6 +383,13 @@ impl App {
         let update = newer
             .filter(|(_, n)| *n >= 2 && n * 2 >= online.len())
             .map(|((a, b, c), n)| (format!("{a}.{b}.{c}"), n, online.len()));
+        // Spazio: sotto il minimo libero niente copie; vicino al tetto del catalogo niente
+        // registri nuovi né quelli lasciati andare per spazio.
+        let free = crate::config::free_space(&self.data_dir).unwrap_or(u64::MAX);
+        let used = self.catalog_db.lock().unwrap().used_bytes();
+        let cap = ((free.saturating_add(used)) as f64 * crate::config::CATALOG_SHARE) as u64;
+        let low_disk = free < crate::config::MIN_FREE_BYTES;
+        let near_cap = used as f64 >= cap as f64 * 0.9;
         let mut todo = Vec::new();
         {
             let db = self.catalog_db.lock().unwrap();
@@ -392,7 +404,8 @@ impl App {
                     .flatten()
                     .map(|(s, _)| s)
                     .unwrap_or(0);
-                if h.seq > local && backoff_ready(&h.publisher, now_secs()) {
+                let room = !low_disk && (!near_cap || (local > 0 && !db.is_evicted(&h.publisher)));
+                if h.seq > local && room && backoff_ready(&h.publisher, now_secs()) {
                     todo.push((local > 0, h));
                 }
             }
@@ -439,11 +452,20 @@ impl App {
             }
         }
         let db = self.catalog_db.lock().unwrap();
+        // Pubblicatori non visti da 30 giorni, poi il tetto di spazio.
+        let mut gone = db
+            .expire_publishers(now_secs(), PUBLISHER_EXPIRY_SECS)
+            .unwrap_or_default();
         let _ = db.cleanup();
+        gone.extend(db.evict_to(cap, now_secs()).unwrap_or_default());
         let (releases, sources, publishers) = db.counts().unwrap_or_default();
         let (avail_releases, avail_bytes, live_publishers) =
             db.available(now_secs()).unwrap_or_default();
+        let used_now = db.used_bytes();
         drop(db);
+        for h in gone {
+            self.stop_providing(Hash::from_bytes(h));
+        }
         let mut st = self.catalog_status.lock().unwrap();
         st.last_sync = Some(now_secs());
         st.available_releases = avail_releases;
@@ -460,6 +482,9 @@ impl App {
         st.releases = releases;
         st.sources = sources;
         st.publishers = publishers;
+        st.low_disk = low_disk;
+        st.catalog_bytes = used_now;
+        st.catalog_cap = cap;
         own_missing
     }
 
@@ -720,6 +745,9 @@ mod tests {
         assert!(r.is_err());
     }
 }
+
+/// Dopo quanto un pubblicatore mai più visto esce dal catalogo.
+const PUBLISHER_EXPIRY_SECS: u64 = 30 * 24 * 3600;
 
 /// Tempo massimo di un giro di copia dei registri.
 const SYNC_BUDGET: Duration = Duration::from_secs(8 * 60);

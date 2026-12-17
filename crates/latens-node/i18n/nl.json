@@ -472,5 +472,10 @@
  "cli.relays.probe_negative": "vanaf daar niet bereikbaar",
  "cli.relays.identity_mismatch": "op het adres antwoordt een relay met een andere identiteit",
  "cli.web.token_rotated": "een openingscode van de interface is door iemand anders gebruikt: token gewijzigd, open de interface opnieuw",
- "cli.app.sha_mismatch": "de SHA-256 van het bestand is niet die van de deler: bestand verwijderd en bron gemeld"
+ "cli.app.sha_mismatch": "de SHA-256 van het bestand is niet die van de deler: bestand verwijderd en bron gemeld",
+ "gui.low_disk": "Minder dan 1 GB vrij op de schijf van de datamap: catalogus en nieuwe downloads staan stil tot je ruimte vrijmaakt.",
+ "gui.catalog_full": "De catalogus neemt {0} in van maximaal {1} (25% van de beschikbare ruimte): de meest overbodige registers maken plaats voor nieuwe.",
+ "cli.app.not_enough_space": "onvoldoende ruimte op {0}: naast het bestand moet minstens 1 GB vrij blijven",
+ "gui.search.stop": "Stoppen",
+ "gui.search.stopped": "Zoeken gestopt."
 }

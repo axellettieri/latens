@@ -472,5 +472,10 @@
  "cli.relays.probe_negative": "injoignable depuis là",
  "cli.relays.identity_mismatch": "à cette adresse répond un relais d'une autre identité",
  "cli.web.token_rotated": "un code d'ouverture de l'interface a été utilisé par quelqu'un d'autre : jeton changé, rouvre l'interface",
- "cli.app.sha_mismatch": "le SHA-256 du fichier n'est pas celui déclaré par qui le partage : fichier écarté et source signalée"
+ "cli.app.sha_mismatch": "le SHA-256 du fichier n'est pas celui déclaré par qui le partage : fichier écarté et source signalée",
+ "gui.low_disk": "Moins de 1 Go libre sur le disque du dossier de données : le catalogue et les nouveaux téléchargements sont en pause jusqu'à ce que tu libères de l'espace.",
+ "gui.catalog_full": "Le catalogue occupe {0} sur un maximum de {1} (25 % de l'espace disponible) : les registres les plus redondants laissent la place aux nouveaux.",
+ "cli.app.not_enough_space": "espace insuffisant sur {0} : au moins 1 Go doit rester libre en plus du fichier",
+ "gui.search.stop": "Arrêter",
+ "gui.search.stopped": "Recherche arrêtée."
 }

@@ -472,5 +472,10 @@
  "cli.relays.probe_negative": "从那里无法访问",
  "cli.relays.identity_mismatch": "该地址由另一个身份的中继应答",
  "cli.web.token_rotated": "界面打开代码已被他人使用：令牌已更换，请重新打开界面",
- "cli.app.sha_mismatch": "文件的 SHA-256 与分享者声明的不符：已丢弃文件并举报来源"
+ "cli.app.sha_mismatch": "文件的 SHA-256 与分享者声明的不符：已丢弃文件并举报来源",
+ "gui.low_disk": "数据文件夹所在磁盘剩余空间不足 1 GB：在释放空间之前，目录和新下载将暂停。",
+ "gui.catalog_full": "目录占用 {0}，上限 {1}（可用空间的 25%）：冗余最多的登记会为新的让出空间。",
+ "cli.app.not_enough_space": "{0} 空间不足：除文件外至少需保留 1 GB 可用空间",
+ "gui.search.stop": "停止",
+ "gui.search.stopped": "搜索已停止。"
 }

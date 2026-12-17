@@ -180,3 +180,23 @@ pub fn ensure_data_dir(dir: &std::path::Path) -> std::io::Result<()> {
     }
     Ok(())
 }
+
+/// Spazio libero minimo da lasciare sul disco: sotto, niente scritture del catalogo né
+/// download nuovi.
+pub const MIN_FREE_BYTES: u64 = 1 << 30;
+
+/// Quota del disco che il catalogo può usare: 25% dello spazio disponibile (libero più
+/// quanto occupa già il catalogo).
+pub const CATALOG_SHARE: f64 = 0.25;
+
+/// Spazio libero sul filesystem che contiene `path` (il punto di montaggio più lungo che lo
+/// contiene). `None` se non si riesce a saperlo.
+pub fn free_space(path: &std::path::Path) -> Option<u64> {
+    let path = std::fs::canonicalize(path).ok()?;
+    let disks = sysinfo::Disks::new_with_refreshed_list().ok()?;
+    (&disks)
+        .into_iter()
+        .filter(|d| path.starts_with(d.mount_point()))
+        .max_by_key(|d| d.mount_point().as_os_str().len())
+        .map(|d| d.available_space())
+}

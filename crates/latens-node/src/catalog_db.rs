@@ -412,6 +412,141 @@ impl CatalogDb {
     }
 
     /// Toglie release senza fonti e nomi non più usati.
+    /// Maniglia per interrompere una ricerca in corso da un altro thread.
+    pub fn interrupt_handle(&self) -> rusqlite::InterruptHandle {
+        self.conn.get_interrupt_handle()
+    }
+
+    /// Spazio occupato dal catalogo, stimato dal numero di righe (misure sul database reale:
+    /// circa 116 byte per fonte con nomi e indice di ricerca, 59 per lo SHA-256 di una
+    /// release). Le pagine del file non si liberano subito quando si cancellano righe, quindi
+    /// la dimensione del file non direbbe quanto spazio si è recuperato.
+    pub fn used_bytes(&self) -> u64 {
+        let q = |sql: &str| -> u64 {
+            self.conn
+                .query_row(sql, [], |r| r.get::<_, i64>(0))
+                .unwrap_or(0)
+                .max(0) as u64
+        };
+        q("SELECT COUNT(*) FROM sources") * 120
+            + q("SELECT COUNT(*) FROM releases WHERE sha IS NOT NULL") * 60
+    }
+
+    /// Toglie dal catalogo locale il registro di un pubblicatore (voci e blocchi conservati) e
+    /// restituisce gli hash dei blocchi da non servire più. Il pubblicatore resta noto.
+    fn drop_register(&self, pid: i64, evicted: bool) -> Result<Vec<Bytes32>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT hash FROM kept_blocks WHERE publisher = ?1")?;
+        let hashes: Vec<Bytes32> = stmt
+            .query_map([pid], |r| r.get::<_, Vec<u8>>(0))?
+            .filter_map(|h| h.ok().and_then(|h| h.try_into().ok()))
+            .collect();
+        drop(stmt);
+        self.conn
+            .execute("DELETE FROM sources WHERE publisher = ?1", [pid])?;
+        self.conn
+            .execute("DELETE FROM kept_blocks WHERE publisher = ?1", [pid])?;
+        self.conn.execute(
+            "UPDATE publishers SET head_seq = 0, head_block = NULL, active = 0, evicted = ?2 WHERE id = ?1",
+            params![pid, evicted as i64],
+        )?;
+        Ok(hashes)
+    }
+
+    /// Cancella i registri dei pubblicatori non visti da più di `max_age` secondi.
+    pub fn expire_publishers(&self, now: u64, max_age: u64) -> Result<Vec<Bytes32>> {
+        let before = now.saturating_sub(max_age) as i64;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id FROM publishers WHERE last_seen < ?1 AND blocked = 0")?;
+        let ids: Vec<i64> = stmt
+            .query_map([before], |r| r.get(0))?
+            .collect::<std::result::Result<_, _>>()?;
+        drop(stmt);
+        let mut out = Vec::new();
+        for id in ids {
+            out.extend(self.drop_register(id, false)?);
+            self.conn
+                .execute("DELETE FROM publishers WHERE id = ?1", [id])?;
+        }
+        Ok(out)
+    }
+
+    /// Il registro torna nel catalogo (c'è di nuovo posto).
+    pub fn unevict(&self, pubkey: &Bytes32) -> Result<()> {
+        self.conn.execute(
+            "UPDATE publishers SET evicted = 0 WHERE pubkey = ?1",
+            [&pubkey[..]],
+        )?;
+        Ok(())
+    }
+
+    /// Il registro di questo pubblicatore è stato lasciato andare per spazio.
+    pub fn is_evicted(&self, pubkey: &Bytes32) -> bool {
+        self.conn
+            .query_row(
+                "SELECT evicted FROM publishers WHERE pubkey = ?1",
+                [&pubkey[..]],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|e| e != 0)
+            .unwrap_or(false)
+    }
+
+    /// Lascia andare registri finché il catalogo non sta sotto `cap` byte. Ordine: prima i
+    /// pubblicatori spenti (da chi manca da più tempo), poi i registri più ridondanti (quota
+    /// più alta di release presenti anche in altri registri), per ultimi quelli con meno
+    /// release uniche. Così restano le release fresche e quelle rare.
+    pub fn evict_to(&self, cap: u64, now: u64) -> Result<Vec<Bytes32>> {
+        let mut out = Vec::new();
+        if self.used_bytes() <= cap {
+            return Ok(out);
+        }
+        let alive_since = now.saturating_sub(LIVENESS_SECS) as i64;
+        // (id, spento, ultima volta visto, quota ridondante, release uniche)
+        let mut stmt = self.conn.prepare(
+            "SELECT p.id,
+                    (p.online = 0 OR p.last_seen < ?1) AS off,
+                    p.last_seen,
+                    COALESCE(AVG(CASE WHEN (SELECT COUNT(*) FROM sources o WHERE o.release = s.release) > 1
+                                      THEN 1.0 ELSE 0.0 END), 0) AS redundant,
+                    COALESCE(SUM(CASE WHEN (SELECT COUNT(*) FROM sources o WHERE o.release = s.release) = 1
+                                      THEN 1 ELSE 0 END), 0) AS uniq
+             FROM publishers p JOIN sources s ON s.publisher = p.id
+             WHERE p.blocked = 0
+             GROUP BY p.id",
+        )?;
+        let mut rows: Vec<(i64, bool, i64, f64, i64)> = stmt
+            .query_map([alive_since], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })?
+            .collect::<std::result::Result<_, _>>()?;
+        drop(stmt);
+        rows.sort_by(|a, b| {
+            // Spenti prima, e fra loro chi manca da più tempo.
+            b.1.cmp(&a.1)
+                .then_with(|| {
+                    if a.1 && b.1 {
+                        a.2.cmp(&b.2)
+                    } else {
+                        std::cmp::Ordering::Equal
+                    }
+                })
+                // Poi i più ridondanti, poi chi ha meno release uniche.
+                .then_with(|| b.3.partial_cmp(&a.3).unwrap_or(std::cmp::Ordering::Equal))
+                .then_with(|| a.4.cmp(&b.4))
+        });
+        for (id, ..) in rows {
+            if self.used_bytes() <= cap {
+                break;
+            }
+            out.extend(self.drop_register(id, true)?);
+            self.cleanup()?;
+        }
+        Ok(out)
+    }
+
     pub fn cleanup(&self) -> Result<()> {
         self.conn.execute_batch(
             "DELETE FROM releases WHERE id NOT IN (SELECT DISTINCT release FROM sources);
@@ -490,7 +625,10 @@ impl CatalogDb {
         };
         let alive_since = now.saturating_sub(LIVENESS_SECS) as i64;
         let mut stmt = self.conn.prepare(
-            "WITH m AS (SELECT rowid AS nid FROM names_fts WHERE names_fts MATCH ?1),
+            // Solo i nomi migliori secondo FTS5 (bm25): con parole comunissime le
+            // corrispondenze sono centinaia di migliaia, e la confidenza si calcola su tutte.
+            "WITH m AS (SELECT rowid AS nid FROM names_fts WHERE names_fts MATCH ?1
+                        ORDER BY rank LIMIT 5000),
                   live AS (SELECT id FROM publishers WHERE blocked = 0 AND online = 1 AND last_seen >= ?2),
                   cand AS (SELECT DISTINCT s.release FROM sources s
                            JOIN m ON s.name = m.nid JOIN live ON live.id = s.publisher)
@@ -653,6 +791,13 @@ fn release_id(c: &Connection, hash: &Bytes32, create: Option<(u64, u8)>) -> Resu
 
 /// Aggiunte allo schema dopo la prima versione.
 fn migrate(c: &Connection) -> Result<()> {
+    let has_evicted: bool = c
+        .prepare("SELECT 1 FROM pragma_table_info('publishers') WHERE name = 'evicted'")?
+        .exists([])?;
+    if !has_evicted {
+        // 1 = registro lasciato andare per spazio: non si ricopia finché c'è poco posto.
+        c.execute_batch("ALTER TABLE publishers ADD COLUMN evicted INTEGER NOT NULL DEFAULT 0;")?;
+    }
     let has_sha: bool = c
         .prepare("SELECT 1 FROM pragma_table_info('releases') WHERE name = 'sha'")?
         .exists([])?;
@@ -1013,5 +1158,64 @@ mod sha_tests {
         assert_eq!(db.search(&q2, now, 10).unwrap().len(), 1);
         db.clear_sha(&[5; 32]).unwrap();
         assert!(db.search(&q, now, 10).unwrap().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod space_tests {
+    use super::*;
+    use crate::catalog::Identity;
+    use crate::feed::{Block, Op};
+
+    fn publish(db: &mut CatalogDb, id: &Identity, now: u64, hashes: &[u8]) {
+        let ops = hashes
+            .iter()
+            .map(|n| Op::Add {
+                hash: [*n; 32],
+                kind: 0,
+                size: 1,
+                name: format!("file {n}.bin"),
+                sha256: None,
+            })
+            .collect();
+        let b = Block::new(id, 1, None, now, true, ops).unwrap();
+        db.heartbeat(&id.public(), now, true).unwrap();
+        db.apply_block(&b, now).unwrap();
+    }
+
+    #[test]
+    fn scadenza_e_ordine_di_scarto() {
+        let dir = tempfile::tempdir().unwrap();
+        let ids: Vec<Identity> = (0..3)
+            .map(|i| Identity::load_or_create(&dir.path().join(i.to_string())).unwrap())
+            .collect();
+        let mut db = CatalogDb::open_in_memory().unwrap();
+        let now = local_now();
+        // 0: release uniche; 1: tutte anche in 2 (ridondante); 2: le stesse più una unica.
+        publish(&mut db, &ids[0], now, &[1, 2, 3]);
+        publish(&mut db, &ids[1], now, &[10, 11]);
+        publish(&mut db, &ids[2], now, &[10, 11, 12]);
+        // Scarto con tetto zero: il primo a sparire è il registro ridondante (1).
+        let used = db.used_bytes();
+        assert!(used > 0);
+        let r = db.evict_to(used - 1, now).unwrap();
+        let _ = r;
+        assert!(db.is_evicted(&ids[1].public()));
+        assert!(!db.is_evicted(&ids[0].public()));
+        // Un pubblicatore mai più visto da 31 giorni esce del tutto.
+        db.conn
+            .execute(
+                "UPDATE publishers SET last_seen = ?1 WHERE pubkey = ?2",
+                params![(now - 31 * 86400) as i64, &ids[0].public()[..]],
+            )
+            .unwrap();
+        db.expire_publishers(now, 30 * 86400).unwrap();
+        db.cleanup().unwrap();
+        assert!(db.known_since(&ids[0].public()).is_none());
+        assert!(db
+            .search("file", now, 10)
+            .unwrap()
+            .iter()
+            .all(|h| h.hash[0] >= 10));
     }
 }
