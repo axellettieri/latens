@@ -67,7 +67,10 @@ fn random24() -> [u8; 24] {
 /// Decifra e verifica una casella: `None` se illeggibile, firma falsa o voce scaduta.
 fn read_entry(seal_key: &Bytes32, data: &[u8], now: u64) -> Option<CatalogEntry> {
     let entry: CatalogEntry = decode(&open(seal_key, data)?)?;
-    if entry.version != CATALOG_VERSION || now.saturating_sub(entry.created) > ENTRY_MAX_AGE_SECS {
+    if entry.version != CATALOG_VERSION
+        || now.saturating_sub(entry.created) > ENTRY_MAX_AGE_SECS
+        || entry.created > now + crate::relays::MAX_CLOCK_SKEW_SECS
+    {
         return None;
     }
     if !id_pow_ok(&entry.publisher, entry.id_pow, ID_POW_BITS)

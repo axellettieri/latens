@@ -46,6 +46,10 @@ new_server() {
   printf 'Porta SSH [22]: ' >&2; read -r port
   port=${port:-22}
   if [ -z "$host" ] || [ -z "$user" ]; then echo "Indirizzo e utente sono obbligatori." >&2; return 1; fi
+  case "$host$user" in -*) echo "Indirizzo o utente non validi." >&2; return 1 ;; esac
+  case "$host" in *[!A-Za-z0-9.:_-]*) echo "Indirizzo non valido." >&2; return 1 ;; esac
+  case "$user" in *[!A-Za-z0-9._-]*) echo "Utente non valido." >&2; return 1 ;; esac
+  case "$port" in *[!0-9]*) echo "Porta non valida." >&2; return 1 ;; esac
   printf 'host=%s\nuser=%s\nport=%s\n' "$host" "$user" "$port" > "$dir/$n.conf"
   echo "Salvato." >&2
   echo "$n"
@@ -73,7 +77,7 @@ open_server() {
     echo "     e che l'utente $user possa leggere la cartella dati (con il pacchetto: gruppo latens)."
     return 1
   fi
-  rport=$(printf '%s' "$url" | sed -n 's|^http://127\.0\.0\.1:\([0-9]*\)/.*|\1|p')
+  rport=$(printf '%s' "$url" | sed -n 's|^http://127\.0\.0\.1:\([0-9]\{1,5\}\)/#t=[0-9a-f]\{64\}$|\1|p')
   [ -n "$rport" ] || { echo "[$n] Indirizzo inatteso: $url"; return 1; }
   # Porta locale libera: qui potrebbe esserci già un'altra interfaccia di Latens.
   lport=$rport

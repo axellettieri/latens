@@ -179,8 +179,19 @@ pub fn build_blocks(
 /// Normalizza un nome (Unicode NFC, niente caratteri di controllo) e lo taglia a
 /// [`MAX_NAME_BYTES`] tra un carattere e l'altro, conservando l'estensione.
 /// Restituisce il nome e se è stato tagliato.
+/// Caratteri invisibili o che cambiano il verso del testo: un nome come
+/// "Film\u{202E}vkm.exe" apparirebbe "Filmexe.mkv". Fuori dai nomi.
+pub fn is_hidden_format(c: char) -> bool {
+    matches!(c,
+        '\u{00AD}' | '\u{061C}' | '\u{180E}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
+        | '\u{2060}'..='\u{206F}' | '\u{FEFF}' | '\u{FFF9}'..='\u{FFFB}')
+}
+
 pub fn normalize_name(name: &str) -> (String, bool) {
-    let clean: String = name.nfc().filter(|c| !c.is_control()).collect();
+    let clean: String = name
+        .nfc()
+        .filter(|c| !c.is_control() && !is_hidden_format(*c))
+        .collect();
     let clean = clean.trim().to_string();
     if clean.len() <= MAX_NAME_BYTES {
         return (clean, false);

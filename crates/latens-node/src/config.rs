@@ -107,7 +107,7 @@ impl Config {
     }
 
     pub fn save(&self, data_dir: &Path) -> Result<()> {
-        std::fs::create_dir_all(data_dir)?;
+        ensure_data_dir(data_dir)?;
         let path = data_dir.join("config.json");
         std::fs::write(&path, serde_json::to_vec_pretty(self)?)
             .with_context(|| crate::tr!("cli.config.scrittura", path.display()))
@@ -163,4 +163,20 @@ mod tests {
         let d = Config::load_or_default(dir.path()).unwrap();
         assert_eq!(d.relays, c.relays);
     }
+}
+
+/// Crea la cartella dati (se manca) e la rende privata: chiavi, gettoni e codici delle
+/// condivisioni private non devono essere leggibili da altri utenti dello stesso computer.
+/// Il servizio Linux (`LATENS_SERVICE`) la lascia a systemd (0750, gruppo `latens`).
+pub fn ensure_data_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    if !crate::autostart::is_service() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(dir)?.permissions().mode() & 0o777;
+        if mode != 0o700 {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    Ok(())
 }

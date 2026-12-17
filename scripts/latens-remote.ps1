@@ -39,6 +39,9 @@ function New-Server([string]$n) {
   $p = Read-Host 'Porta SSH [22]'
   if (-not $p) { $p = '22' }
   if (-not $h -or -not $u) { Write-Host 'Indirizzo e utente sono obbligatori.'; return $null }
+  if ($h -notmatch '^[A-Za-z0-9][A-Za-z0-9.:_-]*$' -or $u -notmatch '^[A-Za-z0-9_][A-Za-z0-9._-]*$' -or $p -notmatch '^\d{1,5}$') {
+    Write-Host 'Indirizzo, utente o porta non validi.'; return $null
+  }
   Set-Content -Path (Join-Path $dir "$n.txt") -Value @("host=$h", "user=$u", "port=$p") -Encoding ASCII
   Write-Host 'Salvato.'
   return $n
@@ -75,7 +78,13 @@ function Open-Server([string]$n) {
     Write-Host "     e che l'utente $($cfg.user) possa leggere la cartella dati (con il pacchetto: gruppo latens)."
     return
   }
-  $remotePort = ([uri]$url).Port
+  # Si apre solo un indirizzo locale con il token: il file sul server potrebbe essere stato
+  # alterato, e Start-Process aprirebbe qualsiasi cosa (anche un eseguibile).
+  if ($url -notmatch '^http://127\.0\.0\.1:(\d{1,5})/#t=[0-9a-f]{64}$') {
+    Write-Host "[$n] Indirizzo inatteso, non lo apro: $url"
+    return
+  }
+  $remotePort = [int]$Matches[1]
   # Porta locale libera: qui potrebbe esserci gia' un'altra interfaccia di Latens.
   $l = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
   $l.Start(); $localPort = $l.LocalEndpoint.Port; $l.Stop()

@@ -438,7 +438,7 @@ pub fn veilid_dir(data_dir: &Path, network_key: Option<&str>) -> std::path::Path
 
 impl VeilidControl {
     pub async fn start(data_dir: &Path, settings: VeilidSettings) -> Result<Self> {
-        std::fs::create_dir_all(data_dir)?;
+        crate::config::ensure_data_dir(data_dir)?;
         let (tx, mut rx) = mpsc::unbounded_channel::<VeilidUpdate>();
         let callback = Arc::new(move |u: VeilidUpdate| {
             let _ = tx.send(u);

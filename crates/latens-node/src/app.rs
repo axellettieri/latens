@@ -311,7 +311,7 @@ pub struct App {
 
 impl App {
     pub async fn start(data_dir: PathBuf) -> Result<Arc<App>> {
-        std::fs::create_dir_all(&data_dir)?;
+        crate::config::ensure_data_dir(&data_dir)?;
         let config = Config::load_or_default(&data_dir)?;
         crate::i18n::set_language(config.language.as_deref());
         config.save(&data_dir)?;
@@ -1812,7 +1812,7 @@ pub fn sanitize_name(name: &str) -> String {
     let cleaned: String = name
         .chars()
         .map(|c| {
-            if c.is_control() || r#"<>:"/\|?*"#.contains(c) {
+            if c.is_control() || crate::feed::is_hidden_format(c) || r#"<>:"/\|?*"#.contains(c) {
                 '_'
             } else {
                 c
@@ -1822,7 +1822,21 @@ pub fn sanitize_name(name: &str) -> String {
     let cleaned = cleaned.trim().trim_matches('.').trim();
     let cleaned: String = cleaned.chars().take(200).collect();
     if cleaned.is_empty() {
-        "download.bin".into()
+        return "download.bin".into();
+    }
+    // Nomi riservati di Windows (anche con estensione): CON, PRN, AUX, NUL, COM1-9, LPT1-9.
+    let stem = cleaned
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.as_bytes()[3].is_ascii_digit());
+    if reserved {
+        format!("_{cleaned}")
     } else {
         cleaned
     }
@@ -1916,6 +1930,10 @@ mod tests {
         assert_eq!(sanitize_name("a/b\\c:d*e?.mkv"), "a_b_c_d_e_.mkv");
         assert_eq!(sanitize_name("  ...  "), "download.bin");
         assert_eq!(sanitize_name("Città.mp3"), "Città.mp3");
+        assert_eq!(sanitize_name("Film\u{202E}vkm.exe"), "Film_vkm.exe");
+        assert_eq!(sanitize_name("con.txt"), "_con.txt");
+        assert_eq!(sanitize_name("COM1"), "_COM1");
+        assert_eq!(sanitize_name("console.txt"), "console.txt");
     }
 
     #[test]

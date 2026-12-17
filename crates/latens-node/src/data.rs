@@ -219,6 +219,9 @@ impl Bucket {
     }
 }
 
+/// Connessioni contemporanee al massimo verso il relay integrato, quando c'è il tetto di banda.
+const MAX_PROXY_CONNECTIONS: usize = 2048;
+
 async fn throttled_proxy(
     outer: tokio::net::TcpListener,
     inner: SocketAddr,
@@ -227,12 +230,24 @@ async fn throttled_proxy(
 ) {
     let up = Arc::new(Bucket::new(bps));
     let down = Arc::new(Bucket::new(bps));
+    // Connessioni contemporanee al massimo: oltre, le nuove si chiudono subito.
+    let slots = Arc::new(tokio::sync::Semaphore::new(MAX_PROXY_CONNECTIONS));
     loop {
-        let Ok((mut client, _)) = outer.accept().await else {
+        let mut client = match outer.accept().await {
+            Ok((c, _)) => c,
+            Err(_) => {
+                // Per esempio troppi file aperti: si aspetta invece di girare a vuoto.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
+        let Ok(permit) = slots.clone().try_acquire_owned() else {
+            drop(client);
             continue;
         };
         let (up, down, load) = (up.clone(), down.clone(), load.clone());
         tokio::spawn(async move {
+            let _permit = permit;
             // Linea satura: niente connessioni nuove (le verifiche /ping passano sempre,
             // altrimenti un relay pieno verrebbe scambiato per irraggiungibile).
             if crate::load::saturated(load.bytes_per_sec(), bps) {

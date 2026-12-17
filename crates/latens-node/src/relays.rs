@@ -56,7 +56,7 @@ impl PowIdentity {
     /// Carica `<nome>.key` (e `<nome>.pow`) dalla cartella, o li crea. Il primo calcolo
     /// del proof-of-work richiede qualche secondo.
     pub fn load_or_create(data_dir: &Path, name: &str) -> Result<Self> {
-        std::fs::create_dir_all(data_dir)?;
+        crate::config::ensure_data_dir(data_dir)?;
         let path = data_dir.join(format!("{name}.key"));
         let seed: [u8; 32] = match std::fs::read(&path) {
             Ok(b) => b
@@ -111,9 +111,16 @@ pub fn verify(public: &Bytes32, msg: &[u8], signature: &[u8]) -> bool {
 // Directory nella DHT
 // ---------------------------------------------------------------------------
 
+/// Scarto massimo tra gli orologi dei nodi.
+pub const MAX_CLOCK_SKEW_SECS: u64 = 600;
+
 fn read_announce(seal_key: &Bytes32, data: &[u8], t: u64) -> Option<RelayAnnounce> {
     let a: RelayAnnounce = decode(&open(seal_key, data)?)?;
-    if a.version != DIRECTORY_VERSION || t.saturating_sub(a.created) > ANNOUNCE_MAX_AGE_SECS {
+    // Niente annunci dal futuro: non scadrebbero mai e vincerebbero sempre sugli altri.
+    if a.version != DIRECTORY_VERSION
+        || t.saturating_sub(a.created) > ANNOUNCE_MAX_AGE_SECS
+        || a.created > t + MAX_CLOCK_SKEW_SECS
+    {
         return None;
     }
     if !id_pow_ok(&a.node, a.id_pow, ID_POW_BITS)

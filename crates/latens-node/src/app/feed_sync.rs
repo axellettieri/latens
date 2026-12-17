@@ -494,13 +494,13 @@ where
         );
         anyhow::ensure!(b.hash() == next, "blocco diverso da quello chiesto");
         if let Some(last) = chain.last() {
-            anyhow::ensure!(b.seq + 1 == last.seq, "catena con buchi");
+            anyhow::ensure!(b.seq.checked_add(1) == Some(last.seq), "catena con buchi");
         }
         bytes += b.encode().len() as u64;
         anyhow::ensure!(bytes <= MAX_FEED_BYTES, "registro oltre il tetto");
         let (seq, prev, snap) = (b.seq, b.prev, b.snapshot);
         chain.push(b);
-        if snap || seq <= local + 1 {
+        if snap || seq <= local.saturating_add(1) {
             break;
         }
         match prev {

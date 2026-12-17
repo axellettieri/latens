@@ -127,6 +127,7 @@ impl Provider {
             };
             if req.version != VERSION
                 || now().saturating_sub(req.created) > REQUEST_MAX_AGE.as_secs()
+                || req.created > now() + crate::relays::MAX_CLOCK_SKEW_SECS
             {
                 continue;
             }
@@ -651,8 +652,9 @@ pub struct FetchOptions {
     pub max_size: Option<u64>,
 }
 
-/// Dimensione massima di un file offerto, se chi scarica non ne indica una: 16 TiB.
-pub const MAX_OFFER_SIZE: u64 = 16 << 40;
+/// Dimensione massima di un file offerto, se chi scarica non ne indica una: 1 TiB
+/// (al massimo 262.144 pezzi da 4 MiB in coda).
+pub const MAX_OFFER_SIZE: u64 = 1 << 40;
 
 /// Memoria locale dei relay: un trasferimento riuscito cancella i fallimenti.
 /// Conta solo i guasti del relay stesso (non raggiungibile, pieno): un'interruzione a metà

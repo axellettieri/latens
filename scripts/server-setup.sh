@@ -15,6 +15,14 @@ set -euo pipefail
 MODE=$1; USR=$2; BIN=$3; LIMIT=${4:-0}; LINK=${5:-1000}; HOST=${6:-}
 HOME_DIR=$(getent passwd "$USR" | cut -d: -f6)
 
+# Controlli sugli argomenti: finiscono nel file del servizio e in uno script eseguito da root.
+case "$MODE" in app|bootstrap) ;; *) echo "MODO deve essere app o bootstrap"; exit 1 ;; esac
+[[ "$USR" =~ ^[a-z_][a-z0-9_-]*$ ]] || { echo "UTENTE non valido"; exit 1; }
+[ "$USR" != root ] || { echo "Latens non deve girare come root: usa un utente normale"; exit 1; }
+[ -n "$HOME_DIR" ] || { echo "UTENTE inesistente"; exit 1; }
+[[ "$LIMIT" =~ ^[0-9]+$ && "$LINK" =~ ^[0-9]+$ ]] || { echo "LIMITE_MBIT e LINK_MBIT devono essere numeri"; exit 1; }
+[ -z "$HOST" ] || [[ "$HOST" =~ ^[0-9A-Fa-f.:]+$ ]] || { echo "IP_PUBBLICO non valido"; exit 1; }
+
 install -m 0755 "$BIN" /usr/local/bin/latens
 
 if [ "$MODE" = bootstrap ]; then
@@ -41,6 +49,10 @@ StandardError=append:$LOG
 Restart=always
 RestartSec=10
 TimeoutStopSec=45
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+UMask=0077
 
 [Install]
 WantedBy=multi-user.target

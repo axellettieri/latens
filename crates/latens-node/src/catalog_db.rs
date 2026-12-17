@@ -212,7 +212,13 @@ impl CatalogDb {
                     if !exists && active >= cap {
                         continue; // oltre il tetto: la voce non viene copiata
                     }
-                    let nid = name_id(&tx, name)?;
+                    // Il nome arriva dalla rete: si normalizza di nuovo (NFC, niente caratteri
+                    // invisibili o di inversione del testo) anche se l'ha già fatto chi pubblica.
+                    let (name, _) = crate::feed::normalize_name(name);
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let nid = name_id(&tx, &name)?;
                     tx.execute(
                         "INSERT OR REPLACE INTO sources(release, publisher, name) VALUES (?1, ?2, ?3)",
                         params![rid, pid, nid],
@@ -295,7 +301,9 @@ impl CatalogDb {
 
     /// Segnale di vita letto dalla testa di un pubblicatore.
     pub fn heartbeat(&self, pubkey: &Bytes32, time: u64, online: bool) -> Result<()> {
-        self.publisher_id(pubkey, time)?;
+        // `first_seen` dall'orologio locale: l'ora della testa la sceglie il pubblicatore, e
+        // retrodatandola potrebbe saltare il tetto per i pubblicatori nuovi.
+        self.publisher_id(pubkey, local_now())?;
         self.conn.execute(
             "UPDATE publishers SET last_seen = MAX(last_seen, ?1), online = ?2 WHERE pubkey = ?3",
             params![time as i64, online, &pubkey[..]],
@@ -789,4 +797,11 @@ mod misura {
         println!("pubblicatori {p}, release {r}, fonti {s}, nomi {names}: {:.1} MB, caricamento {:.0} s, ricerca {} ms ({} risultati)",
                  size as f64 / 1e6, t.elapsed().as_secs_f64(), q.elapsed().as_millis(), hits.len());
     }
+}
+
+fn local_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
