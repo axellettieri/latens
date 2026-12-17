@@ -465,6 +465,20 @@ impl Pieces {
         self.done == self.total
     }
 
+    /// Pezzi per alcuni intervalli di byte di un blob (campionamento): chunk da 1 KiB.
+    fn add_ranges(&mut self, hash: Hash, size: u64, ranges: &[(u64, u64)]) {
+        let num_chunks = size.div_ceil(CHUNK).max(1);
+        for &(a, b) in ranges {
+            let start = (a / CHUNK).min(num_chunks);
+            let end = b.min(size).div_ceil(CHUNK).clamp(start, num_chunks);
+            if end > start {
+                self.specs.push(Piece { hash, start, end });
+                self.todo.push_back(self.specs.len() - 1);
+                self.total += 1;
+            }
+        }
+    }
+
     /// Aggiunge i pezzi di un blob di `size` byte; quelli già completi in locale contano come fatti.
     async fn add_blob(&mut self, store: &Store, hash: Hash, size: u64) {
         let num_chunks = size.div_ceil(CHUNK).max(1);
@@ -538,10 +552,19 @@ pub fn padded_total(bytes: u64, scale: bool) -> u64 {
     blocks * BLOCK as u64
 }
 
-/// Coda per un file: solo i pezzi che lo store locale non ha già completi.
-async fn init_pieces(store: &Store, hash: Hash, size: u64) -> Result<Pieces> {
+/// Coda per un file: solo i pezzi che lo store locale non ha già completi (o solo gli
+/// intervalli chiesti).
+async fn init_pieces(
+    store: &Store,
+    hash: Hash,
+    size: u64,
+    ranges: Option<&[(u64, u64)]>,
+) -> Result<Pieces> {
     let mut pieces = Pieces::empty();
-    pieces.add_blob(store, hash, size).await;
+    match ranges {
+        None => pieces.add_blob(store, hash, size).await,
+        Some(r) => pieces.add_ranges(hash, size, r),
+    }
     Ok(pieces)
 }
 
@@ -654,6 +677,9 @@ pub struct FetchOptions {
     /// La coda dei pezzi si costruisce sulla prima offerta accettata, e senza questo
     /// controllo chiunque risponda per primo con una cifra sbagliata bloccherebbe il download.
     pub expected_size: Option<u64>,
+    /// Solo questi intervalli di byte `[inizio, fine)` di un file (campionamento): niente
+    /// download intero. `None`: tutto.
+    pub ranges: Option<Vec<(u64, u64)>>,
 }
 
 /// Dimensione massima di un file offerto, se chi scarica non ne indica una: 1 TiB
@@ -790,7 +816,7 @@ pub async fn fetch(
                                 Reply::Busy
                             } else {
                                 if kind == ContentKind::File && queue.get().is_none() {
-                                    let p = init_pieces(store, hash, size).await?;
+                                    let p = init_pieces(store, hash, size, opts.ranges.as_deref()).await?;
                                     progress.pieces_total.store(p.total, Ordering::Relaxed);
                                     progress.pieces_done.store(p.done, Ordering::Relaxed);
                                     if p.resumed > 0 {
@@ -925,7 +951,7 @@ pub async fn fetch(
         );
     }
     let info = store.remote().local(hash).await?;
-    if !info.is_complete() {
+    if opts.ranges.is_none() && !info.is_complete() {
         bail!("{}", crate::tr!("cli.session.tutti_i_pezzi_ricevuti_ma"));
     }
     if kind == ContentKind::Folder {

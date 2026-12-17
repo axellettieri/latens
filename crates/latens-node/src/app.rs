@@ -56,6 +56,9 @@ struct CachedHash {
     hash: String,
     #[serde(default)]
     sha256: Option<String>,
+    /// None = controllo dei file cifrati da fare (cache di prima della 0.2.0); Some("") = in chiaro.
+    #[serde(default)]
+    protected: Option<String>,
 }
 
 /// SHA-256 di un file, in esadecimale (lettura a blocchi, senza caricarlo in memoria).
@@ -75,6 +78,36 @@ pub fn sha256_file(path: &Path) -> std::io::Result<String> {
     Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
+/// SHA-256 e controllo dei formati cifrati di un file, in una sola passata fuori dal runtime.
+async fn analyze_file(path: &Path, want_sha: bool) -> (Option<String>, String) {
+    let p = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let sha = if want_sha { sha256_file(&p).ok() } else { None };
+        let prot = match crate::protect::check_file(&p) {
+            crate::protect::Verdict::Protected(f) => f.to_string(),
+            _ => String::new(),
+        };
+        (sha, prot)
+    })
+    .await
+    .unwrap_or((None, String::new()))
+}
+
+/// Primo formato cifrato trovato tra i file di una cartella pubblicata ("" se nessuno).
+async fn analyze_folder(files: Vec<PathBuf>) -> String {
+    tokio::task::spawn_blocking(move || {
+        files
+            .iter()
+            .find_map(|p| match crate::protect::check_file(p) {
+                crate::protect::Verdict::Protected(f) => Some(f.to_string()),
+                _ => None,
+            })
+            .unwrap_or_default()
+    })
+    .await
+    .unwrap_or_default()
+}
+
 /// Cartelle pubblicate già preparate: impronta del contenuto e hash, per non ricalcolarle al
 /// riavvio se nulla è cambiato.
 const FOLDER_CACHE_FILE: &str = "hash-cartelle.json";
@@ -86,6 +119,8 @@ struct CachedFolder {
     hash: String,
     files: usize,
     size: u64,
+    #[serde(default)]
+    protected: Option<String>,
 }
 
 /// File con le voci che abbiamo annunciato: servono a ritirarle anche dopo un riavvio.
@@ -119,6 +154,9 @@ pub struct ShareInfo {
     /// SHA-256 del file (esadecimale), per la ricerca con l'hash dei siti ufficiali.
     #[serde(default)]
     pub sha256: Option<String>,
+    /// Formato cifrato riconosciuto (vedi [`crate::protect`]): la voce esce "protetta".
+    #[serde(default)]
+    pub protected: Option<String>,
     pub state: String,
     #[serde(skip)]
     pub modified: u64,
@@ -263,6 +301,8 @@ pub struct FolderInfo {
     pub files: usize,
     pub size: u64,
     pub hash: Option<String>,
+    /// Formato cifrato trovato in almeno un file: la cartella esce "protetta".
+    pub protected: Option<String>,
     pub state: String,
     /// Impronta di elenco, dimensioni e date dei file: se cambia, nuova versione.
     #[serde(skip)]
@@ -960,6 +1000,12 @@ impl App {
                     if c.fingerprint == blake3::Hash::from(fingerprint).to_hex().to_string()
                         && self.store.blobs().has(hash).await.unwrap_or(false)
                     {
+                        let protected = match c.protected.clone() {
+                            Some(p) => p,
+                            None => {
+                                analyze_folder(files.iter().map(|f| f.0.clone()).collect()).await
+                            }
+                        };
                         self.folders.lock().unwrap().insert(
                             path.clone(),
                             FolderInfo {
@@ -968,6 +1014,7 @@ impl App {
                                 files: c.files,
                                 size: c.size,
                                 hash: Some(c.hash.clone()),
+                                protected: Some(protected),
                                 state: crate::tr!("cli.app.published"),
                                 fingerprint,
                                 _tag: None,
@@ -986,12 +1033,18 @@ impl App {
                     files: files.len(),
                     size: files.iter().map(|f| f.1).sum(),
                     hash: None,
+                    protected: None,
                     state: crate::tr!("cli.app.preparing"),
                     fingerprint,
                     _tag: None,
                 },
             );
             let built = content::build_folder(&self.store, &path).await;
+            let protected = if built.is_ok() {
+                Some(analyze_folder(files.iter().map(|f| f.0.clone()).collect()).await)
+            } else {
+                None
+            };
             let mut folders = self.folders.lock().unwrap();
             let Some(info) = folders.get_mut(&path) else {
                 continue;
@@ -1001,6 +1054,7 @@ impl App {
                     info.hash = Some(b.root.to_hex().to_string());
                     info.files = b.files;
                     info.size = b.size;
+                    info.protected = protected;
                     info.state = crate::tr!("cli.app.published");
                     info._tag = Some(Arc::new(b.tag));
                     drop(folders);
@@ -1033,6 +1087,7 @@ impl App {
                     hash: f.hash.clone()?,
                     files: f.files,
                     size: f.size,
+                    protected: f.protected.clone(),
                 })
             })
             .collect();
@@ -1153,15 +1208,13 @@ impl App {
                         && c.modified == modified
                         && self.store.blobs().has(hash).await.unwrap_or(false)
                     {
-                        // Condivisioni di prima della 0.2.0: lo SHA-256 si calcola una volta.
-                        let sha256 = match c.sha256.clone() {
-                            Some(s) => Some(s),
-                            None => {
-                                let p = path.clone();
-                                tokio::task::spawn_blocking(move || sha256_file(&p).ok())
-                                    .await
-                                    .ok()
-                                    .flatten()
+                        // Condivisioni di prima della 0.2.0: SHA-256 e controllo dei formati
+                        // cifrati si fanno una volta.
+                        let (sha256, protected) = match (c.sha256.clone(), c.protected.clone()) {
+                            (Some(s), Some(p)) => (Some(s), p),
+                            (s, _) => {
+                                let (sha, p) = analyze_file(&path, s.is_none()).await;
+                                (s.or(sha), p)
                             }
                         };
                         self.shares.lock().unwrap().insert(
@@ -1172,6 +1225,7 @@ impl App {
                                 size,
                                 hash: Some(c.hash.clone()),
                                 sha256,
+                                protected: Some(protected),
                                 state: crate::tr!("cli.app.shared"),
                                 modified,
                                 catalog_name: None,
@@ -1190,6 +1244,7 @@ impl App {
                     size,
                     hash: None,
                     sha256: None,
+                    protected: None,
                     state: crate::tr!("cli.app.hashing"),
                     modified,
                     catalog_name: None,
@@ -1205,15 +1260,12 @@ impl App {
                     mode: ImportMode::TryReference,
                 })
                 .await;
-            // Lo SHA-256 in una seconda lettura del file (lo store calcola solo il BLAKE3).
-            let sha256 = if added.is_ok() {
-                let p = path.clone();
-                tokio::task::spawn_blocking(move || sha256_file(&p).ok())
-                    .await
-                    .ok()
-                    .flatten()
+            // Lo SHA-256 in una seconda lettura del file (lo store calcola solo il BLAKE3), e
+            // il controllo dei formati cifrati sulle intestazioni.
+            let (sha256, protected) = if added.is_ok() {
+                analyze_file(&path, true).await
             } else {
-                None
+                (None, String::new())
             };
             let mut shares = self.shares.lock().unwrap();
             let Some(info) = shares.get_mut(&path) else {
@@ -1223,6 +1275,7 @@ impl App {
                 Ok(tag) => {
                     info.hash = Some(tag.hash.to_hex().to_string());
                     info.sha256 = sha256;
+                    info.protected = Some(protected);
                     info.state = crate::tr!("cli.app.shared");
                     drop(shares);
                     // Salvataggio ogni tanto: se l'app si chiude a metà di una scansione lunga,
@@ -1253,6 +1306,7 @@ impl App {
                     modified: s.modified,
                     hash: s.hash.clone()?,
                     sha256: s.sha256.clone(),
+                    protected: s.protected.clone(),
                 })
             })
             .collect();
@@ -1485,6 +1539,7 @@ impl App {
             wallet: Some(self.wallet.clone()),
             min_relays_to_spend: latens::credits::MIN_RELAYS_TO_SPEND,
             hide_sizes,
+            ranges: None,
         };
         // Errori della ricerca o del trasferimento (fonti o relay assenti): si riprova più
         // tardi. Errori dopo (salvataggio del file): si resta in errore.

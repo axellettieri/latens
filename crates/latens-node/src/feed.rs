@@ -11,13 +11,31 @@ use crate::catalog::Identity;
 use crate::relays::verify;
 
 /// Versione del formato dei blocchi.
-pub const FEED_VERSION: u8 = 2;
+pub const FEED_VERSION: u8 = 3;
 
 /// Dimensione massima di un blocco codificato.
 pub const MAX_BLOCK_BYTES: usize = 256 * 1024;
 
 /// Lunghezza massima di un nome, in byte UTF-8.
 pub const MAX_NAME_BYTES: usize = 160;
+
+/// Campi aggiuntivi (tipo, valore) per gli usi futuri: chi non conosce un tipo lo ignora, così
+/// aggiungere un campo non rompe la compatibilità. Entro [`MAX_OP_EXT_BYTES`] per voce e
+/// [`MAX_BLOCK_EXT_BYTES`] per blocco.
+pub type Ext = Vec<(u16, Vec<u8>)>;
+pub const MAX_OP_EXT_BYTES: usize = 64;
+pub const MAX_BLOCK_EXT_BYTES: usize = 1024;
+
+/// Segni dichiarati da chi pubblica, nel campo `flags` di una voce. I bit sconosciuti si
+/// conservano e si ignorano.
+pub mod flags {
+    /// Contenuto cifrato o protetto da password (lo rileva il client di chi pubblica).
+    pub const PROTECTED: u32 = 1 << 0;
+}
+
+fn ext_len(ext: &Ext) -> usize {
+    ext.iter().map(|(_, v)| 2 + v.len()).sum()
+}
 
 /// Una modifica del registro.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,6 +50,9 @@ pub enum Op {
         /// SHA-256 del file (solo per i file), dichiarato da chi pubblica: serve a cercare un
         /// file con l'hash pubblicato dal sito ufficiale. Chi scarica lo ricontrolla.
         sha256: Option<Bytes32>,
+        /// Segni dichiarati da chi pubblica (vedi [`flags`]).
+        flags: u32,
+        ext: Ext,
     },
     /// Il pubblicatore non lo condivide più.
     Remove { hash: Bytes32 },
@@ -53,6 +74,7 @@ pub struct Block {
     /// tutto ciò che il registro diceva prima.
     pub snapshot: bool,
     pub ops: Vec<Op>,
+    pub ext: Ext,
     pub signature: Vec<u8>,
 }
 
@@ -68,6 +90,7 @@ impl Block {
             self.time,
             self.snapshot,
             &self.ops,
+            &self.ext,
         )));
         out
     }
@@ -90,12 +113,16 @@ impl Block {
                     size,
                     name,
                     sha256,
+                    flags,
+                    ext,
                 } => Op::Add {
                     hash,
                     kind,
                     size,
                     name: normalize_name(&name).0,
                     sha256,
+                    flags,
+                    ext,
                 },
                 other => other,
             })
@@ -109,9 +136,17 @@ impl Block {
             time,
             snapshot,
             ops,
+            ext: Vec::new(),
             signature: Vec::new(),
         };
         b.signature = identity.sign(&b.signing_bytes());
+        for op in &b.ops {
+            if let Op::Add { ext, .. } = op {
+                if ext_len(ext) > MAX_OP_EXT_BYTES {
+                    bail!("campi aggiuntivi della voce oltre il limite");
+                }
+            }
+        }
         if b.encode().len() > MAX_BLOCK_BYTES {
             bail!("blocco oltre {MAX_BLOCK_BYTES} byte: dividere le operazioni");
         }
@@ -138,10 +173,16 @@ impl Block {
         if !verify(&b.publisher, &b.signing_bytes(), &b.signature) {
             bail!("firma del blocco non valida");
         }
+        if ext_len(&b.ext) > MAX_BLOCK_EXT_BYTES {
+            bail!("campi aggiuntivi del blocco oltre il limite");
+        }
         for op in &b.ops {
-            if let Op::Add { name, .. } = op {
+            if let Op::Add { name, ext, .. } = op {
                 if name.len() > MAX_NAME_BYTES || name.is_empty() {
                     bail!("nome fuori dal limite");
+                }
+                if ext_len(ext) > MAX_OP_EXT_BYTES {
+                    bail!("campi aggiuntivi della voce oltre il limite");
                 }
             }
         }
@@ -163,8 +204,9 @@ pub fn build_blocks(
     snapshot: bool,
     ops: Vec<Op>,
 ) -> Result<Vec<Block>> {
-    // Una voce occupa al massimo ~32 + 1 + 10 + 2 + 160 byte: 1000 voci stanno ampiamente in 256 KiB.
-    const PER_BLOCK: usize = 1000;
+    // Una voce occupa al massimo ~32 + 1 + 10 + 2 + 160 + 33 + 5 + 64 + qualche byte di
+    // lunghezze, sotto i 320: 800 voci stanno in 256 KiB.
+    const PER_BLOCK: usize = 800;
     let mut out = Vec::new();
     let chunks: Vec<Vec<Op>> = if ops.is_empty() {
         vec![Vec::new()]
@@ -258,6 +300,8 @@ mod tests {
                 size: 10,
                 name: "debian-13.iso".into(),
                 sha256: None,
+                flags: 0,
+                ext: Vec::new(),
             }],
         )
         .unwrap();
@@ -271,6 +315,38 @@ mod tests {
     }
 
     #[test]
+    fn segni_e_campi_aggiuntivi_viaggiano_firmati() {
+        let id = ident();
+        let op = |ext: Ext| Op::Add {
+            hash: [2; 32],
+            kind: 0,
+            size: 5,
+            name: "x.7z".into(),
+            sha256: None,
+            // Un bit che oggi non conosciamo: si conserva.
+            flags: flags::PROTECTED | (1 << 20),
+            ext,
+        };
+        let b = Block::new(&id, 1, None, 1, false, vec![op(vec![(9, vec![1, 2, 3])])]).unwrap();
+        let back = Block::decode_checked(&b.encode()).unwrap();
+        assert_eq!(back, b);
+        assert!(Block::new(&id, 1, None, 1, false, vec![op(vec![(1, vec![0; 100])])]).is_err());
+        // Il caso peggiore sta nel limite del blocco.
+        let worst: Vec<Op> = (0..800u32)
+            .map(|i| Op::Add {
+                hash: *blake3::hash(&i.to_le_bytes()).as_bytes(),
+                kind: 1,
+                size: u64::MAX,
+                name: "é".repeat(80),
+                sha256: Some([7; 32]),
+                flags: u32::MAX,
+                ext: vec![(u16::MAX, vec![0; 62])],
+            })
+            .collect();
+        assert_eq!(build_blocks(&id, 1, None, 1, true, worst).unwrap().len(), 1);
+    }
+
+    #[test]
     fn molte_voci_in_piu_blocchi_incatenati() {
         let id = ident();
         let ops: Vec<Op> = (0..2500u32)
@@ -280,12 +356,14 @@ mod tests {
                 size: 1,
                 name: format!("file {i}.bin"),
                 sha256: None,
+                flags: 0,
+                ext: Vec::new(),
             })
             .collect();
         let blocks = build_blocks(&id, 1, None, 1, false, ops).unwrap();
-        assert_eq!(blocks.len(), 3);
+        assert_eq!(blocks.len(), 4);
         assert_eq!(blocks[1].prev, Some(blocks[0].hash()));
-        assert_eq!(blocks[2].seq, 3);
+        assert_eq!(blocks[3].seq, 4);
         for b in &blocks {
             assert!(b.encode().len() <= MAX_BLOCK_BYTES);
         }

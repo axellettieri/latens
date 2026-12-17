@@ -54,6 +54,8 @@ async fn announce_in_feed(
         size,
         name: name.to_string(),
         sha256: None,
+        flags: 0,
+        ext: Vec::new(),
     }];
     let block = build_blocks(identity, seq, None, now, true, ops)?
         .pop()
@@ -767,6 +769,7 @@ async fn main() -> Result<()> {
                 wallet: Some(Wallet::load(&net.data)),
                 min_relays_to_spend: latens::credits::MIN_RELAYS_TO_SPEND,
                 hide_sizes: false,
+                ranges: None,
             };
             let res = fetch(
                 &control,
@@ -950,6 +953,7 @@ async fn main() -> Result<()> {
                 wallet: Some(Wallet::load(&net.data)),
                 min_relays_to_spend: latens::credits::MIN_RELAYS_TO_SPEND,
                 hide_sizes,
+                ranges: None,
             };
             let kind = if folder {
                 ContentKind::Folder
@@ -1289,6 +1293,7 @@ async fn demo(
         wallet: None,
         min_relays_to_spend: latens::credits::MIN_RELAYS_TO_SPEND,
         hide_sizes,
+        ranges: None,
     };
     if let (Some(ms), Some(victim)) = (kill_provider_ms, first_store) {
         tokio::spawn(async move {
@@ -1448,6 +1453,7 @@ async fn demo_content(
         wallet: None,
         min_relays_to_spend: latens::credits::MIN_RELAYS_TO_SPEND,
         hide_sizes: false,
+        ranges: None,
     };
     if let Some(ms) = interrupt_ms {
         let first = tokio::time::timeout(
@@ -1636,6 +1642,7 @@ async fn demo_credits() -> Result<()> {
                 wallet: w,
                 min_relays_to_spend: 0,
                 hide_sizes: false,
+                ranges: None,
             };
             fetch(
                 &control,

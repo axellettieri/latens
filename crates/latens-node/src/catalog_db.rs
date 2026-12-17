@@ -63,6 +63,12 @@ CREATE TABLE IF NOT EXISTS kept_blocks (   -- blocchi dei registri altrui che co
     hash      BLOB NOT NULL,
     PRIMARY KEY (publisher, seq)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS banned (        -- hash delle liste firmate (BLAKE3 o SHA-256)
+    hk    INTEGER NOT NULL,
+    hash  BLOB NOT NULL,
+    list  INTEGER NOT NULL,            -- numero della lista (vedi crate::lists)
+    PRIMARY KEY (hk, hash, list)
+) WITHOUT ROWID;
 CREATE VIRTUAL TABLE IF NOT EXISTS names_fts USING fts5(
     name, content='names', content_rowid='id', columnsize=0,
     tokenize='unicode61 remove_diacritics 2'
@@ -89,6 +95,31 @@ pub struct Hit {
     pub confidence: u8,
     /// SHA-256 dichiarato, se c'è.
     pub sha256: Option<Bytes32>,
+    /// Fonti vive che dichiarano il contenuto cifrato o protetto.
+    pub declared_protected: u64,
+    /// Segni decisi da questo nodo (vedi [`local_flags`]).
+    pub local_flags: u32,
+    /// Liste firmate che contengono questo contenuto (numeri delle liste).
+    pub lists: Vec<u32>,
+}
+
+/// Segni decisi da questo nodo per una release (colonna `releases.lflags`): restano qui.
+pub mod local_flags {
+    /// Campionata dalla rete: inizio e fine controllati.
+    pub const SAMPLED: u32 = 1 << 0;
+    /// Il campione ha mostrato un formato cifrato.
+    pub const SAMPLED_PROTECTED: u32 = 1 << 1;
+}
+
+impl Hit {
+    /// Protetta (cifrata): decide il nostro campione se c'è, altrimenti la maggioranza delle
+    /// fonti (il controllo di chi pubblica dà lo stesso esito su tutti i client onesti).
+    pub fn is_protected(&self) -> bool {
+        if self.local_flags & local_flags::SAMPLED != 0 {
+            return self.local_flags & local_flags::SAMPLED_PROTECTED != 0;
+        }
+        self.declared_protected * 2 > self.sources
+    }
 }
 
 /// L'hash in esadecimale (64 caratteri), se la ricerca è un hash.
@@ -221,6 +252,8 @@ impl CatalogDb {
                     size,
                     name,
                     sha256,
+                    flags,
+                    ..
                 } => {
                     let rid = release_id(&tx, hash, Some((*size, *kind)))?.unwrap_or(0);
                     if let (Some(sha), 0) = (sha256, *kind) {
@@ -250,8 +283,9 @@ impl CatalogDb {
                     }
                     let nid = name_id(&tx, &name)?;
                     tx.execute(
-                        "INSERT OR REPLACE INTO sources(release, publisher, name) VALUES (?1, ?2, ?3)",
-                        params![rid, pid, nid],
+                        "INSERT OR REPLACE INTO sources(release, publisher, name, flags)
+                         VALUES (?1, ?2, ?3, ?4)",
+                        params![rid, pid, nid, *flags as i64],
                     )?;
                     if !exists {
                         active += 1;
@@ -564,18 +598,21 @@ impl CatalogDb {
             "SELECT r.id, r.hash, r.size, r.kind,
                     (SELECT COUNT(*) FROM sources s JOIN publishers p ON p.id = s.publisher
                      WHERE s.release = r.id AND p.blocked = 0 AND p.online = 1
-                           AND p.last_seen >= ?3) AS live
+                           AND p.last_seen >= ?3) AS live,
+                    (SELECT COUNT(*) FROM sources s JOIN publishers p ON p.id = s.publisher
+                     WHERE s.release = r.id AND p.blocked = 0 AND p.online = 1
+                           AND p.last_seen >= ?3 AND s.flags & 1 = 1) AS prot
              FROM releases r
              WHERE (r.hk = ?1 AND r.hash = ?2) OR (r.sk = ?1 AND r.sha = ?2)",
         )?;
-        let rows: Vec<(i64, Vec<u8>, i64, i64, i64)> = stmt
+        let rows: Vec<(i64, Vec<u8>, i64, i64, i64, i64)> = stmt
             .query_map(params![hk(h), &h[..], alive_since], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
             })?
             .collect::<std::result::Result<_, _>>()?;
         drop(stmt);
         let mut out = Vec::new();
-        for (rid, hash, size, kind, live) in rows {
+        for (rid, hash, size, kind, live, prot) in rows {
             if live == 0 {
                 continue;
             }
@@ -588,7 +625,102 @@ impl CatalogDb {
                 sources: live as u64,
                 confidence: 100,
                 sha256: self.release_sha(&hash),
+                declared_protected: prot as u64,
+                local_flags: self.local_flags(&hash),
+                lists: self.lists_of(&hash),
             });
+        }
+        Ok(out)
+    }
+
+    /// Segni decisi da questo nodo per una release.
+    pub fn local_flags(&self, hash: &Bytes32) -> u32 {
+        self.conn
+            .query_row(
+                "SELECT lflags FROM releases WHERE hk = ?1 AND hash = ?2",
+                params![hk(hash), &hash[..]],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|v| v as u32)
+            .unwrap_or(0)
+    }
+
+    /// Aggiunge segni locali a una release (esito del campionamento).
+    pub fn set_local_flags(&self, hash: &Bytes32, set: u32, clear: u32) -> Result<()> {
+        self.conn.execute(
+            "UPDATE releases SET lflags = (lflags & ~?3) | ?4 WHERE hk = ?1 AND hash = ?2",
+            params![hk(hash), &hash[..], clear as i64, set as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Liste firmate che contengono la release, per il suo BLAKE3 o il suo SHA-256.
+    pub fn lists_of(&self, hash: &Bytes32) -> Vec<u32> {
+        let sha = self.release_sha(hash);
+        let mut out = Vec::new();
+        for h in std::iter::once(*hash).chain(sha) {
+            if let Ok(mut st) = self
+                .conn
+                .prepare_cached("SELECT list FROM banned WHERE hk = ?1 AND hash = ?2")
+            {
+                if let Ok(rows) = st.query_map(params![hk(&h), &h[..]], |r| r.get::<_, i64>(0)) {
+                    out.extend(rows.flatten().map(|l| l as u32));
+                }
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// Sostituisce gli hash di una lista firmata.
+    pub fn set_list(&mut self, list: u32, hashes: &[Bytes32]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM banned WHERE list = ?1", [list as i64])?;
+        {
+            let mut st = tx.prepare(
+                "INSERT OR IGNORE INTO banned(hk, hash, list) VALUES (?1, ?2, ?3)",
+            )?;
+            for h in hashes {
+                st.execute(params![hk(h), &h[..], list as i64])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Toglie le liste che non sono più tra quelle note.
+    pub fn retain_lists(&self, keep: &[u32]) -> Result<()> {
+        let keep: Vec<String> = keep.iter().map(|l| l.to_string()).collect();
+        self.conn.execute(
+            &format!(
+                "DELETE FROM banned WHERE list NOT IN ({})",
+                if keep.is_empty() { "-1".to_string() } else { keep.join(",") }
+            ),
+            [],
+        )?;
+        Ok(())
+    }
+
+    /// Release del catalogo non ancora campionate, con fonti vive: (hash, dimensione, tipo).
+    /// Prima le più diffuse (quelle che più persone troveranno).
+    pub fn to_sample(&self, now: u64, limit: usize) -> Result<Vec<(Bytes32, u64, u8)>> {
+        let alive_since = now.saturating_sub(LIVENESS_SECS) as i64;
+        let mut st = self.conn.prepare(
+            "SELECT r.hash, r.size, r.kind FROM releases r
+             JOIN sources s ON s.release = r.id JOIN publishers p ON p.id = s.publisher
+             WHERE r.lflags & 1 = 0 AND p.blocked = 0 AND p.online = 1 AND p.last_seen >= ?1
+             GROUP BY r.id ORDER BY COUNT(*) DESC LIMIT ?2",
+        )?;
+        let rows = st.query_map(params![alive_since, limit as i64], |r| {
+            Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            let (h, size, kind) = r?;
+            if let Ok(h) = Bytes32::try_from(h) {
+                out.push((h, size as u64, kind as u8));
+            }
         }
         Ok(out)
     }
@@ -634,7 +766,8 @@ impl CatalogDb {
                            JOIN m ON s.name = m.nid JOIN live ON live.id = s.publisher)
              SELECT r.id, r.hash, r.size, r.kind,
                     SUM(CASE WHEN s.name IN (SELECT nid FROM m) THEN 1 ELSE 0 END) AS matched,
-                    COUNT(*) AS total
+                    COUNT(*) AS total,
+                    SUM(s.flags & 1) AS prot
              FROM cand c
              JOIN releases r ON r.id = c.release
              JOIN sources s ON s.release = r.id
@@ -651,11 +784,12 @@ impl CatalogDb {
                 r.get::<_, i64>(3)?,
                 r.get::<_, i64>(4)?,
                 r.get::<_, i64>(5)?,
+                r.get::<_, i64>(6)?,
             ))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (rid, hash, size, kind, matched, total) = row?;
+            let (rid, hash, size, kind, matched, total, prot) = row?;
             let name = self.top_name(rid, alive_since)?.unwrap_or_default();
             let hash: Bytes32 = hash.try_into().unwrap_or([0; 32]);
             out.push(Hit {
@@ -666,6 +800,9 @@ impl CatalogDb {
                 sources: total as u64,
                 confidence: ((matched * 100) / total.max(1)) as u8,
                 sha256: self.release_sha(&hash),
+                declared_protected: prot as u64,
+                local_flags: self.local_flags(&hash),
+                lists: self.lists_of(&hash),
             });
         }
         Ok(out)
@@ -808,6 +945,16 @@ fn migrate(c: &Connection) -> Result<()> {
              ALTER TABLE releases ADD COLUMN sk INTEGER;",
         )?;
     }
+    let has_flags: bool = c
+        .prepare("SELECT 1 FROM pragma_table_info('sources') WHERE name = 'flags'")?
+        .exists([])?;
+    if !has_flags {
+        // Segni dichiarati da ciascuna fonte, segni decisi da questo nodo per la release.
+        c.execute_batch(
+            "ALTER TABLE sources ADD COLUMN flags INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE releases ADD COLUMN lflags INTEGER NOT NULL DEFAULT 0;",
+        )?;
+    }
     c.execute_batch(
         "CREATE INDEX IF NOT EXISTS releases_by_sk ON releases(sk) WHERE sk IS NOT NULL;",
     )?;
@@ -867,6 +1014,8 @@ mod tests {
             size: 1000 * n as u64,
             name: name.into(),
             sha256: None,
+            flags: 0,
+            ext: Vec::new(),
         }
     }
 
@@ -987,6 +1136,8 @@ mod tests {
                 size: 1,
                 name: format!("voce {i}.bin"),
                 sha256: None,
+                flags: 0,
+                ext: Vec::new(),
             })
             .collect();
         publish(&mut db, &a, ops);
@@ -1065,6 +1216,8 @@ mod misura {
                     size: 700 << 20,
                     name,
                     sha256: None,
+                    flags: 0,
+                    ext: Vec::new(),
                 });
             }
             let b = Block {
@@ -1076,6 +1229,7 @@ mod misura {
                 time: 1,
                 snapshot: false,
                 ops,
+                ext: vec![],
                 signature: vec![],
             };
             // Niente tetto per pubblicatore nuovo nella misura.
@@ -1144,6 +1298,8 @@ mod sha_tests {
                 size: 42,
                 name: "debian-13.iso".into(),
                 sha256: Some(sha),
+                flags: 0,
+                ext: Vec::new(),
             }],
         )
         .unwrap();
@@ -1176,6 +1332,8 @@ mod space_tests {
                 size: 1,
                 name: format!("file {n}.bin"),
                 sha256: None,
+                flags: 0,
+                ext: Vec::new(),
             })
             .collect();
         let b = Block::new(id, 1, None, now, true, ops).unwrap();

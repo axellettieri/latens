@@ -273,6 +273,7 @@ pub async fn simulate(cfg: SimConfig) -> Result<()> {
                 wallet: None,
                 min_relays_to_spend: usize::MAX,
                 hide_sizes: d % 2 == 0,
+                ranges: None,
             };
             let r = fetch(
                 &control,
@@ -330,6 +331,7 @@ pub async fn simulate(cfg: SimConfig) -> Result<()> {
                         wallet: None,
                         min_relays_to_spend: usize::MAX,
                         hide_sizes: false,
+                        ranges: None,
                     };
                     let store = MemStore::new();
                     let r = fetch(

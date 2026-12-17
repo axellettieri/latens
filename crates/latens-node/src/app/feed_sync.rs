@@ -88,6 +88,9 @@ pub struct LocalFeed {
     /// SHA-256 annunciato per ciascuna voce (hash esadecimale → SHA-256 esadecimale).
     #[serde(default)]
     pub sha: BTreeMap<String, String>,
+    /// Segni dichiarati per ciascuna voce (solo quelli diversi da zero).
+    #[serde(default)]
+    pub flags: BTreeMap<String, u32>,
 }
 
 impl LocalFeed {
@@ -143,6 +146,24 @@ impl App {
             .filter_map(|s| Some((s.hash.clone()?, s.sha256.clone()?)))
             .filter(|(h, _)| wanted.get(h).is_some_and(|(k, _, _)| *k == 0))
             .collect();
+        // Segni dichiarati (vedi crate::feed::flags): file e cartelle con un formato cifrato.
+        let mut flag_map: BTreeMap<String, u32> = BTreeMap::new();
+        for s in self.shares.lock().unwrap().values() {
+            if let (Some(h), Some(p)) = (&s.hash, &s.protected) {
+                if !p.is_empty() {
+                    flag_map.insert(h.clone(), crate::feed::flags::PROTECTED);
+                }
+            }
+        }
+        for f in self.folders.lock().unwrap().values() {
+            if let (Some(h), Some(p)) = (&f.hash, &f.protected) {
+                if !p.is_empty() {
+                    flag_map.insert(h.clone(), crate::feed::flags::PROTECTED);
+                }
+            }
+        }
+        flag_map.retain(|h, _| wanted.contains_key(h));
+        let flag_of = |h: &str| flag_map.get(h).copied().unwrap_or(0);
         let sha_bytes = |h: &str| {
             shas.get(h)
                 .and_then(|s| crate::catalog_db::parse_hash_query(s))
@@ -152,6 +173,7 @@ impl App {
         for (h, (kind, size, name)) in &wanted {
             if feed.entries.get(h) != Some(&(*kind, *size, name.clone()))
                 || feed.sha.get(h) != shas.get(h)
+                || feed.flags.get(h).copied().unwrap_or(0) != flag_of(h)
             {
                 if let Ok(hash) = h.parse::<Hash>() {
                     ops.push(Op::Add {
@@ -160,6 +182,8 @@ impl App {
                         size: *size,
                         name: name.clone(),
                         sha256: sha_bytes(h),
+                        flags: flag_of(h),
+                        ext: Vec::new(),
                     });
                 }
             }
@@ -193,6 +217,8 @@ impl App {
                         size: *size,
                         name: name.clone(),
                         sha256: sha_bytes(h),
+                        flags: flag_of(h),
+                        ext: Vec::new(),
                     })
                 })
                 .collect()
@@ -235,6 +261,7 @@ impl App {
         }
         feed.entries = wanted;
         feed.sha = shas;
+        feed.flags = flag_map;
         feed.save(&self.data_dir);
         *self.feed.lock().unwrap() = feed;
         self.publish_own_head(true).await
@@ -505,6 +532,7 @@ impl App {
             wallet: None,
             min_relays_to_spend: usize::MAX,
             hide_sizes: false,
+            ranges: None,
         };
         fetch(
             &control,
@@ -620,6 +648,8 @@ mod tests {
             size: 1,
             name: format!("file {n}.bin"),
             sha256: None,
+            flags: 0,
+            ext: Vec::new(),
         }
     }
 
@@ -678,7 +708,7 @@ mod tests {
             snapshot: None,
             net: HashMap::new(),
         };
-        // Fotografia di 2500 voci (3 blocchi), poi due blocchi di modifiche.
+        // Fotografia di 2500 voci (4 blocchi), poi due blocchi di modifiche.
         w.write(true, (0..2500).map(add).collect());
         w.write(false, vec![add(9000)]);
         w.write(
@@ -689,9 +719,9 @@ mod tests {
         );
         let mut db = CatalogDb::open_in_memory().unwrap();
         db.heartbeat(&w.id.public(), 1, true).unwrap();
-        // Nodo nuovo: risale fino alla fotografia, 5 blocchi. Tetto per pubblicatore nuovo:
+        // Nodo nuovo: risale fino alla fotografia, 6 blocchi. Tetto per pubblicatore nuovo:
         // nel test il pubblicatore risulta vecchio (prima vista all'ora 1, applicato all'ora 1)...
-        assert_eq!(sync(&mut db, &w).await, 5);
+        assert_eq!(sync(&mut db, &w).await, 6);
         // ...quindi controlliamo solo la testa copiata.
         assert_eq!(db.head(&w.id.public()).unwrap().unwrap().0, w.seq);
         // Un blocco in più: si scarica solo quello.
