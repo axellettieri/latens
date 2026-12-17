@@ -111,7 +111,11 @@ pub async fn simulate(cfg: SimConfig) -> Result<()> {
         "identità (prova di lavoro, in cache in {})...",
         cfg.cache_dir.display()
     );
-    let relay_ids = identities(&cfg, "relay", cfg.relays).await?;
+    let relay_ids: Vec<std::sync::Arc<relays::PowIdentity>> = identities(&cfg, "relay", cfg.relays)
+        .await?
+        .into_iter()
+        .map(std::sync::Arc::new)
+        .collect();
     let pub_ids: Vec<Identity> =
         identities(&cfg, "pseudonimo", cfg.publishers + cfg.ghost_publishers)
             .await?
@@ -123,8 +127,15 @@ pub async fn simulate(cfg: SimConfig) -> Result<()> {
     let mut servers: Vec<Option<RelayHandle>> = Vec::new();
     let mut urls = Vec::new();
     for id in &relay_ids {
-        let (s, url) =
-            data::spawn_relay(([127, 0, 0, 1], 0).into(), vec![], RelayLimits::default()).await?;
+        let signer: data::RelaySigner = {
+            let id = id.clone();
+            std::sync::Arc::new(move |m: &[u8]| id.sign(m))
+        };
+        let limits = RelayLimits {
+            signer: Some(signer),
+            ..Default::default()
+        };
+        let (s, url) = data::spawn_relay(([127, 0, 0, 1], 0).into(), vec![], limits).await?;
         let u = latens::directory::canonical(url.as_str());
         relays::announce(&control, id, &u, 0, vec![], vec![]).await?;
         urls.push(u);

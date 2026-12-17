@@ -566,9 +566,12 @@ fn own_local(url: &str) -> Option<SocketAddr> {
 }
 
 const RECHECK: Duration = Duration::from_secs(10 * 60);
-/// Prove nuove al massimo per giro, scelte a caso, e quante insieme: la directory la può
-/// riempire chiunque, e senza tetto ogni nodo "bombarderebbe" gli indirizzi annunciati.
-const MAX_CHECKS_PER_REFRESH: usize = 24;
+/// Prove al massimo per giro e quante insieme. La directory la può riempire chiunque: gli
+/// indirizzi che falliscono (anche quelli di vittime annunciate apposta) si riprovano sempre
+/// più di rado, fino a una volta ogni 12 ore. Il tetto per giro è alto perché tutti i nodi
+/// devono arrivare a conoscere gli stessi relay (il relay di un trasferimento si sceglie tra
+/// quelli in comune); prima si riprovano quelli già riusciti, poi gli altri a caso.
+const MAX_CHECKS_PER_REFRESH: usize = 256;
 const PARALLEL_CHECKS: usize = 8;
 
 /// Dopo `fails` fallimenti di fila si riprova dopo 10 minuti, poi 20, 40... fino a 12 ore.
@@ -680,15 +683,17 @@ impl RelayBook {
                     if ok {
                         alive.push(url.clone());
                     }
-                    to_check.push(key);
+                    to_check.push((!ok, key));
                 }
-                None => to_check.push(key),
+                None => to_check.push((true, key)),
             }
         }
         to_check.sort();
         to_check.dedup();
         shuffle(&mut to_check);
+        to_check.sort_by_key(|(untested, _)| *untested);
         to_check.truncate(MAX_CHECKS_PER_REFRESH);
+        let to_check: Vec<String> = to_check.into_iter().map(|(_, k)| k).collect();
         let slots = Arc::new(tokio::sync::Semaphore::new(PARALLEL_CHECKS));
         for key in to_check {
             let Some((url, node)) = node_of.get(&key).cloned() else {
