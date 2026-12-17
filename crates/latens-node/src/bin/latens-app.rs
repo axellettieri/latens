@@ -178,7 +178,7 @@ mod tray {
                         // Dal file: il token può essere cambiato dall'avvio.
                         let current =
                             std::fs::read_to_string(&url_file).unwrap_or_else(|_| url.clone());
-                        let _ = open::that(web::launch_url(&current));
+                        let _ = open::that(latens_node::web::launch_url(&current));
                     } else if e.id == quit_id {
                         tray.take();
                         on_quit();
