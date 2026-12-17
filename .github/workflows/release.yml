@@ -6,7 +6,7 @@ on:
   push:
     tags: ["v*"]
     # Prove dei pacchetti durante la fase 11: solo artefatti, nessuna release.
-    branches: ["fase-11"]
+    branches: ["fase-11", "fase-12"]
     paths: [".github/workflows/release.yml", "packaging/**"]
   workflow_dispatch:
 
