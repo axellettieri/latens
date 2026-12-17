@@ -24,7 +24,7 @@ latens = { path = "../.." }
 iroh = "1.7"
 iroh-relay = { version = "1.7", features = ["server"] }
 iroh-blobs = "0.105"
-veilid-core = "0.5.8"
+veilid-core = "0.6.0"
 tokio = { version = "1", features = ["full"] }
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
@@ -42,7 +42,7 @@ blind-rsa-signatures = "0.19"
 sysinfo = { version = "0.40", default-features = false, features = ["network"] }
 socket2 = { version = "0.6", features = ["all"] }
 sys-locale = "0.3"
-rusqlite = { version = "0.39", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
 unicode-normalization = "0.1.26"
 
 [target.'cfg(windows)'.dependencies]

@@ -1,3 +1,4 @@
+#![recursion_limit = "256"]
 //! Latens per l'uso quotidiano: icona vicino all'orologio e interfaccia nel browser.
 //!
 //! Su Windows non apre nessuna console. Menu dell'icona: "Apri Latens" ed "Esci".

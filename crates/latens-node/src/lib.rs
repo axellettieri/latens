@@ -1,3 +1,4 @@
+#![recursion_limit = "256"]
 //! Nodo Latens: piano di controllo (Veilid), piano dati (relay iroh), catalogo,
 //! e l'applicazione con interfaccia web per l'uso quotidiano.
 

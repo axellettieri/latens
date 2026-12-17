@@ -1,3 +1,4 @@
+#![recursion_limit = "256"]
 //! `latens` — nodo della rete Latens da riga di comando.
 
 use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Instant};
