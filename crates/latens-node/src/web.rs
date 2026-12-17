@@ -113,6 +113,16 @@ pub async fn serve(app: Arc<App>) -> Result<String> {
         .route("/review/name", post(review_name))
         .route("/review/ignore", post(review_ignore))
         .route("/config", get(get_config).post(set_config))
+        .route("/lists", get(lists_view))
+        .route("/lists/toggle", post(lists_toggle))
+        .route("/lists/issuer", post(lists_add_issuer))
+        .route("/lists/issuer/remove", post(lists_remove_issuer))
+        .route(
+            "/lists/import",
+            post(lists_import).layer(axum::extract::DefaultBodyLimit::max(
+                2 * crate::lists::MAX_LIST_BYTES + 1024,
+            )),
+        )
         .route("/i18n", get(i18n))
         .route("/pick", get(pick_available).post(pick))
         .route("/boot", post(new_boot))
@@ -443,6 +453,15 @@ struct HitView {
     verdict: crate::reputation::Verdict,
     /// SHA-256 dichiarato, in esadecimale.
     sha256: Option<String>,
+    /// Bollini (lista di un ente, protetta) dei segni con il filtro spento.
+    marks: Vec<crate::app::lists_sync::Mark>,
+}
+
+#[derive(Serialize)]
+struct SearchView {
+    hits: Vec<HitView>,
+    /// Risultati nascosti dai filtri attivi.
+    hidden: usize,
 }
 
 /// Una ricerca è in corso (solo allora `cancel` interrompe il database: l'interruzione
@@ -459,12 +478,12 @@ async fn cancel_search(State(ctx): State<Ctx>) -> StatusCode {
 async fn search(
     State(ctx): State<Ctx>,
     Query(q): Query<SearchQuery>,
-) -> Result<Json<Vec<HitView>>, (StatusCode, String)> {
+) -> Result<Json<SearchView>, (StatusCode, String)> {
     // Fuori dai thread del server web (la ricerca può durare), interrompibile da
     // `/search/cancel`.
     let app = ctx.app.clone();
     let query = q.q.clone();
-    let hits = tokio::task::spawn_blocking(move || {
+    let (hits, hidden) = tokio::task::spawn_blocking(move || {
         SEARCHING.store(true, std::sync::atomic::Ordering::SeqCst);
         let r = app.search(&query);
         SEARCHING.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -473,9 +492,11 @@ async fn search(
     .await
     .map_err(err)?
     .map_err(err)?;
-    Ok(Json(
-        hits.into_iter()
-            .map(|(h, verdict)| HitView {
+    Ok(Json(SearchView {
+        hidden,
+        hits: hits
+            .into_iter()
+            .map(|(h, verdict, marks)| HitView {
                 hash: hex(&h.hash),
                 kind: if h.kind == 1 { "cartella" } else { "file" },
                 name: h.name,
@@ -484,9 +505,10 @@ async fn search(
                 confidence: h.confidence,
                 verdict,
                 sha256: h.sha256.map(|s| hex(&s)),
+                marks,
             })
             .collect(),
-    ))
+    }))
 }
 
 #[derive(Deserialize)]
@@ -539,6 +561,9 @@ async fn add_download(
         return Ok(StatusCode::ACCEPTED);
     }
     let hash: Hash = d.hash.parse().map_err(err)?;
+    if let Some(why) = ctx.app.download_blocked(hash.as_bytes()) {
+        return Err((StatusCode::FORBIDDEN, why));
+    }
     let kind = if d.kind == "cartella" {
         crate::app::DlKind::Folder
     } else {
@@ -787,6 +812,9 @@ async fn set_config(
         // Impostazioni dei server, che l'interfaccia non mostra.
         cfg.bootstrap_server = cur.bootstrap_server;
         cfg.bootstrap_records = cur.bootstrap_records.clone();
+        // Enti e liste si gestiscono dal riquadro delle liste.
+        cfg.list_issuers = cur.list_issuers.clone();
+        cfg.disabled_lists = cur.disabled_lists.clone();
     }
     cfg.sanitize();
     cfg.save(&ctx.app.data_dir).map_err(err)?;
@@ -794,6 +822,110 @@ async fn set_config(
     crate::data::apply_transfer_limits(cfg.upload_limit_mbit, cfg.download_limit_mbit);
     crate::i18n::set_language(cfg.language.as_deref());
     *ctx.app.config.lock().unwrap() = cfg.clone();
-    ctx.app.rescan_now();
+    ctx.app.apply_lists();
     Ok(Json(cfg))
+}
+
+async fn lists_view(State(ctx): State<Ctx>) -> Json<Vec<crate::lists::IssuerView>> {
+    Json(ctx.app.issuers_view())
+}
+
+#[derive(Deserialize)]
+struct ListToggle {
+    key: String,
+    enabled: bool,
+}
+
+/// Cambia la configurazione e riapplica liste e filtri.
+fn update_config(ctx: &Ctx, f: impl FnOnce(&mut Config)) -> Result<(), (StatusCode, String)> {
+    {
+        let mut c = ctx.app.config.lock().unwrap();
+        f(&mut c);
+        c.save(&ctx.app.data_dir).map_err(err)?;
+    }
+    ctx.app.apply_lists();
+    Ok(())
+}
+
+async fn lists_toggle(
+    State(ctx): State<Ctx>,
+    Json(b): Json<ListToggle>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let key =
+        crate::lists::parse_key(&b.key).ok_or_else(|| err(crate::tr!("cli.lists.bad_key")))?;
+    let hex = crate::lists::hex(&key);
+    update_config(&ctx, |c| {
+        c.disabled_lists.retain(|d| !d.eq_ignore_ascii_case(&hex));
+        if !b.enabled {
+            c.disabled_lists.push(hex.clone());
+        }
+    })?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct IssuerBody {
+    key: String,
+    #[serde(default)]
+    name: String,
+}
+
+async fn lists_add_issuer(
+    State(ctx): State<Ctx>,
+    Json(b): Json<IssuerBody>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let key =
+        crate::lists::parse_key(&b.key).ok_or_else(|| err(crate::tr!("cli.lists.bad_key")))?;
+    let name: String = b
+        .name
+        .trim()
+        .chars()
+        .take(crate::lists::MAX_LIST_NAME)
+        .collect();
+    if name.is_empty() {
+        return Err(err(crate::tr!("cli.lists.need_name")));
+    }
+    let hex = crate::lists::hex(&key);
+    update_config(&ctx, |c| {
+        c.list_issuers.retain(|i| !i.key.eq_ignore_ascii_case(&hex));
+        c.list_issuers.push(crate::config::ListIssuer {
+            key: hex.clone(),
+            name,
+        });
+    })?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn lists_remove_issuer(
+    State(ctx): State<Ctx>,
+    Json(b): Json<IssuerBody>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    update_config(&ctx, |c| {
+        c.list_issuers
+            .retain(|i| !i.key.eq_ignore_ascii_case(b.key.trim()))
+    })?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct ListImport {
+    /// La lista in esadecimale.
+    data: String,
+}
+
+async fn lists_import(
+    State(ctx): State<Ctx>,
+    Json(b): Json<ListImport>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let s = b.data.trim();
+    if s.len() % 2 != 0 || s.len() > 2 * crate::lists::MAX_LIST_BYTES {
+        return Err(err(crate::tr!("cli.lists.bad_file")));
+    }
+    let bytes: Vec<u8> = (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16))
+        .collect::<Result<_, _>>()
+        .map_err(|_| err(crate::tr!("cli.lists.bad_file")))?;
+    ctx.app.import_list(&bytes).await.map_err(err)?;
+    Ok(StatusCode::NO_CONTENT)
 }

@@ -109,6 +109,9 @@ pub mod local_flags {
     pub const SAMPLED: u32 = 1 << 0;
     /// Il campione ha mostrato un formato cifrato.
     pub const SAMPLED_PROTECTED: u32 = 1 << 1;
+    /// Campionamento tentato senza esito (fornitore assente, intestazione fuori dai pezzi,
+    /// cartella): non si riprova.
+    pub const SAMPLE_TRIED: u32 = 1 << 2;
 }
 
 impl Hit {
@@ -607,7 +610,14 @@ impl CatalogDb {
         )?;
         let rows: Vec<(i64, Vec<u8>, i64, i64, i64, i64)> = stmt
             .query_map(params![hk(h), &h[..], alive_since], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
             })?
             .collect::<std::result::Result<_, _>>()?;
         drop(stmt);
@@ -673,14 +683,31 @@ impl CatalogDb {
         out
     }
 
+    /// Liste che contengono uno di questi hash (BLAKE3 o SHA-256), anche fuori dal catalogo.
+    pub fn banned_for(&self, hashes: &[Bytes32]) -> Vec<u32> {
+        let mut out = Vec::new();
+        for h in hashes {
+            if let Ok(mut st) = self
+                .conn
+                .prepare_cached("SELECT list FROM banned WHERE hk = ?1 AND hash = ?2")
+            {
+                if let Ok(rows) = st.query_map(params![hk(h), &h[..]], |r| r.get::<_, i64>(0)) {
+                    out.extend(rows.flatten().map(|l| l as u32));
+                }
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
     /// Sostituisce gli hash di una lista firmata.
     pub fn set_list(&mut self, list: u32, hashes: &[Bytes32]) -> Result<()> {
         let tx = self.conn.transaction()?;
         tx.execute("DELETE FROM banned WHERE list = ?1", [list as i64])?;
         {
-            let mut st = tx.prepare(
-                "INSERT OR IGNORE INTO banned(hk, hash, list) VALUES (?1, ?2, ?3)",
-            )?;
+            let mut st =
+                tx.prepare("INSERT OR IGNORE INTO banned(hk, hash, list) VALUES (?1, ?2, ?3)")?;
             for h in hashes {
                 st.execute(params![hk(h), &h[..], list as i64])?;
             }
@@ -695,7 +722,11 @@ impl CatalogDb {
         self.conn.execute(
             &format!(
                 "DELETE FROM banned WHERE list NOT IN ({})",
-                if keep.is_empty() { "-1".to_string() } else { keep.join(",") }
+                if keep.is_empty() {
+                    "-1".to_string()
+                } else {
+                    keep.join(",")
+                }
             ),
             [],
         )?;
@@ -709,11 +740,15 @@ impl CatalogDb {
         let mut st = self.conn.prepare(
             "SELECT r.hash, r.size, r.kind FROM releases r
              JOIN sources s ON s.release = r.id JOIN publishers p ON p.id = s.publisher
-             WHERE r.lflags & 1 = 0 AND p.blocked = 0 AND p.online = 1 AND p.last_seen >= ?1
+             WHERE r.lflags & 5 = 0 AND p.blocked = 0 AND p.online = 1 AND p.last_seen >= ?1
              GROUP BY r.id ORDER BY COUNT(*) DESC LIMIT ?2",
         )?;
         let rows = st.query_map(params![alive_since, limit as i64], |r| {
-            Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+            Ok((
+                r.get::<_, Vec<u8>>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
         })?;
         let mut out = Vec::new();
         for r in rows {
@@ -1314,6 +1349,84 @@ mod sha_tests {
         assert_eq!(db.search(&q2, now, 10).unwrap().len(), 1);
         db.clear_sha(&[5; 32]).unwrap();
         assert!(db.search(&q, now, 10).unwrap().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod marks_tests {
+    use super::*;
+    use crate::catalog::Identity;
+    use crate::feed::{flags, Block, Op};
+
+    fn publish(db: &mut CatalogDb, now: u64, name: &str, f: u32) {
+        let dir = tempfile::tempdir().unwrap();
+        let id = Identity::load_or_create(dir.path()).unwrap();
+        let b = Block::new(
+            &id,
+            1,
+            None,
+            now,
+            true,
+            vec![Op::Add {
+                hash: [5; 32],
+                kind: 0,
+                size: 42,
+                name: name.into(),
+                sha256: Some([6; 32]),
+                flags: f,
+                ext: Vec::new(),
+            }],
+        )
+        .unwrap();
+        db.heartbeat(&id.public(), now, true).unwrap();
+        db.apply_block(&b, now).unwrap();
+    }
+
+    #[test]
+    fn protetta_per_maggioranza_o_per_campione() {
+        let mut db = CatalogDb::open_in_memory().unwrap();
+        let now = local_now();
+        // Un pubblicatore dichiara "protetta", due no: non lo è.
+        publish(&mut db, now, "archivio.7z", flags::PROTECTED);
+        publish(&mut db, now, "archivio.7z", 0);
+        publish(&mut db, now, "archivio.7z", 0);
+        let h = &db.search("archivio", now, 10).unwrap()[0];
+        assert_eq!((h.sources, h.declared_protected), (3, 1));
+        assert!(!h.is_protected());
+        // Il nostro campione decide su tutto.
+        db.set_local_flags(
+            &[5; 32],
+            local_flags::SAMPLED | local_flags::SAMPLED_PROTECTED,
+            0,
+        )
+        .unwrap();
+        assert!(db.search("archivio", now, 10).unwrap()[0].is_protected());
+        // Già campionata: non torna tra quelle da campionare.
+        assert!(db.to_sample(now, 10).unwrap().is_empty());
+        db.set_local_flags(
+            &[5; 32],
+            local_flags::SAMPLED,
+            local_flags::SAMPLED_PROTECTED,
+        )
+        .unwrap();
+        assert!(!db.search("archivio", now, 10).unwrap()[0].is_protected());
+    }
+
+    #[test]
+    fn liste_per_blake3_e_sha256() {
+        let mut db = CatalogDb::open_in_memory().unwrap();
+        let now = local_now();
+        publish(&mut db, now, "file.bin", 0);
+        assert!(db.search("file", now, 10).unwrap()[0].lists.is_empty());
+        // Lista 7 con il BLAKE3, lista 9 con lo SHA-256.
+        db.set_list(7, &[[5; 32]]).unwrap();
+        db.set_list(9, &[[6; 32], [1; 32]]).unwrap();
+        assert_eq!(db.search("file", now, 10).unwrap()[0].lists, vec![7, 9]);
+        assert_eq!(db.banned_for(&[[1; 32]]), vec![9]);
+        // Nuova versione della lista 9 senza quell'hash; lista 7 tolta.
+        db.set_list(9, &[[2; 32]]).unwrap();
+        db.retain_lists(&[9]).unwrap();
+        assert!(db.search("file", now, 10).unwrap()[0].lists.is_empty());
     }
 }
 

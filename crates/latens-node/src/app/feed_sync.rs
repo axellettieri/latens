@@ -274,13 +274,14 @@ impl App {
         };
         let feed = self.feed.lock().unwrap().clone();
         let now = now_secs();
-        let head = Head::new(
+        let head = Head::with_ext(
             &self.identity,
             feed.seq,
             feed.last_block,
             feed.snapshot,
             now,
             online,
+            self.list_pointers_ext(),
         );
         let res = heads::publish_head(&control, &head, feed.head_slot, now).await;
         {
@@ -378,6 +379,15 @@ impl App {
         let now = now_secs();
         let (all, failed, foreign) = heads::read_all(&control, now, 8).await;
         let seen = all.len();
+        // Liste firmate annunciate nelle teste: si scaricano quelle più nuove delle nostre.
+        let pointers: Vec<crate::lists::ListPointer> = all
+            .iter()
+            .flat_map(|h| crate::lists::pointers_in(&h.ext))
+            .collect();
+        {
+            let me = self.clone();
+            tokio::spawn(async move { me.fetch_lists(pointers).await });
+        }
         let me = self.identity.public();
         let own_missing = failed == 0 && !all.iter().any(|h| h.publisher == me);
         // Avviso di versione nuova: almeno metà dei nodi accesi (e almeno 2) ne ha una più

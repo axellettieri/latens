@@ -57,6 +57,40 @@ pub struct Config {
     pub hide_sizes: bool,
     /// Lingua dell'interfaccia (codice, es. "it"); `None` = quella del sistema.
     pub language: Option<String>,
+    /// Filtro delle release cifrate o protette da password: attivo, non si vedono nella
+    /// ricerca, non si scaricano e non si servono.
+    pub filter_protected: bool,
+    /// Liste firmate disattivate (chiave dell'ente in esadecimale): le loro release si vedono
+    /// con il bollino invece di sparire.
+    pub disabled_lists: Vec<String>,
+    /// Enti in più di cui accettare le liste, oltre a quelli inclusi nell'app.
+    pub list_issuers: Vec<ListIssuer>,
+    /// Campionamento dalla rete: inizio e fine di qualche release, per riconoscere quelle
+    /// cifrate anche se chi pubblica non lo dichiara. Solo in memoria.
+    pub sample_network: bool,
+}
+
+/// Un ente che firma liste di hash.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ListIssuer {
+    /// Chiave pubblica ed25519, in esadecimale.
+    pub key: String,
+    /// Nome mostrato nei bollini.
+    pub name: String,
+}
+
+/// Porte per un'installazione nuova: scelte a caso una volta (la coppia 5150/3340 sarebbe una
+/// firma riconoscibile). I bootstrap restano sulle porte note, scritte nell'app.
+pub fn random_ports() -> (u16, u16) {
+    let mut b = [0u8; 4];
+    let _ = getrandom::fill(&mut b);
+    let pick = |x: u16| 20000 + x % 40000;
+    let veilid = pick(u16::from_le_bytes([b[0], b[1]]));
+    let mut relay = pick(u16::from_le_bytes([b[2], b[3]]));
+    if relay == veilid {
+        relay = 20000 + (relay - 20000 + 1) % 40000;
+    }
+    (veilid, relay)
 }
 
 impl Default for Config {
@@ -82,6 +116,10 @@ impl Default for Config {
             max_uploads: 4,
             hide_sizes: false,
             language: None,
+            filter_protected: true,
+            disabled_lists: Vec::new(),
+            list_issuers: Vec::new(),
+            sample_network: true,
         }
     }
 }
@@ -100,7 +138,15 @@ impl Config {
         let mut cfg: Config = match std::fs::read(&path) {
             Ok(bytes) => serde_json::from_slice(&bytes)
                 .with_context(|| crate::tr!("cli.config.non_valido", path.display()))?,
-            Err(_) => Config::default(),
+            // Prima installazione: porte scelte a caso (modificabili nelle impostazioni).
+            Err(_) => {
+                let (veilid_port, relay_port) = random_ports();
+                Config {
+                    veilid_port,
+                    relay_port,
+                    ..Config::default()
+                }
+            }
         };
         cfg.sanitize();
         Ok(cfg)

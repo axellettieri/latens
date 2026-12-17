@@ -32,6 +32,14 @@ if [ "$MODE" = bootstrap ]; then
 else
   EXEC="/usr/local/bin/latens app --headless --data $HOME_DIR/latens-app"
   LOG="$HOME_DIR/latens-app.log"
+  # Dalla 0.2.0 un'installazione nuova sceglie le porte a caso: sui server restano quelle note
+  # (firewall e coda tc qui sotto usano 3340 e 5150).
+  if [ ! -f "$HOME_DIR/latens-app/config.json" ]; then
+    install -d -m 0700 -o "$USR" -g "$(id -gn "$USR")" "$HOME_DIR/latens-app"
+    printf '{"relay_port":3340,"veilid_port":5150}\n' > "$HOME_DIR/latens-app/config.json"
+    chown "$USR:$(id -gn "$USR")" "$HOME_DIR/latens-app/config.json"
+    chmod 0600 "$HOME_DIR/latens-app/config.json"
+  fi
 fi
 
 cat > /etc/systemd/system/latens.service <<EOF

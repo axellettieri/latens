@@ -30,7 +30,9 @@ The Windows and macOS builds are **not signed** with a paid certificate:
 
 The Linux `.deb` and `.rpm` install Latens as a system service (`latens`), enabled and started;
 open the interface with `latens open` (log out and back in once after installing). For a full
-node open 5150 TCP/UDP (message network) and 3340 TCP (data relay) on the firewall.
+node open on the firewall the message-network port (TCP/UDP) and the data-relay port (TCP)
+shown in the Status tab: new installations pick them at random, servers set up with
+`server-setup.sh` use 5150 and 3340.
 
 ### Interface of a node on a server (VPS, headless machine)
 
@@ -136,8 +138,9 @@ connection with a dedicated code when a 4 MiB piece is stuck for 45 s. At most t
 tried per pair, always in the drawn order, so neither side can steer the transfer to a relay of
 its choice. Slowness alone is handled by multi-source downloading, not by switching.
 
-Every app node runs a full Veilid node on a fixed port (default 5150, UDP and TCP): open it on
-the router and the node accepts inbound connections, contributing to the message network.
+Every app node runs a full Veilid node on a fixed port (UDP and TCP; chosen at random on the
+first start since 0.2.0, older installations keep 5150): open it on the router and the node
+accepts inbound connections, contributing to the message network.
 
 ## Folders and private shares (Phase 6)
 

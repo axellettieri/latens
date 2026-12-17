@@ -1,6 +1,6 @@
 Latens è sperimentale: la rete è appena nata. / Latens is experimental: the network has just been born.
 
-**0.2.0 — not compatible with 0.1.x: update every node.** Security review (see `docs/modello-minacce.md`): relay identity proof, DHT records sealed with XChaCha20-Poly1305, limits on everything that comes from the network, one-time code to open the interface, private data folder. Search by SHA-256 (paste the hash published by the official site). Faster search that can be stopped. Catalog limited to 25% of the available disk space, 1 GB always left free, publishers not seen for 30 days removed. Veilid 0.6.0.
+**0.2.0 — not compatible with 0.1.x: update every node.** Security review (see `docs/modello-minacce.md`): relay identity proof, DHT records sealed with XChaCha20-Poly1305, limits on everything that comes from the network, one-time code to open the interface, private data folder. Search by SHA-256 (paste the hash published by the official site). Faster search that can be stopped. Catalog limited to 25% of the available disk space, 1 GB always left free, publishers not seen for 30 days removed. Veilid 0.6.0. Encrypted or password-protected releases are recognized (ZIP, RAR, 7z, PDF, Office, OpenPGP, age) and hidden by default; occasional spot checks of the start and end of releases, in memory only. Support for signed hash lists from recognized issuers, with a switch per issuer. New installations pick random ports (shown in Status, changeable in Settings).
 
 **0.1.1:** no false warning about unreadable nodes after an update (old-format heads left behind are ignored and reused); servers and VPS with a public IP on the interface are recognized as reachable; `latens-remote` remembers several servers and can open them all.
 
@@ -26,7 +26,7 @@ The builds are not signed with a paid certificate yet.
 
 ## Linux packages
 
-The `.deb` and `.rpm` install Latens as a system service (`latens`), enabled and started. Open the interface with `latens open` (the user who installed with sudo is added to the `latens` group; log out and back in once). Stop it with `sudo systemctl disable --now latens`. Ports to open on the firewall for a full node: 5150 TCP/UDP (message network) and 3340 TCP (data relay).
+The `.deb` and `.rpm` install Latens as a system service (`latens`), enabled and started. Open the interface with `latens open` (the user who installed with sudo is added to the `latens` group; log out and back in once). Stop it with `sudo systemctl disable --now latens`. Ports to open on the firewall for a full node: the message-network port (TCP/UDP) and the data-relay port (TCP) shown in the Status tab; new installations pick them at random, older ones use 5150 and 3340.
 
 ## Interface of a node on a server
 

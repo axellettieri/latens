@@ -98,6 +98,9 @@ impl App {
                 if in_catalog != s.name {
                     s.catalog_name = Some(in_catalog);
                 }
+                if let Some(why) = s.hash.as_deref().and_then(|h| self.own_blocked(h)) {
+                    s.state = crate::tr!("cli.lists.share_blocked", why);
+                }
                 s
             })
             .collect()

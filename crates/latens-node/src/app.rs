@@ -2,7 +2,9 @@
 //! fa da relay se può, e si comanda dall'interfaccia web su localhost.
 
 pub mod feed_sync;
+pub mod lists_sync;
 pub mod review;
+pub mod sampling;
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -262,7 +264,7 @@ struct SavedDownload {
 }
 
 /// Un contenuto servito: il compito principale (annunci) e quello che risponde alle richieste.
-struct Provided {
+pub(crate) struct Provided {
     main: AbortHandle,
     serve: Arc<Mutex<Option<AbortHandle>>>,
     /// Annunciato nel catalogo (file delle cartelle condivise o cartella pubblicata).
@@ -371,6 +373,8 @@ pub struct App {
     review: Mutex<review::ReviewState>,
     /// Stato del catalogo locale per la scheda Stato.
     pub catalog_status: Mutex<feed_sync::CatalogStatus>,
+    /// Liste firmate degli enti e loro annunci.
+    pub lists: Mutex<lists_sync::ListsState>,
 }
 
 impl App {
@@ -429,9 +433,11 @@ impl App {
             feed: Mutex::new(feed_sync::LocalFeed::load(&data_dir_for_private)),
             review: Mutex::new(review::ReviewState::load(&data_dir_for_private)),
             catalog_status: Mutex::new(Default::default()),
+            lists: Mutex::new(Default::default()),
             scan_lock: tokio::sync::Mutex::new(()),
         });
 
+        app.init_lists().await;
         for p in app.private.lock().unwrap().clone() {
             if let Some(code) = p.share_code() {
                 app.provide(
@@ -449,6 +455,7 @@ impl App {
         tokio::spawn(app.clone().share_loop());
         tokio::spawn(app.clone().feed_loop());
         tokio::spawn(app.clone().reachability_loop());
+        tokio::spawn(app.clone().sampling_loop());
         Ok(app)
     }
 
@@ -626,7 +633,12 @@ impl App {
                 // inoltrata a lui). Non è il nostro relay: niente annuncio.
                 if res == Some(true) && self.relay_connections() == before {
                     verified = None;
-                    self.set_relay(true, Some(url), crate::tr!("cli.app.relay_port_taken"));
+                    let port = self.config.lock().unwrap().relay_port;
+                    self.set_relay(
+                        true,
+                        Some(url),
+                        crate::tr!("cli.app.relay_port_taken", port),
+                    );
                     tokio::time::sleep(REACH_EVERY).await;
                     continue;
                 }
@@ -1217,6 +1229,7 @@ impl App {
                                 (s.or(sha), p)
                             }
                         };
+                        self.note_sha(&c.hash, sha256.as_ref());
                         self.shares.lock().unwrap().insert(
                             path.clone(),
                             ShareInfo {
@@ -1274,6 +1287,7 @@ impl App {
             match added {
                 Ok(tag) => {
                     info.hash = Some(tag.hash.to_hex().to_string());
+                    self.note_sha(&tag.hash.to_hex().to_string(), sha256.as_ref());
                     info.sha256 = sha256;
                     info.protected = Some(protected);
                     info.state = crate::tr!("cli.app.shared");
@@ -1350,6 +1364,16 @@ impl App {
         kind: ContentKind,
         announce: bool,
     ) {
+        // Contenuto vietato da una lista attiva: non si serve né si annuncia (si ricorda,
+        // per riprenderlo se la lista viene spenta).
+        if let Some(why) = self.blocked_reason(hash.as_bytes()) {
+            self.lists
+                .lock()
+                .unwrap()
+                .blocked
+                .insert(hash, (size, name, kind, announce, why));
+            return;
+        }
         let mut provided = self.provided.lock().unwrap();
         if provided.contains_key(&hash) {
             return;
@@ -1522,6 +1546,13 @@ impl App {
             let c = self.config.lock().unwrap();
             (c.max_sources, c.download_folder.clone(), c.hide_sizes)
         };
+        // Filtri attivi (liste degli enti, release protette): niente download.
+        if !matches!(kind, DlKind::Private(_)) {
+            if let Some(why) = self.download_blocked(hash.as_bytes()) {
+                self.set_state(hash, DlState::Errore, Some(why));
+                return;
+            }
+        }
         let relays = self.relays.clone();
         let progress = self.set_state(hash, DlState::Cerca, None);
         let opts = FetchOptions {
@@ -1708,14 +1739,36 @@ impl App {
 
     /// Ricerca nel catalogo locale (fase 10), con il giudizio della reputazione locale. I
     /// risultati segnalati o sospetti vanno in fondo. Non usa la rete.
-    pub fn search(&self, query: &str) -> Result<Vec<(crate::catalog_db::Hit, Verdict)>> {
+    /// Cerca nel catalogo. Restituisce i risultati con giudizio e bollini, e quanti risultati
+    /// i filtri attivi hanno nascosto.
+    #[allow(clippy::type_complexity)]
+    pub fn search(
+        &self,
+        query: &str,
+    ) -> Result<(
+        Vec<(crate::catalog_db::Hit, Verdict, Vec<lists_sync::Mark>)>,
+        usize,
+    )> {
         let now = now_secs();
         let db = self.catalog_db.lock().unwrap();
         let hits = db.search(query, now, SEARCH_LIMIT)?;
+        let mut hidden = 0usize;
+        let hits: Vec<(crate::catalog_db::Hit, Vec<lists_sync::Mark>)> = hits
+            .into_iter()
+            .filter_map(|h| {
+                let (marks, hide) = self.marks_for(&h);
+                if hide {
+                    hidden += 1;
+                    None
+                } else {
+                    Some((h, marks))
+                }
+            })
+            .collect();
         let mut seen = self.publishers.lock().unwrap();
         let mut out: Vec<_> = hits
             .into_iter()
-            .map(|h| {
+            .map(|(h, marks)| {
                 let pubs = db.publishers_of(&h.hash, now).unwrap_or_default();
                 let e = seen.entry(Hash::from_bytes(h.hash)).or_default();
                 for p in &pubs {
@@ -1724,12 +1777,12 @@ impl App {
                     }
                 }
                 let v = self.reputation.verdict(&h.hash, &pubs);
-                (h, v)
+                (h, v, marks)
             })
             .collect();
         // Stabile: dentro lo stesso giudizio resta l'ordine per confidenza e fonti.
-        out.sort_by_key(|(_, v)| *v);
-        Ok(out)
+        out.sort_by_key(|(_, v, _)| *v);
+        Ok((out, hidden))
     }
 
     /// Nomi con cui le fonti chiamano un contenuto, con quante fonti usano ciascuno.

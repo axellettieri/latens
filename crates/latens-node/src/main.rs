@@ -317,6 +317,29 @@ enum Cmd {
         #[command(flatten)]
         net: NetOpts,
     },
+    /// Per gli enti: crea una chiave per firmare liste di hash (file privato da custodire) e
+    /// stampa la chiave pubblica da far aggiungere ai nodi
+    ListKey {
+        /// File in cui scrivere la chiave privata
+        out: PathBuf,
+    },
+    /// Per gli enti: firma un elenco di hash SHA-256 o BLAKE3 (uno per riga) in una lista da
+    /// distribuire nella rete (la si importa in un nodo dalle impostazioni)
+    ListSign {
+        /// File della chiave privata (da `list-key`)
+        #[arg(long)]
+        key: PathBuf,
+        /// Nome dell'ente
+        #[arg(long)]
+        name: String,
+        /// Numero della lista: deve crescere a ogni nuova versione
+        #[arg(long)]
+        seq: u64,
+        /// Elenco degli hash in testo
+        input: PathBuf,
+        /// File della lista firmata
+        out: PathBuf,
+    },
     /// Apre nel browser l'interfaccia del nodo acceso (anche il servizio di sistema su Linux)
     Open {
         /// Cartella dati del nodo; senza, quella del servizio o quella dell'utente
@@ -822,6 +845,67 @@ async fn main() -> Result<()> {
                     }
                 }
             }
+        }
+        Cmd::ListKey { out } => {
+            anyhow::ensure!(
+                !out.exists(),
+                "{}",
+                latens_node::tr!("cli.lists.key_exists", out.display())
+            );
+            let mut seed = [0u8; 32];
+            getrandom::fill(&mut seed).expect("generatore casuale del sistema");
+            let key = ed25519_dalek::SigningKey::from_bytes(&seed);
+            let hex = latens_node::lists::hex(&seed);
+            #[cfg(unix)]
+            {
+                use std::io::Write;
+                use std::os::unix::fs::OpenOptionsExt;
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&out)?
+                    .write_all(hex.as_bytes())?;
+            }
+            #[cfg(not(unix))]
+            std::fs::write(&out, hex.as_bytes())?;
+            println!(
+                "{}",
+                latens_node::tr!(
+                    "cli.lists.key_written",
+                    out.display(),
+                    latens_node::lists::hex(&key.verifying_key().to_bytes())
+                )
+            );
+        }
+        Cmd::ListSign {
+            key,
+            name,
+            seq,
+            input,
+            out,
+        } => {
+            let seed = latens_node::lists::parse_key(&std::fs::read_to_string(&key)?)
+                .with_context(|| latens_node::tr!("cli.lists.bad_key"))?;
+            let key = ed25519_dalek::SigningKey::from_bytes(&seed);
+            let entries = latens_node::lists::parse_hash_lines(&std::fs::read_to_string(&input)?)?;
+            let list = latens_node::lists::SignedList::sign(
+                &key,
+                name.trim(),
+                seq,
+                latens_node::app::now_secs(),
+                entries,
+            )?;
+            std::fs::write(&out, list.encode())?;
+            println!(
+                "{}",
+                latens_node::tr!(
+                    "cli.lists.signed",
+                    out.display(),
+                    list.entries.len(),
+                    list.seq
+                )
+            );
         }
         Cmd::Open { data } => {
             let mut dirs: Vec<PathBuf> = data.into_iter().collect();

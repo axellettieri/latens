@@ -51,6 +51,7 @@
   .tag.fonti { background: #f1efe8; color: #6b6656; }
   .tag.sospetto { background: #f7ecd9; color: #8a5a12; } .tag.segnalato { background: #f6dede; color: var(--bad); }
   tr.bad td { opacity: .6; } tr.hidden { display: none; }
+  .tag.mark { background: #e3ebf7; color: #1f4f8f; } .tag.mark svg { width: 13px; height: 13px; vertical-align: -2px; margin-right: 3px; }
   .tag.cartella { background: #e6e4f7; color: #5b4fa8; } .tag.privato { background: #f7ecd9; color: #8a5a12; }
   .code { font-family: ui-monospace, Consolas, monospace; font-size: 12px; word-break: break-all; color: var(--muted); }
   h2 { font-size: 15px; margin: 0 0 4px; } .hint { color: var(--muted); font-size: 12px; margin: 6px 0 0; }
@@ -179,9 +180,23 @@ label.check { display: flex; gap: .5em; align-items: baseline; } label.check inp
       <label><span data-i18n="gui.cfg.max_uploads"></span> <small data-i18n="gui.cfg.max_uploads_hint"></small></label>
       <input type="number" name="max_uploads" min="1" max="32">
       <label class="check"><input type="checkbox" name="hide_sizes"> <span data-i18n="gui.cfg.hide_sizes"></span> <small data-i18n="gui.cfg.hide_sizes_hint"></small></label>
+      <label class="check"><input type="checkbox" name="filter_protected"> <span data-i18n="gui.cfg.filter_protected"></span> <small data-i18n="gui.cfg.filter_protected_hint"></small></label>
+      <label class="check"><input type="checkbox" name="sample_network"> <span data-i18n="gui.cfg.sample_network"></span> <small data-i18n="gui.cfg.sample_network_hint"></small></label>
       <p><button class="main" type="submit" data-i18n="gui.cfg.save"></button> <span class="muted" id="cfg-info"></span></p>
       <p class="muted" data-i18n="gui.cfg.restart_note"></p>
     </form>
+    <div class="panel">
+      <h2 data-i18n="gui.lists.title"></h2>
+      <p class="hint" style="margin:0 0 8px" data-i18n="gui.lists.hint"></p>
+      <table id="lists"><thead><tr><th data-i18n="gui.lists.col.issuer"></th><th data-i18n="gui.lists.col.list"></th><th data-i18n="gui.lists.col.filter"></th><th></th></tr></thead><tbody></tbody></table>
+      <form id="issuer-form" class="row" style="margin-top:10px">
+        <input type="text" id="issuer-name" data-i18n-ph="gui.lists.name_ph" style="max-width:220px">
+        <input type="text" id="issuer-key" data-i18n-ph="gui.lists.key_ph">
+        <button class="small" type="submit" data-i18n="gui.lists.add"></button>
+      </form>
+      <div class="row" style="margin-top:8px"><label class="small" data-i18n="gui.lists.import"></label> <input type="file" id="list-file"></div>
+      <p class="muted" id="lists-info"></p>
+    </div>
     <div class="panel">
       <h2 data-i18n="gui.life.title"></h2>
       <label class="check"><input type="checkbox" id="autostart"> <span data-i18n="gui.life.autostart"></span></label>
@@ -294,8 +309,10 @@ $("#search-form").onsubmit = async (e) => {
   $("#search-go").hidden = true; $("#search-stop").hidden = false;
   try {
     const t = performance.now();
-    const hits = await api("/search?q=" + encodeURIComponent(q), { signal: searchAbort.signal });
+    const res = await api("/search?q=" + encodeURIComponent(q), { signal: searchAbort.signal });
+    const hits = res.hits;
     $("#search-info").textContent = T("gui.search.results", hits.length, ((performance.now() - t) / 1000).toFixed(1));
+    if (res.hidden) $("#search-info").textContent += " · " + T("gui.search.filtered", res.hidden);
     if (!hits.length) body.innerHTML = `<tr><td colspan="5" class="empty">${esc(T("gui.search.none"))}</td></tr>`;
     const flagged = hits.filter((h) => h.verdict === "segnalato").length;
     if (flagged) $("#search-info").innerHTML += ` · ${esc(T("gui.search.hidden", flagged))} <a href="#" id="show-flagged">${esc(T("gui.search.show"))}</a>`;
@@ -307,11 +324,13 @@ $("#search-form").onsubmit = async (e) => {
         : h.verdict === "sospetto"
           ? ` <span class="tag sospetto" title="${esc(T("gui.rep.suspect_title"))}">${esc(T("gui.rep.suspect"))}</span>`
           : "";
+      const markTags = (h.marks || []).map(markTag).join("");
       if (h.verdict !== "ok") tr.className = h.verdict === "segnalato" ? "bad hidden" : "bad";
       const already = DLS.find((d) => d.hash === h.hash);
-      tr.innerHTML = `<td>${esc(h.name)}${kindTag}${repTag}<div class="hash">${h.hash}</div>${h.sha256 ? `<div class="hash">SHA-256 ${esc(h.sha256)}</div>` : ""}</td><td class="num">${mib(h.size)}</td><td class="num">${h.sources}</td><td class="num">${h.confidence}%</td><td class="num"><button class="small"${already ? " disabled" : ""}>${esc(already ? stato(already.state) : T("gui.code.button"))}</button></td>`;
+      tr.innerHTML = `<td>${esc(h.name)}${kindTag}${repTag}${markTags}<div class="hash">${h.hash}</div>${h.sha256 ? `<div class="hash">SHA-256 ${esc(h.sha256)}</div>` : ""}</td><td class="num">${mib(h.size)}</td><td class="num">${h.sources}</td><td class="num">${h.confidence}%</td><td class="num"><button class="small"${already ? " disabled" : ""}>${esc(already ? stato(already.state) : T("gui.code.button"))}</button></td>`;
       tr.querySelector("button").onclick = async (ev) => {
-        await api("/downloads", { method: "POST", body: JSON.stringify({ hash: h.hash, name: h.name, kind: h.kind }) });
+        try { await api("/downloads", { method: "POST", body: JSON.stringify({ hash: h.hash, name: h.name, kind: h.kind }) }); }
+        catch (err) { ev.target.textContent = T("gui.search.blocked"); ev.target.disabled = true; ev.target.title = err.message; return; }
         ev.target.textContent = T("gui.search.queued"); ev.target.disabled = true; refresh();
       };
       body.appendChild(tr);
@@ -325,6 +344,14 @@ $("#search-form").onsubmit = async (e) => {
     $("#search-go").hidden = false; $("#search-stop").hidden = true;
   }
 };
+
+// Bollini: un poliziotto stilizzato per le liste degli enti, un lucchetto per le release cifrate.
+const ICON_OFFICER = '<svg viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M2 5.2 8 2.5l6 2.7-.9 1.6H2.9z"/><rect x="7.2" y="3.4" width="1.6" height="1.6" rx=".3" fill="#fff"/><path fill="currentColor" d="M4 7.5h8a4 4 0 0 1-8 0zM2.5 15.5a5.5 5.5 0 0 1 11 0z"/></svg>';
+const ICON_LOCK = '<svg viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M4.5 7V5a3.5 3.5 0 0 1 7 0v2h.5a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V8a1 1 0 0 1 1-1zm1.6 0h3.8V5a1.9 1.9 0 0 0-3.8 0z"/></svg>';
+function markTag(m) {
+  if (m.kind === "list") return ` <span class="tag mark" title="${esc(T("gui.mark.list_title", m.label))}">${ICON_OFFICER}${esc(m.label)}</span>`;
+  return ` <span class="tag mark" title="${esc(T("gui.mark.protected_title"))}">${ICON_LOCK}${esc(T("gui.mark.protected"))}</span>`;
+}
 
 $("#search-clear").onclick = () => {
   $("#q").value = ""; $("#search-go").disabled = true; $("#results tbody").innerHTML = ""; $("#search-info").textContent = T("gui.search.hint"); $("#q").focus();
@@ -375,13 +402,43 @@ $("#quit-btn").onclick = async () => {
   try { await post("/quit", {}); } catch (_) {}
   document.body.innerHTML = `<p style="padding:40px;font-size:18px">${esc(T("gui.life.closed"))}</p>`;
 };
+async function loadLists() {
+  const ls = await api("/lists"); const b = $("#lists tbody");
+  b.innerHTML = ls.length ? "" : `<tr><td colspan="4" class="empty">${esc(T("gui.lists.none"))}</td></tr>`;
+  for (const l of ls) {
+    const info = l.seq == null ? T("gui.lists.missing") : T("gui.lists.info", l.seq, new Date(l.time * 1000).toLocaleDateString(LANG), l.entries);
+    b.insertAdjacentHTML("beforeend", `<tr><td>${ICON_OFFICER} ${esc(l.name)}<div class="hash">${esc(l.key)}</div></td><td>${esc(info)}</td><td><label class="check"><input type="checkbox" data-list-toggle="${esc(l.key)}"${l.enabled ? " checked" : ""}> ${esc(T("gui.lists.active"))}</label></td><td class="num">${l.builtin ? "" : `<button class="small" data-issuer-remove="${esc(l.key)}">✕</button>`}</td></tr>`);
+  }
+  b.querySelectorAll("[data-list-toggle]").forEach((c) => c.onchange = async () => {
+    if (!c.checked && !confirm(T("gui.lists.off_confirm"))) { c.checked = true; return; }
+    await post("/lists/toggle", { key: c.dataset.listToggle, enabled: c.checked }); loadLists();
+  });
+  b.querySelectorAll("[data-issuer-remove]").forEach((x) => x.onclick = async () => {
+    if (!confirm(T("gui.lists.remove_confirm"))) return;
+    await post("/lists/issuer/remove", { key: x.dataset.issuerRemove }); loadLists();
+  });
+}
+$("#issuer-form").onsubmit = async (e) => {
+  e.preventDefault();
+  try { await post("/lists/issuer", { key: $("#issuer-key").value.trim(), name: $("#issuer-name").value.trim() }); $("#issuer-key").value = ""; $("#issuer-name").value = ""; $("#lists-info").textContent = ""; loadLists(); }
+  catch (err) { $("#lists-info").textContent = T("gui.error", err.message); }
+};
+$("#list-file").onchange = async (e) => {
+  const f = e.target.files[0]; if (!f) return;
+  const buf = new Uint8Array(await f.arrayBuffer());
+  const hex = Array.from(buf, (x) => x.toString(16).padStart(2, "0")).join("");
+  try { await post("/lists/import", { data: hex }); $("#lists-info").textContent = T("gui.lists.imported"); loadLists(); }
+  catch (err) { $("#lists-info").textContent = T("gui.error", err.message); }
+  e.target.value = "";
+};
 async function loadConfig() {
   loadAutostart().catch(() => {});
+  loadLists().catch(() => {});
   const c = await api("/config"); const f = $("#cfg");
   f.download_folder.value = c.download_folder;
   f.relays.value = lines(c.relays); f.network_key.value = c.network_key || ""; f.bootstrap.value = lines(c.bootstrap);
   f.relay_port.value = c.relay_port; f.veilid_port.value = c.veilid_port; f.relay_limit_mbit.value = c.relay_limit_mbit; f.relay_total_mbit.value = c.relay_total_mbit || ""; f.upload_limit_mbit.value = c.upload_limit_mbit || 0; f.download_limit_mbit.value = c.download_limit_mbit || 0;
-  f.relay_public_url.value = c.relay_public_url || ""; f.max_sources.value = c.max_sources; f.max_uploads.value = c.max_uploads; f.hide_sizes.checked = !!c.hide_sizes;
+  f.relay_public_url.value = c.relay_public_url || ""; f.max_sources.value = c.max_sources; f.max_uploads.value = c.max_uploads; f.hide_sizes.checked = !!c.hide_sizes; f.filter_protected.checked = !!c.filter_protected; f.sample_network.checked = !!c.sample_network;
   f.language.value = c.language || "";
   f.dataset.gui = c.gui_port;
 }
@@ -391,7 +448,7 @@ $("#cfg").onsubmit = async (e) => {
     shared_folders: [], download_folder: f.download_folder.value.trim(),
     relays: unlines(f.relays.value), network_key: f.network_key.value.trim() || null, bootstrap: unlines(f.bootstrap.value),
     relay_port: +f.relay_port.value, veilid_port: +f.veilid_port.value, relay_limit_mbit: +f.relay_limit_mbit.value, relay_total_mbit: f.relay_total_mbit.value ? +f.relay_total_mbit.value : null, upload_limit_mbit: +f.upload_limit_mbit.value || 0, download_limit_mbit: +f.download_limit_mbit.value || 0,
-    relay_public_url: f.relay_public_url.value.trim() || null, gui_port: +(f.dataset.gui || 0), max_sources: +f.max_sources.value, max_uploads: +f.max_uploads.value, hide_sizes: f.hide_sizes.checked,
+    relay_public_url: f.relay_public_url.value.trim() || null, gui_port: +(f.dataset.gui || 0), max_sources: +f.max_sources.value, max_uploads: +f.max_uploads.value, hide_sizes: f.hide_sizes.checked, filter_protected: f.filter_protected.checked, sample_network: f.sample_network.checked,
     language: f.language.value || null,
   };
   try { await api("/config", { method: "POST", body: JSON.stringify(cfg) }); await loadI18n(); $("#cfg-info").textContent = T("gui.cfg.saved"); loadConfig(); }
@@ -479,7 +536,7 @@ async function refresh() {
 
     const fb = $("#folders tbody");
     fb.innerHTML = folders.length ? "" : `<tr><td colspan="5" class="empty">${esc(T("gui.folder.none"))}</td></tr>`;
-    for (const f of folders) fb.insertAdjacentHTML("beforeend", `<tr><td>${esc(f.name)}<div class="hash">${esc(f.path)}</div></td><td class="num">${f.files}</td><td class="num">${mib(f.size)}</td><td>${esc(f.state)}</td><td><div class="actions"><button class="small" data-unpub="${esc(f.path)}">${esc(T("gui.folder.stop"))}</button></div></td></tr>`);
+    for (const f of folders) fb.insertAdjacentHTML("beforeend", `<tr><td>${esc(f.name)}<div class="hash">${esc(f.path)}</div></td><td class="num">${f.files}</td><td class="num">${mib(f.size)}</td><td>${esc(f.state)}${f.protected ? ` <span class="tag mark" title="${esc(T("gui.mark.own_protected_title", f.protected))}">${ICON_LOCK}${esc(T("gui.mark.protected"))}</span>` : ""}</td><td><div class="actions"><button class="small" data-unpub="${esc(f.path)}">${esc(T("gui.folder.stop"))}</button></div></td></tr>`);
     fb.querySelectorAll("[data-unpub]").forEach((b) => b.onclick = async () => {
       if (!confirm(T("gui.folder.stop_confirm"))) return;
       await post("/folders/remove", { path: b.dataset.unpub }); refresh();
@@ -501,7 +558,7 @@ async function refresh() {
     // Con migliaia di file: ordine stabile e una sola scrittura della tabella, solo se cambia.
     shares.sort((a, b) => a.path.localeCompare(b.path));
     const sharesHtml = shares.length
-      ? shares.map((s) => `<tr><td>${esc(s.name)}${s.catalog_name ? `<div class="muted" style="font-size:12px">${esc(T("gui.shares.catalog_name", s.catalog_name))}</div>` : ""}<div class="hash">${esc(s.path)}</div></td><td class="num">${mib(s.size)}</td><td>${esc(s.state)}</td></tr>`).join("")
+      ? shares.map((s) => `<tr><td>${esc(s.name)}${s.catalog_name ? `<div class="muted" style="font-size:12px">${esc(T("gui.shares.catalog_name", s.catalog_name))}</div>` : ""}<div class="hash">${esc(s.path)}</div></td><td class="num">${mib(s.size)}</td><td>${esc(s.state)}${s.protected ? ` <span class="tag mark" title="${esc(T("gui.mark.own_protected_title", s.protected))}">${ICON_LOCK}${esc(T("gui.mark.protected"))}</span>` : ""}</td></tr>`).join("")
       : `<tr><td colspan="3" class="empty">${esc(T("gui.shares.none"))}</td></tr>`;
     const sb = $("#shares tbody");
     if (lastSharesHtml !== sharesHtml) { sb.innerHTML = sharesHtml; lastSharesHtml = sharesHtml; }

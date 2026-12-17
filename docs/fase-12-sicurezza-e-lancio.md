@@ -8,6 +8,7 @@ Stato al 15/12/2026: Latens 0.1.1 è pubblicato su GitHub Releases e gira sulla 
 2. Sostituzione del cifrario dei record con XChaCha20-Poly1305 (rompe il formato: va fatta finché i nodi sono solo nostri).
 3. Ricerca per SHA-256 (sezione 7): cambia il formato dei blocchi del catalogo, quindi va nella stessa release.
 4. Ricerca più veloce e catalogo con tetto di spazio (sezione 8).
+4b. Segni nelle release, file cifrati, liste firmate degli enti, porte casuali (sezione 10).
 5. Release 0.2.0 e aggiornamento di tutti i nodi.
 6. README da vetrina, tabella "cosa protegge e cosa no", modelli di issue, CONTRIBUTING.
 7. Lancio graduale (sezione 6).
@@ -219,3 +220,19 @@ Domande aperte: chi firma e mantiene la lista (un punto centrale, con responsabi
 - Contenitori cifrati senza formato riconoscibile (per esempio VeraCrypt) sono indistinguibili da dati casuali: si possono solo marcare come "binario non riconosciuto ad alta entropia", con falsi positivi (firmware, immagini disco).
 - Controlli a campione da altri nodi, contro i client modificati: scaricare solo piccole parti (prime e ultime decine di KB, dove stanno le intestazioni e l'indice degli archivi), solo in memoria, mai salvate. Rischio legale da valutare: un nodo che scarica a caso parti di release altrui potrebbe ricevere frammenti di materiale illecito.
 - Segnalazione "file protetto da password" da parte di chi scarica: entra nella reputazione locale della fonte e, con più segnalazioni, la release viene marcata nei risultati.
+
+## 10. Cosa entra nella 0.2.0 (decisioni del 17/12)
+
+**Segni nelle release.** Ogni voce del registro ha un campo `flags` (numero a bit) e un'area `ext` (tipo, valore) per gli usi futuri: chi non conosce un tipo lo ignora, quindi aggiungere campi non romperà più la compatibilità. Formato dei blocchi 3; voci per blocco scese da 1000 a 800 per stare nei 256 KiB nel caso peggiore. Costo nel database: circa 1 byte per fonte (colonna `sources.flags`) più 1 per release (`releases.lflags`). Due tipi di segno, separati:
+- dichiarati da chi pubblica (viaggiano nel feed, per fonte): oggi solo `PROTECTED`;
+- decisi dal nodo (restano locali): campione cifrato, campione in chiaro, campionamento tentato; le liste degli enti stanno nella tabella `banned`.
+
+**File cifrati.** Il client di chi pubblica controlla le intestazioni (ZIP anche AES, RAR 4 e 5, 7z anche con intestazione compressa LZMA o cifrata, PDF, Office in contenitore OLE, OpenPGP, age) e pubblica la release marcata "protetta"; chi la condivide vede il lucchetto e il motivo. Una release è protetta se lo dichiara la maggioranza delle fonti, oppure se lo dice il nostro campione (che prevale sulle dichiarazioni, anche false in un senso o nell'altro). Non riconosciuti: contenitori senza intestazione (VeraCrypt), vecchi .doc/.xls protetti.
+
+**Campionamento.** Ogni 20 minuti fino a 3 release (le più diffuse non ancora controllate): primi e ultimi 64 KiB, in uno store in memoria buttato subito dopo, mai su disco. Esito solo locale. Cartelle escluse (si fidano della dichiarazione). Si spegne nelle impostazioni. Rischio legale ridotto (frammenti di intestazione, solo in memoria) ma non nullo; il fornitore vede una richiesta parziale di quella release.
+
+**Filtri.** Impostazione "Nascondi le release cifrate" (attiva di default) e un interruttore per ogni ente. Filtro attivo: la release non compare nella ricerca (il conteggio dei nascosti sì), non si scarica, e se è nostra non si serve né si annuncia. Filtro spento: compare con il bollino (poliziotto stilizzato per gli enti, lucchetto per le protette). I blocchi firmati dei registri altrui che contengono quelle voci continuano a passare interi: una voce non si può togliere da un blocco firmato senza invalidarlo.
+
+**Liste firmate.** Formato `SignedList` (ente, nome, numero, data, hash BLAKE3 o SHA-256, firma ed25519), fino a 8 MiB (~250.000 hash). Si accettano solo liste di enti noti: inclusi nell'app (`BUILTIN_ISSUERS`, vuoto finché un ente non accetta) o aggiunti nelle impostazioni. Viaggiano nella rete come le release: chi ne ha una la annuncia nella testa (campo `ext` 1: ente, numero, hash, dimensione) e gli altri scaricano quelle più nuove. MD5 e SHA-1 rifiutati (collisioni fabbricabili). Strumenti per gli enti: `latens list-key` e `latens list-sign`.
+
+**Porte casuali.** Un'installazione nuova sceglie le porte di Veilid e del relay a caso tra 20000 e 59999 (modificabili nelle impostazioni, come in qBittorrent); le installazioni esistenti tengono le loro. I bootstrap restano sulle porte note. `server-setup.sh` scrive 5150/3340 per i server, dove firewall e coda tc le usano. Nessun costo di rete: la porta viaggia negli annunci di Veilid e nell'URL del relay.

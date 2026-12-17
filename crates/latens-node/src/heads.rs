@@ -29,6 +29,8 @@ pub fn parse_version(v: &str) -> Option<(u16, u16, u16)> {
         .map(|p| p.parse::<u16>().ok());
     Some((it.next()??, it.next()??, it.next().flatten().unwrap_or(0)))
 }
+/// Campi aggiuntivi di una testa al massimo, in byte.
+pub const MAX_HEAD_EXT_BYTES: usize = 1024;
 /// Gruppi della directory delle teste.
 pub const HEAD_GROUPS: u16 = 64;
 /// Caselle per record e record per gruppo: 64 × 8 = 512 pubblicatori per gruppo, 32.768 in tutto.
@@ -91,6 +93,27 @@ impl Head {
         time: u64,
         online: bool,
     ) -> Self {
+        Self::with_ext(
+            identity,
+            seq,
+            last_block,
+            snapshot,
+            time,
+            online,
+            Vec::new(),
+        )
+    }
+
+    /// Come [`Head::new`], con campi aggiuntivi (per esempio gli annunci delle liste).
+    pub fn with_ext(
+        identity: &Identity,
+        seq: u64,
+        last_block: Option<Bytes32>,
+        snapshot: Option<(u64, Bytes32)>,
+        time: u64,
+        online: bool,
+        ext: Vec<(u16, Vec<u8>)>,
+    ) -> Self {
         let mut h = Head {
             version: HEAD_VERSION,
             publisher: identity.public(),
@@ -102,7 +125,7 @@ impl Head {
             online,
             full_catalog: false,
             app_version: app_version(),
-            ext: Vec::new(),
+            ext,
             signature: Vec::new(),
         };
         h.signature = identity.sign(&h.signing_bytes());
@@ -111,6 +134,7 @@ impl Head {
 
     fn valid(&self, now: u64) -> bool {
         self.version == HEAD_VERSION
+            && self.ext.iter().map(|(_, v)| 2 + v.len()).sum::<usize>() <= MAX_HEAD_EXT_BYTES
             && now.saturating_sub(self.time) <= HEAD_MAX_AGE_SECS
             && self.time <= now + 600 // niente teste dal futuro
             && latens::pow::id_pow_ok(&self.publisher, self.id_pow, latens::pow::ID_POW_BITS)

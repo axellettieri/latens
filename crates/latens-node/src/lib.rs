@@ -17,6 +17,7 @@ pub mod foreground;
 mod fuzz_decoders;
 pub mod heads;
 pub mod i18n;
+pub mod lists;
 pub mod load;
 pub mod protect;
 pub mod relays;

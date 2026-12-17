@@ -147,7 +147,10 @@ pub fn check(src: &mut dyn Source, full: bool) -> Verdict {
     if head.starts_with(b"7z\xBC\xAF\x27\x1C") {
         return seven_zip(src, &head);
     }
-    if head[..head.len().min(1024)].windows(5).any(|w| w == b"%PDF-") {
+    if head[..head.len().min(1024)]
+        .windows(5)
+        .any(|w| w == b"%PDF-")
+    {
         return pdf(src, &head);
     }
     if head.starts_with(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]) {
@@ -325,8 +328,16 @@ fn rar5(h: &[u8]) -> Verdict {
         let Some(flags) = vint(h, &mut p) else {
             return Verdict::Unknown;
         };
-        let extra = if flags & 1 != 0 { vint(h, &mut p) } else { Some(0) };
-        let data = if flags & 2 != 0 { vint(h, &mut p) } else { Some(0) };
+        let extra = if flags & 1 != 0 {
+            vint(h, &mut p)
+        } else {
+            Some(0)
+        };
+        let data = if flags & 2 != 0 {
+            vint(h, &mut p)
+        } else {
+            Some(0)
+        };
         let (Some(extra), Some(data)) = (extra, data) else {
             return Verdict::Unknown;
         };
@@ -534,7 +545,11 @@ fn encoded_header(src: &mut dyn Source, h: &[u8]) -> Option<Vec<u8>> {
 
 fn has_encrypt_key(b: &[u8]) -> bool {
     b.windows(9).any(|w| {
-        &w[..8] == b"/Encrypt" && matches!(w[8], b' ' | b'\r' | b'\n' | b'\t' | b'0'..=b'9' | b'/' | b'<')
+        &w[..8] == b"/Encrypt"
+            && matches!(
+                w[8],
+                b' ' | b'\r' | b'\n' | b'\t' | b'0'..=b'9' | b'/' | b'<'
+            )
     })
 }
 
@@ -628,7 +643,11 @@ mod tests {
             .current_dir(dir)
             .output()
             .unwrap();
-        assert!(ok.status.success(), "{script}: {}", String::from_utf8_lossy(&ok.stderr));
+        assert!(
+            ok.status.success(),
+            "{script}: {}",
+            String::from_utf8_lossy(&ok.stderr)
+        );
     }
 
     #[test]
@@ -650,9 +669,15 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         sh(d.path(), "head -c 300000 /dev/urandom > a.bin && echo ciao > b.txt && zip -q plain.zip a.bin b.txt && zip -q -P segreta enc.zip a.bin b.txt && zip -q mix.zip b.txt && zip -q -P x mix.zip a.bin");
         assert_eq!(check_file(&d.path().join("plain.zip")), Verdict::Plain);
-        assert_eq!(check_file(&d.path().join("enc.zip")), Verdict::Protected("zip"));
+        assert_eq!(
+            check_file(&d.path().join("enc.zip")),
+            Verdict::Protected("zip")
+        );
         // Solo la seconda voce cifrata: la trova la directory centrale.
-        assert_eq!(check_file(&d.path().join("mix.zip")), Verdict::Protected("zip"));
+        assert_eq!(
+            check_file(&d.path().join("mix.zip")),
+            Verdict::Protected("zip")
+        );
         assert_eq!(sample(&d.path().join("mix.zip")), Verdict::Protected("zip"));
         assert_eq!(sample(&d.path().join("plain.zip")), Verdict::Plain);
     }
@@ -663,12 +688,24 @@ mod tests {
         sh(d.path(), "head -c 100000 /dev/urandom > a.bin");
         if tool("gpg") {
             sh(d.path(), "gpg --batch --quiet --homedir . --pinentry-mode loopback --passphrase x -c -o a.gpg a.bin && gpg --batch --quiet --homedir . --pinentry-mode loopback --passphrase x -c -a -o a.asc a.bin");
-            assert_eq!(check_file(&d.path().join("a.gpg")), Verdict::Protected("openpgp"));
-            assert_eq!(check_file(&d.path().join("a.asc")), Verdict::Protected("openpgp"));
+            assert_eq!(
+                check_file(&d.path().join("a.gpg")),
+                Verdict::Protected("openpgp")
+            );
+            assert_eq!(
+                check_file(&d.path().join("a.asc")),
+                Verdict::Protected("openpgp")
+            );
         }
         if tool("age") {
-            sh(d.path(), "age-keygen -o k.txt 2>/dev/null && age -r $(age-keygen -y k.txt) -o a.age a.bin");
-            assert_eq!(check_file(&d.path().join("a.age")), Verdict::Protected("age"));
+            sh(
+                d.path(),
+                "age-keygen -o k.txt 2>/dev/null && age -r $(age-keygen -y k.txt) -o a.age a.bin",
+            );
+            assert_eq!(
+                check_file(&d.path().join("a.age")),
+                Verdict::Protected("age")
+            );
         }
         // Byte iniziali da pacchetto OpenPGP ma senza il resto: non basta.
         let p = d.path().join("finto");
@@ -682,9 +719,15 @@ mod tests {
             return;
         }
         let d = tempfile::tempdir().unwrap();
-        sh(d.path(), "qpdf --empty plain.pdf && qpdf --encrypt u o 256 -- plain.pdf enc.pdf");
+        sh(
+            d.path(),
+            "qpdf --empty plain.pdf && qpdf --encrypt u o 256 -- plain.pdf enc.pdf",
+        );
         assert_eq!(check_file(&d.path().join("plain.pdf")), Verdict::Plain);
-        assert_eq!(check_file(&d.path().join("enc.pdf")), Verdict::Protected("pdf"));
+        assert_eq!(
+            check_file(&d.path().join("enc.pdf")),
+            Verdict::Protected("pdf")
+        );
         assert_eq!(sample(&d.path().join("enc.pdf")), Verdict::Protected("pdf"));
     }
 
@@ -726,9 +769,15 @@ mod tests {
             let b: Vec<u8> = parts.concat();
             rar5(&b)
         };
-        assert_eq!(check5(&[&sig5, &main, &enc_file]), Verdict::Protected("rar"));
+        assert_eq!(
+            check5(&[&sig5, &main, &enc_file]),
+            Verdict::Protected("rar")
+        );
         assert_eq!(check5(&[&sig5, &main, &plain_file]), Verdict::Plain);
-        assert_eq!(check5(&[&sig5, &rar5_header(4, 0, &[])]), Verdict::Protected("rar"));
+        assert_eq!(
+            check5(&[&sig5, &rar5_header(4, 0, &[])]),
+            Verdict::Protected("rar")
+        );
         // RAR 4: intestazione principale cifrata.
         let mut r4 = b"Rar!\x1a\x07\x00".to_vec();
         r4.extend([0, 0, 0x73, 0x80, 0x00, 13, 0, 0, 0, 0, 0, 0, 0]);
@@ -749,15 +798,27 @@ mod tests {
 
     #[test]
     fn sette_zip_se_disponibile() {
-        let have = if tool("7z") { Some("7z") } else if tool("7za") { Some("7za") } else { None };
+        let have = if tool("7z") {
+            Some("7z")
+        } else if tool("7za") {
+            Some("7za")
+        } else {
+            None
+        };
         let Some(z) = have else {
             return;
         };
         let d = tempfile::tempdir().unwrap();
         sh(d.path(), &format!("head -c 200000 /dev/urandom > a.bin && echo ciao > b.txt && {z} a -bd plain.7z a.bin b.txt >/dev/null && {z} a -bd -psegreta enc.7z a.bin b.txt >/dev/null && {z} a -bd -psegreta -mhe=on hdr.7z a.bin b.txt >/dev/null"));
         assert_eq!(check_file(&d.path().join("plain.7z")), Verdict::Plain);
-        assert_eq!(check_file(&d.path().join("enc.7z")), Verdict::Protected("7z"));
-        assert_eq!(check_file(&d.path().join("hdr.7z")), Verdict::Protected("7z"));
+        assert_eq!(
+            check_file(&d.path().join("enc.7z")),
+            Verdict::Protected("7z")
+        );
+        assert_eq!(
+            check_file(&d.path().join("hdr.7z")),
+            Verdict::Protected("7z")
+        );
         assert_eq!(sample(&d.path().join("enc.7z")), Verdict::Protected("7z"));
     }
 
