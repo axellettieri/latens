@@ -440,6 +440,8 @@ struct HitView {
     /// Percentuale di fonti il cui nome contiene le parole cercate.
     confidence: u8,
     verdict: crate::reputation::Verdict,
+    /// SHA-256 dichiarato, in esadecimale.
+    sha256: Option<String>,
 }
 
 async fn search(
@@ -457,6 +459,7 @@ async fn search(
                 sources: h.sources,
                 confidence: h.confidence,
                 verdict,
+                sha256: h.sha256.map(|s| hex(&s)),
             })
             .collect(),
     ))

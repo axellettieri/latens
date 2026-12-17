@@ -349,7 +349,7 @@
  "gui.search.hidden": "{0} verborgen omdat je ze hebt gemeld",
  "gui.search.hint": "De resultaten bevatten alle opgegeven woorden.",
  "gui.search.none": "Geen resultaten",
- "gui.search.placeholder": "Zoekwoorden, bijvoorbeeld: titel jaar taal",
+ "gui.search.placeholder": "Zoekwoorden (titel jaar taal) of een SHA-256-hash",
  "gui.search.queued": "In de wachtrij",
  "gui.search.results": "{0} resultaten in {1} s",
  "gui.search.running": "Zoeken...",
@@ -471,5 +471,6 @@
  "cli.session.offer_too_big": "aanbod geweigerd: opgegeven grootte te groot ({0} bytes)",
  "cli.relays.probe_negative": "vanaf daar niet bereikbaar",
  "cli.relays.identity_mismatch": "op het adres antwoordt een relay met een andere identiteit",
- "cli.web.token_rotated": "een openingscode van de interface is door iemand anders gebruikt: token gewijzigd, open de interface opnieuw"
+ "cli.web.token_rotated": "een openingscode van de interface is door iemand anders gebruikt: token gewijzigd, open de interface opnieuw",
+ "cli.app.sha_mismatch": "de SHA-256 van het bestand is niet die van de deler: bestand verwijderd en bron gemeld"
 }

@@ -87,6 +87,21 @@ pub struct Hit {
     pub sources: u64,
     /// Percentuale di fonti vive il cui nome contiene le parole cercate.
     pub confidence: u8,
+    /// SHA-256 dichiarato, se c'è.
+    pub sha256: Option<Bytes32>,
+}
+
+/// L'hash in esadecimale (64 caratteri), se la ricerca è un hash.
+pub fn parse_hash_query(q: &str) -> Option<Bytes32> {
+    let q = q.trim();
+    if q.len() != 64 || !q.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, o) in out.iter_mut().enumerate() {
+        *o = u8::from_str_radix(&q[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(out)
 }
 
 /// Esito dell'applicazione di un blocco.
@@ -107,12 +122,14 @@ impl CatalogDb {
         let conn =
             Connection::open(path).with_context(|| format!("apertura {}", path.display()))?;
         conn.execute_batch(SCHEMA)?;
+        migrate(&conn)?;
         Ok(Self { conn })
     }
 
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch(SCHEMA)?;
+        migrate(&conn)?;
         Ok(Self { conn })
     }
 
@@ -203,8 +220,17 @@ impl CatalogDb {
                     kind,
                     size,
                     name,
+                    sha256,
                 } => {
                     let rid = release_id(&tx, hash, Some((*size, *kind)))?.unwrap_or(0);
+                    if let (Some(sha), 0) = (sha256, *kind) {
+                        // Il primo SHA-256 dichiarato resta; chi scarica lo ricontrolla e lo
+                        // cancella se è falso.
+                        tx.execute(
+                            "UPDATE releases SET sha = ?1, sk = ?2 WHERE id = ?3 AND sha IS NULL",
+                            params![&sha[..], hk(sha), rid],
+                        )?;
+                    }
                     let exists: bool = tx
                         .query_row(
                             "SELECT 1 FROM sources WHERE release = ?1 AND publisher = ?2",
@@ -396,7 +422,69 @@ impl CatalogDb {
 
     /// Cerca nel catalogo. Le parole vanno trovate tutte (anche come inizio di parola), senza
     /// accenti; contano solo le fonti di pubblicatori vivi e non bloccati.
+    /// Release con questo hash BLAKE3 o con questo SHA-256 dichiarato, se hanno fonti vive.
+    pub fn search_hash(&self, h: &Bytes32, now: u64) -> Result<Vec<Hit>> {
+        let alive_since = now.saturating_sub(LIVENESS_SECS) as i64;
+        let mut stmt = self.conn.prepare(
+            "SELECT r.id, r.hash, r.size, r.kind,
+                    (SELECT COUNT(*) FROM sources s JOIN publishers p ON p.id = s.publisher
+                     WHERE s.release = r.id AND p.blocked = 0 AND p.online = 1
+                           AND p.last_seen >= ?3) AS live
+             FROM releases r
+             WHERE (r.hk = ?1 AND r.hash = ?2) OR (r.sk = ?1 AND r.sha = ?2)",
+        )?;
+        let rows: Vec<(i64, Vec<u8>, i64, i64, i64)> = stmt
+            .query_map(params![hk(h), &h[..], alive_since], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })?
+            .collect::<std::result::Result<_, _>>()?;
+        drop(stmt);
+        let mut out = Vec::new();
+        for (rid, hash, size, kind, live) in rows {
+            if live == 0 {
+                continue;
+            }
+            let hash: Bytes32 = hash.try_into().unwrap_or([0; 32]);
+            out.push(Hit {
+                hash,
+                size: size as u64,
+                kind: kind as u8,
+                name: self.top_name(rid, alive_since)?.unwrap_or_default(),
+                sources: live as u64,
+                confidence: 100,
+                sha256: self.release_sha(&hash),
+            });
+        }
+        Ok(out)
+    }
+
+    /// SHA-256 dichiarato per una release.
+    pub fn release_sha(&self, hash: &Bytes32) -> Option<Bytes32> {
+        self.conn
+            .query_row(
+                "SELECT sha FROM releases WHERE hk = ?1 AND hash = ?2",
+                params![hk(hash), &hash[..]],
+                |r| r.get::<_, Option<Vec<u8>>>(0),
+            )
+            .ok()
+            .flatten()
+            .and_then(|v| v.try_into().ok())
+    }
+
+    /// Lo SHA-256 dichiarato si è rivelato falso: si toglie, così la release non risponde più
+    /// a quella ricerca (un pubblicatore onesto lo dichiarerà di nuovo, giusto).
+    pub fn clear_sha(&self, hash: &Bytes32) -> Result<()> {
+        self.conn.execute(
+            "UPDATE releases SET sha = NULL, sk = NULL WHERE hk = ?1 AND hash = ?2",
+            params![hk(hash), &hash[..]],
+        )?;
+        Ok(())
+    }
+
     pub fn search(&self, query: &str, now: u64, limit: usize) -> Result<Vec<Hit>> {
+        if let Some(h) = parse_hash_query(query) {
+            return self.search_hash(&h, now);
+        }
         let Some(fts) = fts_query(query) else {
             return Ok(Vec::new());
         };
@@ -431,13 +519,15 @@ impl CatalogDb {
         for row in rows {
             let (rid, hash, size, kind, matched, total) = row?;
             let name = self.top_name(rid, alive_since)?.unwrap_or_default();
+            let hash: Bytes32 = hash.try_into().unwrap_or([0; 32]);
             out.push(Hit {
-                hash: hash.try_into().unwrap_or([0; 32]),
+                hash,
                 size: size as u64,
                 kind: kind as u8,
                 name,
                 sources: total as u64,
                 confidence: ((matched * 100) / total.max(1)) as u8,
+                sha256: self.release_sha(&hash),
             });
         }
         Ok(out)
@@ -561,6 +651,24 @@ fn release_id(c: &Connection, hash: &Bytes32, create: Option<(u64, u8)>) -> Resu
     }
 }
 
+/// Aggiunte allo schema dopo la prima versione.
+fn migrate(c: &Connection) -> Result<()> {
+    let has_sha: bool = c
+        .prepare("SELECT 1 FROM pragma_table_info('releases') WHERE name = 'sha'")?
+        .exists([])?;
+    if !has_sha {
+        // SHA-256 dichiarato (il primo arrivato) e i suoi primi 8 byte come indice corto.
+        c.execute_batch(
+            "ALTER TABLE releases ADD COLUMN sha BLOB;
+             ALTER TABLE releases ADD COLUMN sk INTEGER;",
+        )?;
+    }
+    c.execute_batch(
+        "CREATE INDEX IF NOT EXISTS releases_by_sk ON releases(sk) WHERE sk IS NOT NULL;",
+    )?;
+    Ok(())
+}
+
 /// Id del nome, creato se manca.
 fn name_id(c: &Connection, name: &str) -> Result<i64> {
     let nh = i64::from_le_bytes(
@@ -613,6 +721,7 @@ mod tests {
             kind: 0,
             size: 1000 * n as u64,
             name: name.into(),
+            sha256: None,
         }
     }
 
@@ -732,6 +841,7 @@ mod tests {
                 kind: 0,
                 size: 1,
                 name: format!("voce {i}.bin"),
+                sha256: None,
             })
             .collect();
         publish(&mut db, &a, ops);
@@ -809,6 +919,7 @@ mod misura {
                     kind: 0,
                     size: 700 << 20,
                     name,
+                    sha256: None,
                 });
             }
             let b = Block {
@@ -861,4 +972,46 @@ fn local_now() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod sha_tests {
+    use super::*;
+    use crate::catalog::Identity;
+    use crate::feed::{Block, Op};
+
+    #[test]
+    fn ricerca_per_sha256_e_blake3() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = Identity::load_or_create(dir.path()).unwrap();
+        let mut db = CatalogDb::open_in_memory().unwrap();
+        let now = local_now();
+        let sha = [9u8; 32];
+        let b = Block::new(
+            &id,
+            1,
+            None,
+            now,
+            true,
+            vec![Op::Add {
+                hash: [5; 32],
+                kind: 0,
+                size: 42,
+                name: "debian-13.iso".into(),
+                sha256: Some(sha),
+            }],
+        )
+        .unwrap();
+        db.heartbeat(&id.public(), now, true).unwrap();
+        db.apply_block(&b, now).unwrap();
+        let q: String = sha.iter().map(|b| format!("{b:02x}")).collect();
+        let hits = db.search(&q, now, 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].hash, [5; 32]);
+        assert_eq!(hits[0].sha256, Some(sha));
+        let q2: String = [5u8; 32].iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(db.search(&q2, now, 10).unwrap().len(), 1);
+        db.clear_sha(&[5; 32]).unwrap();
+        assert!(db.search(&q, now, 10).unwrap().is_empty());
+    }
 }

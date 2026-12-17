@@ -349,7 +349,7 @@
  "gui.search.hidden": "{0} ocultos porque você os denunciou",
  "gui.search.hint": "Os resultados contêm todas as palavras indicadas.",
  "gui.search.none": "Nenhum resultado",
- "gui.search.placeholder": "Palavras a buscar, por exemplo: título ano idioma",
+ "gui.search.placeholder": "Palavras a procurar (título ano idioma) ou um hash SHA-256",
  "gui.search.queued": "Na fila",
  "gui.search.results": "{0} resultados em {1} s",
  "gui.search.running": "Buscando...",
@@ -471,5 +471,6 @@
  "cli.session.offer_too_big": "oferta recusada: tamanho declarado demasiado grande ({0} bytes)",
  "cli.relays.probe_negative": "inacessível a partir daí",
  "cli.relays.identity_mismatch": "no endereço responde um relay com outra identidade",
- "cli.web.token_rotated": "um código de abertura da interface foi usado por outra pessoa: token alterado, volta a abrir a interface"
+ "cli.web.token_rotated": "um código de abertura da interface foi usado por outra pessoa: token alterado, volta a abrir a interface",
+ "cli.app.sha_mismatch": "o SHA-256 do ficheiro não é o declarado por quem o partilha: ficheiro descartado e fonte assinalada"
 }

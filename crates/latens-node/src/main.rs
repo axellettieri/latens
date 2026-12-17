@@ -53,6 +53,7 @@ async fn announce_in_feed(
         kind: u8::from(kind == ContentKind::Folder),
         size,
         name: name.to_string(),
+        sha256: None,
     }];
     let block = build_blocks(identity, seq, None, now, true, ops)?
         .pop()

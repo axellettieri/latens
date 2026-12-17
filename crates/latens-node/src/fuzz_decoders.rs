@@ -72,6 +72,7 @@ fn decoder_robusti_a_input_casuali_e_alterati() {
             kind: 0,
             size: 1234,
             name: "prova.iso".into(),
+            sha256: None,
         }],
     )
     .unwrap()

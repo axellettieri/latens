@@ -294,7 +294,7 @@ $("#search-form").onsubmit = async (e) => {
           : "";
       if (h.verdict !== "ok") tr.className = h.verdict === "segnalato" ? "bad hidden" : "bad";
       const already = DLS.find((d) => d.hash === h.hash);
-      tr.innerHTML = `<td>${esc(h.name)}${kindTag}${repTag}<div class="hash">${h.hash}</div></td><td class="num">${mib(h.size)}</td><td class="num">${h.sources}</td><td class="num">${h.confidence}%</td><td class="num"><button class="small"${already ? " disabled" : ""}>${esc(already ? stato(already.state) : T("gui.code.button"))}</button></td>`;
+      tr.innerHTML = `<td>${esc(h.name)}${kindTag}${repTag}<div class="hash">${h.hash}</div>${h.sha256 ? `<div class="hash">SHA-256 ${esc(h.sha256)}</div>` : ""}</td><td class="num">${mib(h.size)}</td><td class="num">${h.sources}</td><td class="num">${h.confidence}%</td><td class="num"><button class="small"${already ? " disabled" : ""}>${esc(already ? stato(already.state) : T("gui.code.button"))}</button></td>`;
       tr.querySelector("button").onclick = async (ev) => {
         await api("/downloads", { method: "POST", body: JSON.stringify({ hash: h.hash, name: h.name, kind: h.kind }) });
         ev.target.textContent = T("gui.search.queued"); ev.target.disabled = true; refresh();

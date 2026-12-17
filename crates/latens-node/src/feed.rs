@@ -11,7 +11,7 @@ use crate::catalog::Identity;
 use crate::relays::verify;
 
 /// Versione del formato dei blocchi.
-pub const FEED_VERSION: u8 = 1;
+pub const FEED_VERSION: u8 = 2;
 
 /// Dimensione massima di un blocco codificato.
 pub const MAX_BLOCK_BYTES: usize = 256 * 1024;
@@ -29,6 +29,9 @@ pub enum Op {
         kind: u8,
         size: u64,
         name: String,
+        /// SHA-256 del file (solo per i file), dichiarato da chi pubblica: serve a cercare un
+        /// file con l'hash pubblicato dal sito ufficiale. Chi scarica lo ricontrolla.
+        sha256: Option<Bytes32>,
     },
     /// Il pubblicatore non lo condivide più.
     Remove { hash: Bytes32 },
@@ -86,11 +89,13 @@ impl Block {
                     kind,
                     size,
                     name,
+                    sha256,
                 } => Op::Add {
                     hash,
                     kind,
                     size,
                     name: normalize_name(&name).0,
+                    sha256,
                 },
                 other => other,
             })
@@ -252,6 +257,7 @@ mod tests {
                 kind: 0,
                 size: 10,
                 name: "debian-13.iso".into(),
+                sha256: None,
             }],
         )
         .unwrap();
@@ -273,6 +279,7 @@ mod tests {
                 kind: 0,
                 size: 1,
                 name: format!("file {i}.bin"),
+                sha256: None,
             })
             .collect();
         let blocks = build_blocks(&id, 1, None, 1, false, ops).unwrap();

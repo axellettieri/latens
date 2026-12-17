@@ -349,7 +349,7 @@
  "gui.search.hidden": "報告済みのため {0} 件を非表示",
  "gui.search.hint": "結果には指定したすべての語が含まれます。",
  "gui.search.none": "結果はありません",
- "gui.search.placeholder": "検索する語 例: タイトル 年 言語",
+ "gui.search.placeholder": "検索語（タイトル 年 言語）または SHA-256 ハッシュ",
  "gui.search.queued": "待機中",
  "gui.search.results": "{1} 秒で {0} 件の結果",
  "gui.search.running": "検索しています...",
@@ -471,5 +471,6 @@
  "cli.session.offer_too_big": "オファーを拒否: 申告サイズが大きすぎます（{0} バイト）",
  "cli.relays.probe_negative": "そこからは到達できません",
  "cli.relays.identity_mismatch": "そのアドレスでは別の ID のリレーが応答しています",
- "cli.web.token_rotated": "インターフェースを開くコードが他者に使われました。トークンを変更しました。もう一度開いてください"
+ "cli.web.token_rotated": "インターフェースを開くコードが他者に使われました。トークンを変更しました。もう一度開いてください",
+ "cli.app.sha_mismatch": "ファイルの SHA-256 が共有者の申告と一致しません。ファイルを破棄し、提供元を報告しました"
 }

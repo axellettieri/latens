@@ -54,6 +54,25 @@ struct CachedHash {
     size: u64,
     modified: u64,
     hash: String,
+    #[serde(default)]
+    sha256: Option<String>,
+}
+
+/// SHA-256 di un file, in esadecimale (lettura a blocchi, senza caricarlo in memoria).
+pub fn sha256_file(path: &Path) -> std::io::Result<String> {
+    use sha2::Digest;
+    use std::io::Read;
+    let mut f = std::fs::File::open(path)?;
+    let mut h = sha2::Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// Cartelle pubblicate già preparate: impronta del contenuto e hash, per non ricalcolarle al
@@ -97,6 +116,9 @@ pub struct ShareInfo {
     pub name: String,
     pub size: u64,
     pub hash: Option<String>,
+    /// SHA-256 del file (esadecimale), per la ricerca con l'hash dei siti ufficiali.
+    #[serde(default)]
+    pub sha256: Option<String>,
     pub state: String,
     #[serde(skip)]
     pub modified: u64,
@@ -1126,6 +1148,17 @@ impl App {
                         && c.modified == modified
                         && self.store.blobs().has(hash).await.unwrap_or(false)
                     {
+                        // Condivisioni di prima della 0.2.0: lo SHA-256 si calcola una volta.
+                        let sha256 = match c.sha256.clone() {
+                            Some(s) => Some(s),
+                            None => {
+                                let p = path.clone();
+                                tokio::task::spawn_blocking(move || sha256_file(&p).ok())
+                                    .await
+                                    .ok()
+                                    .flatten()
+                            }
+                        };
                         self.shares.lock().unwrap().insert(
                             path.clone(),
                             ShareInfo {
@@ -1133,6 +1166,7 @@ impl App {
                                 name: name.clone(),
                                 size,
                                 hash: Some(c.hash.clone()),
+                                sha256,
                                 state: crate::tr!("cli.app.shared"),
                                 modified,
                                 catalog_name: None,
@@ -1150,6 +1184,7 @@ impl App {
                     name: name.clone(),
                     size,
                     hash: None,
+                    sha256: None,
                     state: crate::tr!("cli.app.hashing"),
                     modified,
                     catalog_name: None,
@@ -1165,6 +1200,16 @@ impl App {
                     mode: ImportMode::TryReference,
                 })
                 .await;
+            // Lo SHA-256 in una seconda lettura del file (lo store calcola solo il BLAKE3).
+            let sha256 = if added.is_ok() {
+                let p = path.clone();
+                tokio::task::spawn_blocking(move || sha256_file(&p).ok())
+                    .await
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            };
             let mut shares = self.shares.lock().unwrap();
             let Some(info) = shares.get_mut(&path) else {
                 continue;
@@ -1172,6 +1217,7 @@ impl App {
             match added {
                 Ok(tag) => {
                     info.hash = Some(tag.hash.to_hex().to_string());
+                    info.sha256 = sha256;
                     info.state = crate::tr!("cli.app.shared");
                     drop(shares);
                     // Salvataggio ogni tanto: se l'app si chiude a metà di una scansione lunga,
@@ -1201,6 +1247,7 @@ impl App {
                     size: s.size,
                     modified: s.modified,
                     hash: s.hash.clone()?,
+                    sha256: s.sha256.clone(),
                 })
             })
             .collect();
@@ -1480,6 +1527,24 @@ impl App {
                 DlKind::File => {
                     let out = unique_path(&folder, &sanitize_name(&name));
                     self.store.blobs().export(hash, &out).await?;
+                    // Lo SHA-256 dichiarato nel catalogo si ricontrolla sul file vero: se non
+                    // torna, il file non è quello cercato con l'hash del sito ufficiale.
+                    let declared = self.catalog_db.lock().unwrap().release_sha(hash.as_bytes());
+                    if let Some(declared) = declared {
+                        let p = out.clone();
+                        let actual = tokio::task::spawn_blocking(move || sha256_file(&p))
+                            .await
+                            .map_err(|e| anyhow::anyhow!("{e}"))??;
+                        let declared_hex: String =
+                            declared.iter().map(|b| format!("{b:02x}")).collect();
+                        if actual != declared_hex {
+                            let _ = std::fs::remove_file(&out);
+                            let _ = self.catalog_db.lock().unwrap().clear_sha(hash.as_bytes());
+                            let pubs = self.publishers_of(hash);
+                            self.reputation.report(hash.as_bytes(), &pubs);
+                            anyhow::bail!("{}", crate::tr!("cli.app.sha_mismatch"));
+                        }
+                    }
                     Ok(out)
                 }
                 DlKind::Folder => content::export_folder(&self.store, hash, &folder, &name).await,

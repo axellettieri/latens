@@ -349,7 +349,7 @@
  "gui.search.hidden": "已隐藏 {0} 个你举报过的结果",
  "gui.search.hint": "结果包含所有指定的词。",
  "gui.search.none": "没有结果",
- "gui.search.placeholder": "要搜索的词，例如：标题 年份 语言",
+ "gui.search.placeholder": "搜索词（标题 年份 语言）或 SHA-256 哈希",
  "gui.search.queued": "排队中",
  "gui.search.results": "{1} 秒内找到 {0} 个结果",
  "gui.search.running": "正在搜索...",
@@ -471,5 +471,6 @@
  "cli.session.offer_too_big": "已拒绝报价：声明的大小过大（{0} 字节）",
  "cli.relays.probe_negative": "从那里无法访问",
  "cli.relays.identity_mismatch": "该地址由另一个身份的中继应答",
- "cli.web.token_rotated": "界面打开代码已被他人使用：令牌已更换，请重新打开界面"
+ "cli.web.token_rotated": "界面打开代码已被他人使用：令牌已更换，请重新打开界面",
+ "cli.app.sha_mismatch": "文件的 SHA-256 与分享者声明的不符：已丢弃文件并举报来源"
 }

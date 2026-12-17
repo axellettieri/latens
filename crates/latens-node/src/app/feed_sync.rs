@@ -80,6 +80,9 @@ pub struct LocalFeed {
     pub removed_since_snapshot: u64,
     /// Casella della nostra testa nella directory.
     pub head_slot: Option<(u16, u16)>,
+    /// SHA-256 annunciato per ciascuna voce (hash esadecimale → SHA-256 esadecimale).
+    #[serde(default)]
+    pub sha: BTreeMap<String, String>,
 }
 
 impl LocalFeed {
@@ -126,16 +129,32 @@ impl App {
                 Some((hex, (kind_code(kind), size, name)))
             })
             .collect();
+        // SHA-256 dei file condivisi, per hash.
+        let shas: BTreeMap<String, String> = self
+            .shares
+            .lock()
+            .unwrap()
+            .values()
+            .filter_map(|s| Some((s.hash.clone()?, s.sha256.clone()?)))
+            .filter(|(h, _)| wanted.get(h).is_some_and(|(k, _, _)| *k == 0))
+            .collect();
+        let sha_bytes = |h: &str| {
+            shas.get(h)
+                .and_then(|s| crate::catalog_db::parse_hash_query(s))
+        };
         let mut feed = self.feed.lock().unwrap().clone();
         let mut ops = Vec::new();
         for (h, (kind, size, name)) in &wanted {
-            if feed.entries.get(h) != Some(&(*kind, *size, name.clone())) {
+            if feed.entries.get(h) != Some(&(*kind, *size, name.clone()))
+                || feed.sha.get(h) != shas.get(h)
+            {
                 if let Ok(hash) = h.parse::<Hash>() {
                     ops.push(Op::Add {
                         hash: *hash.as_bytes(),
                         kind: *kind,
                         size: *size,
                         name: name.clone(),
+                        sha256: sha_bytes(h),
                     });
                 }
             }
@@ -168,6 +187,7 @@ impl App {
                         kind: *kind,
                         size: *size,
                         name: name.clone(),
+                        sha256: sha_bytes(h),
                     })
                 })
                 .collect()
@@ -209,6 +229,7 @@ impl App {
             let _ = self.catalog_db.lock().unwrap().apply_block(b, now);
         }
         feed.entries = wanted;
+        feed.sha = shas;
         feed.save(&self.data_dir);
         *self.feed.lock().unwrap() = feed;
         self.publish_own_head(true).await
@@ -573,6 +594,7 @@ mod tests {
             kind: 0,
             size: 1,
             name: format!("file {n}.bin"),
+            sha256: None,
         }
     }
 
