@@ -321,9 +321,24 @@ impl App {
         // Avviso di versione nuova: almeno metà dei nodi accesi (e almeno 2) ne ha una più
         // recente della nostra.
         let mine = heads::app_version();
+        // Contano solo i pubblicatori che conosciamo da almeno un giorno: pseudonimi appena
+        // creati non bastano a far comparire un avviso falso.
+        let established = {
+            let db = self.catalog_db.lock().unwrap();
+            let known: std::collections::HashSet<Bytes32> = all
+                .iter()
+                .filter(|h| {
+                    db.known_since(&h.publisher).is_some_and(|t| {
+                        now.saturating_sub(t) >= crate::catalog_db::NEW_PUBLISHER_SECS
+                    })
+                })
+                .map(|h| h.publisher)
+                .collect();
+            known
+        };
         let online: Vec<_> = all
             .iter()
-            .filter(|h| h.online && h.publisher != me)
+            .filter(|h| h.online && h.publisher != me && established.contains(&h.publisher))
             .collect();
         let newest = online.iter().map(|h| h.app_version).max();
         let newer = newest.filter(|v| *v > mine).map(|v| {

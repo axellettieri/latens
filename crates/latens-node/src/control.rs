@@ -370,10 +370,15 @@ pub struct VeilidControl {
     state: Arc<Mutex<VeilidState>>,
 }
 
+/// Chiamate in arrivo gestite contemporaneamente al massimo.
+const MAX_PENDING_CALLS: usize = 256;
+
 #[derive(Default)]
 struct VeilidState {
     /// Route locali -> canale delle chiamate in arrivo.
     routes: HashMap<String, mpsc::Sender<IncomingCall>>,
+    /// Route locali per id, per rilasciarle quando chi ascolta se ne va.
+    route_ids: HashMap<String, RouteId>,
     /// Record osservati -> canale delle notifiche di cambiamento.
     watches: HashMap<String, mpsc::Sender<Vec<u32>>>,
     /// Tabelle delle richieste osservate -> chi serve file di quel gruppo. Un solo
@@ -604,6 +609,8 @@ impl VeilidControl {
 
         // Smista gli aggiornamenti di Veilid: chiamate in arrivo e cambi nei record osservati.
         let (api2, state2) = (api.clone(), state.clone());
+        // Chiamate in arrivo gestite insieme al massimo: oltre, si risponde subito a vuoto.
+        let call_slots = Arc::new(tokio::sync::Semaphore::new(MAX_PENDING_CALLS));
         tokio::spawn(async move {
             while let Some(update) = rx.recv().await {
                 match update {
@@ -614,7 +621,14 @@ impl VeilidControl {
                         let id = call.id();
                         let msg = call.message().to_vec();
                         let api3 = api2.clone();
+                        let Ok(permit) = call_slots.clone().try_acquire_owned() else {
+                            tokio::spawn(async move {
+                                let _ = api3.app_call_reply(id, Vec::new()).await;
+                            });
+                            continue;
+                        };
                         tokio::spawn(async move {
+                            let _permit = permit;
                             let reply = match target {
                                 Some(tx) => {
                                     let (rtx, rrx) = oneshot::channel();
@@ -672,11 +686,26 @@ impl VeilidControl {
             .await
             .with_context(|| crate::tr!("cli.control.creazione_private_route"))?;
         let (tx, rx) = mpsc::channel(16);
-        self.state
-            .lock()
-            .unwrap()
-            .routes
-            .insert(blob.route_id.to_string(), tx);
+        {
+            let mut st = self.state.lock().unwrap();
+            // Le route di chi non ascolta più si rilasciano: ogni giro di download ne crea una,
+            // e senza pulizia crescerebbero per sempre su un nodo acceso a lungo.
+            let gone: Vec<String> = st
+                .routes
+                .iter()
+                .filter(|(_, tx)| tx.is_closed())
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in gone {
+                st.routes.remove(&k);
+                if let Some(id) = st.route_ids.remove(&k) {
+                    let _ = self.api.release_private_route(id);
+                }
+            }
+            let key = blob.route_id.to_string();
+            st.routes.insert(key.clone(), tx);
+            st.route_ids.insert(key, blob.route_id.clone());
+        }
         Ok(Listener {
             route: blob.blob,
             calls: rx,
