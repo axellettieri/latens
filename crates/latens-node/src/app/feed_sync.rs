@@ -455,6 +455,7 @@ impl App {
             max_sources: 1,
             max_rounds: 2,
             max_size: Some(MAX_BLOCK_BYTES as u64),
+            expected_size: None,
             wallet: None,
             min_relays_to_spend: usize::MAX,
             hide_sizes: false,
@@ -721,6 +722,9 @@ fn backoff_note(publisher: &Bytes32, ok: bool, now: u64) {
     if ok {
         m.remove(publisher);
         return;
+    }
+    if m.len() > 16384 {
+        m.retain(|_, (_, next)| *next > now);
     }
     let e = m.entry(*publisher).or_insert((0, 0));
     e.0 = (e.0 + 1).min(8);

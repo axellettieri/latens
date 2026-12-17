@@ -1422,6 +1422,14 @@ impl App {
             max_sources,
             max_rounds: 5,
             max_size: None,
+            expected_size: (kind == DlKind::File)
+                .then(|| {
+                    self.catalog_db
+                        .lock()
+                        .unwrap()
+                        .release_size(hash.as_bytes())
+                })
+                .flatten(),
             wallet: Some(self.wallet.clone()),
             min_relays_to_spend: latens::credits::MIN_RELAYS_TO_SPEND,
             hide_sizes,
@@ -1868,7 +1876,9 @@ pub fn unique_path(folder: &Path, name: &str) -> PathBuf {
 pub async fn run_blocking_web(data_dir: PathBuf, headless: bool) -> Result<()> {
     let app = App::start(data_dir).await?;
     let url = crate::web::serve(app.clone()).await?;
-    println!("{}", crate::tr!("cli.app.interfaccia", url));
+    // Nel log solo l'indirizzo: il token sta nel file privato `interfaccia.txt`.
+    let shown = url.split('#').next().unwrap_or(&url).to_string();
+    println!("{}", crate::tr!("cli.app.interfaccia", shown));
     if !headless {
         let url = url.clone();
         // Bloccante (piccola richiesta HTTP al nostro server): fuori dal runtime.

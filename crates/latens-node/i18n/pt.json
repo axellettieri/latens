@@ -470,5 +470,6 @@
  "help.cmd.simulate": "Simulação com muitos nós em um processo: relays reais em 127.0.0.1, rede de mensagens em memória com atrasos, caos no meio do teste (fornecedores e relays desligados)",
  "cli.session.offer_too_big": "oferta recusada: tamanho declarado demasiado grande ({0} bytes)",
  "cli.relays.probe_negative": "inacessível a partir daí",
- "cli.relays.identity_mismatch": "no endereço responde um relay com outra identidade"
+ "cli.relays.identity_mismatch": "no endereço responde um relay com outra identidade",
+ "cli.web.token_rotated": "um código de abertura da interface foi usado por outra pessoa: token alterado, volta a abrir a interface"
 }

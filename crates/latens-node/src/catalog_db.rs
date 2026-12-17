@@ -320,6 +320,18 @@ impl CatalogDb {
     }
 
     /// Pubblicatori bloccati (per non scaricarne i blocchi).
+    /// Dimensione di una release nel catalogo, se c'è.
+    pub fn release_size(&self, hash: &[u8; 32]) -> Option<u64> {
+        self.conn
+            .query_row(
+                "SELECT size FROM releases WHERE hk = ?1 AND hash = ?2",
+                params![hk(hash), &hash[..]],
+                |r| r.get::<_, i64>(0),
+            )
+            .ok()
+            .map(|s| s.max(0) as u64)
+    }
+
     /// Da quando conosciamo un pubblicatore (orologio locale), se lo conosciamo.
     pub fn known_since(&self, pubkey: &Bytes32) -> Option<u64> {
         self.conn

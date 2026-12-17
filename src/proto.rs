@@ -195,65 +195,37 @@ pub fn table_keys(file_hash: &Bytes32) -> TableKeys {
 }
 
 const NONCE_LEN: usize = 24;
-const TAG_LEN: usize = 32;
+const TAG_LEN: usize = 16;
 
-/// Cifra un messaggio con BLAKE3 in modalità XOF (cifrario a flusso) + MAC BLAKE3 keyed
-/// (encrypt-then-MAC). Formato: `nonce(24) ‖ ciphertext ‖ tag(32)`.
+/// Cifra un messaggio con XChaCha20-Poly1305 (cifratura autenticata standard, RFC 8439 con
+/// nonce esteso a 192 bit). Formato: `nonce(24) ‖ ciphertext ‖ tag(16)`. La chiave del
+/// cifrario è derivata da `key` con BLAKE3, separata da ogni altro uso della stessa chiave.
 pub fn seal(key: &Bytes32, plaintext: &[u8], nonce: [u8; NONCE_LEN]) -> Vec<u8> {
-    let (enc_key, mac_key) = subkeys(key);
-    let mut out = Vec::with_capacity(NONCE_LEN + plaintext.len() + TAG_LEN);
+    use chacha20poly1305::aead::{Aead, KeyInit};
+    let cipher = chacha20poly1305::XChaCha20Poly1305::new(&aead_key(key).into());
+    let ct = cipher
+        .encrypt(&nonce.into(), plaintext)
+        .expect("cifratura in memoria non fallisce");
+    let mut out = Vec::with_capacity(NONCE_LEN + ct.len());
     out.extend_from_slice(&nonce);
-    let mut ct = plaintext.to_vec();
-    keystream_xor(&enc_key, &nonce, &mut ct);
     out.extend_from_slice(&ct);
-    let tag = mac(&mac_key, &out);
-    out.extend_from_slice(&tag);
     out
 }
 
 /// Decifra e verifica un messaggio prodotto da [`seal`]. `None` se alterato o chiave errata.
 pub fn open(key: &Bytes32, sealed: &[u8]) -> Option<Vec<u8>> {
+    use chacha20poly1305::aead::{Aead, KeyInit};
     if sealed.len() < NONCE_LEN + TAG_LEN {
         return None;
     }
-    let (enc_key, mac_key) = subkeys(key);
-    let (body, tag) = sealed.split_at(sealed.len() - TAG_LEN);
-    let expected = mac(&mac_key, body);
-    if !constant_time_eq(&expected, tag) {
-        return None;
-    }
-    let (nonce, ct) = body.split_at(NONCE_LEN);
-    let mut pt = ct.to_vec();
-    keystream_xor(&enc_key, nonce, &mut pt);
-    Some(pt)
+    let (nonce, ct) = sealed.split_at(NONCE_LEN);
+    let nonce: [u8; NONCE_LEN] = nonce.try_into().ok()?;
+    let cipher = chacha20poly1305::XChaCha20Poly1305::new(&aead_key(key).into());
+    cipher.decrypt(&nonce.into(), ct).ok()
 }
 
-fn subkeys(key: &Bytes32) -> (Bytes32, Bytes32) {
-    (
-        blake3::derive_key("latens v1 seal enc", key),
-        blake3::derive_key("latens v1 seal mac", key),
-    )
-}
-
-fn keystream_xor(key: &Bytes32, nonce: &[u8], data: &mut [u8]) {
-    let mut h = blake3::Hasher::new_keyed(key);
-    h.update(nonce);
-    let mut xof = h.finalize_xof();
-    let mut buf = [0u8; 64];
-    for chunk in data.chunks_mut(64) {
-        xof.fill(&mut buf[..chunk.len()]);
-        for (b, k) in chunk.iter_mut().zip(buf.iter()) {
-            *b ^= k;
-        }
-    }
-}
-
-fn mac(key: &Bytes32, data: &[u8]) -> Bytes32 {
-    *blake3::keyed_hash(key, data).as_bytes()
-}
-
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+fn aead_key(key: &Bytes32) -> Bytes32 {
+    blake3::derive_key("latens v3 seal xchacha20poly1305", key)
 }
 
 /// Serializzazione compatta dei messaggi.

@@ -545,6 +545,9 @@ struct BookState {
     /// Esito dell'ultimo controllo per URL, con il momento.
     /// Esito dell'ultima prova per URL: (raggiungibile, quando, fallimenti di fila).
     checked: HashMap<String, (bool, Instant, u32)>,
+    /// Fallimenti per indirizzo, qualunque identità l'abbia annunciato: chi annuncia lo
+    /// stesso indirizzo di una vittima con identità sempre nuove non azzera l'attesa.
+    target_fail: HashMap<String, (Instant, u32)>,
     last_refresh: Option<Instant>,
     /// Trasferimenti falliti di recente per relay (memoria locale, mai condivisa).
     failures: HashMap<String, (u32, Instant)>,
@@ -685,7 +688,18 @@ impl RelayBook {
                     }
                     to_check.push((!ok, key));
                 }
-                None => to_check.push((true, key)),
+                None => {
+                    let blocked = self
+                        .state
+                        .lock()
+                        .unwrap()
+                        .target_fail
+                        .get(&url)
+                        .is_some_and(|(at, f)| at.elapsed() < recheck_after(false, *f));
+                    if !blocked {
+                        to_check.push((true, key));
+                    }
+                }
             }
         }
         to_check.sort();
@@ -708,9 +722,16 @@ impl RelayBook {
                             // Il nostro relay si controlla da localhost: dall'interno della rete
                             // di casa l'IP pubblico può non essere raggiungibile (NAT loopback).
                             Ok(addr) => {
-                                let target = own_local(&url).unwrap_or(addr);
+                                // Il nostro relay da localhost: /ping al relay interno, la prova
+                                // d'identità al proxy che gli sta davanti.
+                                let local = own_local(&url);
+                                let target = local.unwrap_or(addr);
+                                let id_target = match local {
+                                    Some(_) => crate::data::own_identity_addr().unwrap_or(target),
+                                    None => addr,
+                                };
                                 check_relay(target).await.is_ok()
-                                    && check_identity(target, &node).await.is_ok()
+                                    && check_identity(id_target, &node).await.is_ok()
                             }
                             Err(_) => false,
                         };
@@ -729,6 +750,25 @@ impl RelayBook {
                 _ => 0,
             };
             st.checked.insert(key, (ok, Instant::now(), fails));
+            if ok {
+                st.target_fail.remove(&url);
+            } else {
+                let e = st
+                    .target_fail
+                    .entry(url.clone())
+                    .or_insert((Instant::now(), 0));
+                e.0 = Instant::now();
+                e.1 = (e.1 + 1).min(8);
+            }
+            // Le mappe non crescono senza limite con le identità di chi attacca.
+            if st.checked.len() > 8192 {
+                st.checked
+                    .retain(|_, (ok, at, _)| *ok || at.elapsed() < Duration::from_secs(12 * 3600));
+            }
+            if st.target_fail.len() > 8192 {
+                st.target_fail
+                    .retain(|_, (at, _)| at.elapsed() < Duration::from_secs(12 * 3600));
+            }
             drop(st);
             if ok {
                 verified_now.insert(url.clone());

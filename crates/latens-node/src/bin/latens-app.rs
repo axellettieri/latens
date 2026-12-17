@@ -84,11 +84,11 @@ fn main() {
     let on_quit = move || handle.block_on(app.shutdown());
 
     #[cfg(windows)]
-    tray::run(url, quit_rx, on_quit);
+    tray::run(dir.join(web::GUI_URL_FILE), url, quit_rx, on_quit);
 
     #[cfg(not(windows))]
     {
-        println!("interfaccia: {url}");
+        println!("interfaccia: {}", url.split('#').next().unwrap_or(&url));
         let (sig_tx, sig_rx) = std::sync::mpsc::channel::<()>();
         std::thread::spawn(move || {
             let h = tokio::runtime::Builder::new_current_thread()
@@ -129,6 +129,7 @@ mod tray {
     }
 
     pub fn run(
+        url_file: std::path::PathBuf,
         url: String,
         quit_rx: std::sync::mpsc::Receiver<()>,
         on_quit: impl Fn() + 'static,
@@ -174,7 +175,10 @@ mod tray {
                 }
                 Event::UserEvent(UserEvent::Menu(e)) => {
                     if e.id == open_id {
-                        let _ = open::that(web::launch_url(&url));
+                        // Dal file: il token può essere cambiato dall'avvio.
+                        let current =
+                            std::fs::read_to_string(&url_file).unwrap_or_else(|_| url.clone());
+                        let _ = open::that(web::launch_url(&current));
                     } else if e.id == quit_id {
                         tray.take();
                         on_quit();

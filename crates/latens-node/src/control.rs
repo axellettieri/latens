@@ -632,7 +632,10 @@ impl VeilidControl {
                             let reply = match target {
                                 Some(tx) => {
                                     let (rtx, rrx) = oneshot::channel();
-                                    if tx.send(IncomingCall { msg, reply: rtx }).await.is_ok() {
+                                    // Coda della route piena: risposta vuota subito, senza
+                                    // tenere occupato un posto (una route inondata non deve
+                                    // bloccare le chiamate per le altre).
+                                    if tx.try_send(IncomingCall { msg, reply: rtx }).is_ok() {
                                         rrx.await.unwrap_or_default()
                                     } else {
                                         Vec::new()

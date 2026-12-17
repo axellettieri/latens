@@ -470,5 +470,6 @@
  "help.cmd.simulate": "Symulacja z wieloma węzłami w jednym procesie: prawdziwe przekaźniki na 127.0.0.1, sieć wiadomości w pamięci z opóźnieniami, chaos w połowie testu (wyłączeni dostawcy i przekaźniki)",
  "cli.session.offer_too_big": "oferta odrzucona: zadeklarowany rozmiar zbyt duży ({0} bajtów)",
  "cli.relays.probe_negative": "nieosiągalny stamtąd",
- "cli.relays.identity_mismatch": "pod tym adresem odpowiada przekaźnik o innej tożsamości"
+ "cli.relays.identity_mismatch": "pod tym adresem odpowiada przekaźnik o innej tożsamości",
+ "cli.web.token_rotated": "ktoś inny użył kodu otwarcia interfejsu: token zmieniony, otwórz interfejs ponownie"
 }

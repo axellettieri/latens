@@ -470,5 +470,6 @@
  "help.cmd.simulate": "Simulatie met veel nodes in één proces: echte relays op 127.0.0.1, berichtennetwerk in het geheugen met vertragingen, chaos halverwege (aanbieders en relays uitgeschakeld)",
  "cli.session.offer_too_big": "aanbod geweigerd: opgegeven grootte te groot ({0} bytes)",
  "cli.relays.probe_negative": "vanaf daar niet bereikbaar",
- "cli.relays.identity_mismatch": "op het adres antwoordt een relay met een andere identiteit"
+ "cli.relays.identity_mismatch": "op het adres antwoordt een relay met een andere identiteit",
+ "cli.web.token_rotated": "een openingscode van de interface is door iemand anders gebruikt: token gewijzigd, open de interface opnieuw"
 }

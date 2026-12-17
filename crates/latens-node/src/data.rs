@@ -116,6 +116,10 @@ pub async fn spawn_relay(
                 .clone()
                 .unwrap_or_else(crate::load::NetLoad::spawn_monitor)
         });
+        *PROXY_LOCAL.lock().unwrap() = Some(SocketAddr::new(
+            [127, 0, 0, 1].into(),
+            outer.local_addr()?.port(),
+        ));
         (
             inner,
             Some(tokio::spawn(throttled_proxy(
@@ -240,8 +244,48 @@ impl Bucket {
     }
 }
 
-/// Connessioni contemporanee al massimo verso il relay integrato, quando c'è il tetto di banda.
+/// Connessioni contemporanee al massimo verso il relay integrato, in totale e per indirizzo.
 const MAX_PROXY_CONNECTIONS: usize = 2048;
+const MAX_PER_IP: usize = 32;
+/// Una connessione senza traffico in nessuna direzione per così tanto si chiude (il relay e
+/// i client si scambiano ping molto più spesso).
+const IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
+/// Conteggio delle connessioni per indirizzo; il posto si libera quando la guardia cade.
+struct PerIp {
+    map: Arc<Mutex<HashMap<std::net::IpAddr, usize>>>,
+    ip: std::net::IpAddr,
+}
+
+impl PerIp {
+    fn enter(
+        map: &Arc<Mutex<HashMap<std::net::IpAddr, usize>>>,
+        ip: std::net::IpAddr,
+    ) -> Option<Self> {
+        let mut m = map.lock().unwrap();
+        let n = m.entry(ip).or_insert(0);
+        if *n >= MAX_PER_IP {
+            return None;
+        }
+        *n += 1;
+        Some(Self {
+            map: map.clone(),
+            ip,
+        })
+    }
+}
+
+impl Drop for PerIp {
+    fn drop(&mut self) {
+        let mut m = self.map.lock().unwrap();
+        if let Some(n) = m.get_mut(&self.ip) {
+            *n -= 1;
+            if *n == 0 {
+                m.remove(&self.ip);
+            }
+        }
+    }
+}
 
 async fn throttled_proxy(
     outer: tokio::net::TcpListener,
@@ -260,9 +304,10 @@ async fn throttled_proxy(
     };
     // Connessioni contemporanee al massimo: oltre, le nuove si chiudono subito.
     let slots = Arc::new(tokio::sync::Semaphore::new(MAX_PROXY_CONNECTIONS));
+    let per_ip: Arc<Mutex<HashMap<std::net::IpAddr, usize>>> = Default::default();
     loop {
-        let mut client = match outer.accept().await {
-            Ok((c, _)) => c,
+        let (mut client, peer) = match outer.accept().await {
+            Ok(c) => c,
             Err(_) => {
                 // Per esempio troppi file aperti: si aspetta invece di girare a vuoto.
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -273,9 +318,19 @@ async fn throttled_proxy(
             drop(client);
             continue;
         };
+        // Al massimo `MAX_PER_IP` connessioni dallo stesso indirizzo: uno solo non deve poter
+        // occupare tutti i posti con connessioni ferme.
+        let ip_guard = match PerIp::enter(&per_ip, peer.ip()) {
+            Some(g) => g,
+            None => {
+                drop(client);
+                continue;
+            }
+        };
         let (up, down, load, signer) = (up.clone(), down.clone(), load.clone(), signer.clone());
         tokio::spawn(async move {
             let _permit = permit;
+            let _ip = ip_guard;
             if let Some(signer) = &signer {
                 if answer_identity(&mut client, signer).await {
                     return;
@@ -309,9 +364,25 @@ async fn throttled_proxy(
             server.set_nodelay(true).ok();
             let (cr, cw) = client.into_split();
             let (sr, sw) = server.into_split();
+            let activity = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let idle = {
+                let activity = activity.clone();
+                async move {
+                    let mut last = 0;
+                    loop {
+                        tokio::time::sleep(IDLE_TIMEOUT).await;
+                        let now = activity.load(std::sync::atomic::Ordering::Relaxed);
+                        if now == last {
+                            return;
+                        }
+                        last = now;
+                    }
+                }
+            };
             tokio::select! {
-                _ = pump(cr, sw, up) => {}
-                _ = pump(sr, cw, down) => {}
+                _ = pump(cr, sw, up, activity.clone()) => {}
+                _ = pump(sr, cw, down, activity.clone()) => {}
+                _ = idle => {}
             }
         });
     }
@@ -394,6 +465,7 @@ async fn pump(
     mut from: tokio::net::tcp::OwnedReadHalf,
     mut to: tokio::net::tcp::OwnedWriteHalf,
     bucket: Option<Arc<Bucket>>,
+    activity: Arc<std::sync::atomic::AtomicU64>,
 ) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut buf = vec![0u8; 16 * 1024];
@@ -402,6 +474,7 @@ async fn pump(
             Ok(0) | Err(_) => return,
             Ok(n) => n,
         };
+        activity.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if let Some(b) = &bucket {
             b.take(n).await;
         }
@@ -417,6 +490,16 @@ static LOCAL_ALIAS: Mutex<Option<(Vec<RelayUrl>, RelayUrl)>> = Mutex::new(None);
 /// pubblici.
 pub fn set_local_alias(alias: Option<(Vec<RelayUrl>, RelayUrl)>) {
     *LOCAL_ALIAS.lock().unwrap() = alias;
+}
+
+/// Indirizzo locale del proxy davanti al nostro relay (quello che risponde alla prova
+/// d'identità); `None` se il relay non ha proxy.
+static PROXY_LOCAL: Mutex<Option<SocketAddr>> = Mutex::new(None);
+
+/// Indirizzo da usare per la prova d'identità del nostro relay: il proxy, non il relay
+/// interno (che la prova non la conosce).
+pub fn own_identity_addr() -> Option<SocketAddr> {
+    *PROXY_LOCAL.lock().unwrap()
 }
 
 /// URL da comporre davvero per raggiungere `relay`: quello locale se il relay è il nostro.

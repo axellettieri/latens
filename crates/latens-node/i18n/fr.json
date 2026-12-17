@@ -470,5 +470,6 @@
  "help.cmd.simulate": "Simulation avec de nombreux nœuds dans un processus : vrais relais sur 127.0.0.1, réseau de messages en mémoire avec latences, chaos à mi-parcours (fournisseurs et relais éteints)",
  "cli.session.offer_too_big": "offre refusée : taille déclarée trop grande ({0} octets)",
  "cli.relays.probe_negative": "injoignable depuis là",
- "cli.relays.identity_mismatch": "à cette adresse répond un relais d'une autre identité"
+ "cli.relays.identity_mismatch": "à cette adresse répond un relais d'une autre identité",
+ "cli.web.token_rotated": "un code d'ouverture de l'interface a été utilisé par quelqu'un d'autre : jeton changé, rouvre l'interface"
 }

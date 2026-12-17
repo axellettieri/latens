@@ -650,6 +650,10 @@ pub struct FetchOptions {
     /// Dimensione massima accettata da un fornitore (`None`: [`MAX_OFFER_SIZE`]). La dimensione
     /// la dichiara il fornitore: senza tetto una cifra enorme bloccherebbe il download.
     pub max_size: Option<u64>,
+    /// Dimensione attesa (dal catalogo): le offerte con una dimensione diversa si scartano.
+    /// La coda dei pezzi si costruisce sulla prima offerta accettata, e senza questo
+    /// controllo chiunque risponda per primo con una cifra sbagliata bloccherebbe il download.
+    pub expected_size: Option<u64>,
 }
 
 /// Dimensione massima di un file offerto, se chi scarica non ne indica una: 1 TiB
@@ -775,7 +779,9 @@ pub async fn fetch(
                         Some(Call::Offer { session: s, offer, commit_b, size, relays: theirs, queued }) if s == session => {
                             let mine = relays.current();
                             let common = intersect(&mine, &theirs);
-                            if size > opts.max_size.unwrap_or(MAX_OFFER_SIZE) {
+                            if size > opts.max_size.unwrap_or(MAX_OFFER_SIZE)
+                                || opts.expected_size.is_some_and(|e| e != size)
+                            {
                                 Reply::Error(crate::tr!("cli.session.offer_too_big", size))
                             } else if !acceptable(&theirs, &common) || common.len() * 2 < mine.len() {
                                 Reply::Error(crate::tr!("cli.session.troppo_pochi_relay_in_comune", common.len(), mine.len(), theirs.len()))

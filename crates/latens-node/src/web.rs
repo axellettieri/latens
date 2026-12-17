@@ -26,10 +26,14 @@ const FAVICON: &[u8] = include_bytes!("web/favicon.png");
 #[derive(Clone)]
 struct Ctx {
     app: Arc<App>,
-    token: String,
+    /// Token dell'API; cambia se qualcuno prova a riusare un codice monouso già consumato.
+    token: Arc<std::sync::RwLock<String>>,
+    /// Codici monouso già consumati di recente (per riconoscere chi arriva secondo).
+    used: Arc<std::sync::Mutex<Vec<(String, std::time::Instant)>>>,
     /// Codici monouso per aprire l'interfaccia nel browser senza mettere il token sulla riga
     /// di comando (visibile ad altri utenti dello stesso computer): (codice, scadenza).
     boots: Arc<std::sync::Mutex<Vec<(String, std::time::Instant)>>>,
+    addr: std::net::SocketAddr,
 }
 
 /// Durata di un codice monouso di apertura.
@@ -76,8 +80,10 @@ pub async fn serve(app: Arc<App>) -> Result<String> {
     );
     let ctx = Ctx {
         app,
-        token: token.clone(),
+        token: Arc::new(std::sync::RwLock::new(token.clone())),
+        used: Default::default(),
         boots: Default::default(),
+        addr,
     };
 
     let api = Router::new()
@@ -154,7 +160,9 @@ async fn new_boot(State(ctx): State<Ctx>) -> String {
     let mut b = ctx.boots.lock().unwrap();
     let now = std::time::Instant::now();
     b.retain(|(_, until)| *until > now);
-    b.truncate(16);
+    while b.len() >= 16 {
+        b.remove(0);
+    }
     b.push((code.clone(), now + BOOT_TTL));
     code
 }
@@ -171,9 +179,31 @@ async fn open_session(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
     match b.iter().position(|(c, _)| !code.is_empty() && c == code) {
         Some(i) => {
             b.remove(i);
-            ctx.token.clone().into_response()
+            drop(b);
+            let mut used = ctx.used.lock().unwrap();
+            used.retain(|(_, until)| *until > now);
+            used.push((code.to_string(), now + BOOT_TTL));
+            ctx.token.read().unwrap().clone().into_response()
         }
-        None => (StatusCode::UNAUTHORIZED, crate::tr!("cli.web.bad_token")).into_response(),
+        None => {
+            drop(b);
+            // Un codice già consumato che torna: qualcun altro (un altro utente dello stesso
+            // computer che l'ha letto dalla riga di comando del browser) l'ha usato per primo.
+            // Si cambia il token, così anche quello che ha ottenuto non vale più.
+            let reused =
+                !code.is_empty() && ctx.used.lock().unwrap().iter().any(|(c, _)| c == code);
+            if reused {
+                let fresh = hex(&crate::data::random32());
+                let addr = ctx.addr;
+                *ctx.token.write().unwrap() = fresh.clone();
+                write_private(
+                    &ctx.app.data_dir.join(GUI_URL_FILE),
+                    format!("http://{addr}/#t={fresh}").as_bytes(),
+                );
+                eprintln!("{}", crate::tr!("cli.web.token_rotated"));
+            }
+            (StatusCode::UNAUTHORIZED, crate::tr!("cli.web.bad_token")).into_response()
+        }
     }
 }
 
@@ -225,8 +255,8 @@ async fn require_token(
     req: Request,
     next: Next,
 ) -> Response {
-    let ok =
-        headers.get("x-latens-token").and_then(|v| v.to_str().ok()) == Some(ctx.token.as_str());
+    let ok = headers.get("x-latens-token").and_then(|v| v.to_str().ok())
+        == Some(ctx.token.read().unwrap().as_str());
     if ok {
         next.run(req).await
     } else {

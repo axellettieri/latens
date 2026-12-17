@@ -470,5 +470,6 @@
  "help.cmd.simulate": "Simulación con muchos nodos en un proceso: relays reales en 127.0.0.1, red de mensajes en memoria con retardos, caos a mitad de la prueba (proveedores y relays apagados)",
  "cli.session.offer_too_big": "oferta rechazada: tamaño declarado demasiado grande ({0} bytes)",
  "cli.relays.probe_negative": "no accesible desde allí",
- "cli.relays.identity_mismatch": "en la dirección responde un relay con otra identidad"
+ "cli.relays.identity_mismatch": "en la dirección responde un relay con otra identidad",
+ "cli.web.token_rotated": "alguien más usó un código de apertura de la interfaz: token cambiado, vuelve a abrir la interfaz"
 }
