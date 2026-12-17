@@ -827,7 +827,7 @@ async fn main() -> Result<()> {
                 .with_context(|| latens_node::tr!("cli.main.open_no_node"))?;
             let url = url.trim().to_string();
             println!("{url}");
-            let _ = open::that(&url);
+            let _ = open::that(latens_node::web::launch_url(&url));
         }
         Cmd::Diag { cmd, net } => {
             let url = std::fs::read_to_string(net.data.join(latens_node::web::GUI_URL_FILE))

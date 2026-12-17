@@ -17,6 +17,10 @@ pub const MAX_SOURCES_NEW_PUBLISHER: u64 = 1_000;
 pub const NEW_PUBLISHER_SECS: u64 = 24 * 3600;
 /// Un pubblicatore è vivo se il suo ultimo segnale ha meno di questi secondi (2 periodi da 3 ore).
 pub const LIVENESS_SECS: u64 = 6 * 3600;
+/// Blocchi altrui conservati e serviti al massimo per pubblicatore.
+pub const MAX_KEPT_BLOCKS_PER_PUBLISHER: u64 = 128;
+/// Lo stesso per i pubblicatori visti da meno di [`NEW_PUBLISHER_SECS`].
+pub const MAX_KEPT_BLOCKS_NEW_PUBLISHER: u64 = 16;
 
 const SCHEMA: &str = "
 PRAGMA journal_mode = WAL;
@@ -271,6 +275,35 @@ impl CatalogDb {
             "INSERT OR REPLACE INTO kept_blocks(publisher, seq, hash) VALUES (?1, ?2, ?3)",
             params![pid, b.seq as i64, &b.hash()[..]],
         )?;
+        // Tetto ai blocchi conservati per pubblicatore: un registro onesto si accorcia con le
+        // fotografie (al più ~120 blocchi), uno spammer non le fa e riempirebbe il disco di
+        // tutti. Oltre il tetto si lasciano andare i più vecchi.
+        let first_seen: i64 = self.conn.query_row(
+            "SELECT first_seen FROM publishers WHERE id = ?1",
+            [pid],
+            |r| r.get(0),
+        )?;
+        let cap = if (now as i64).saturating_sub(first_seen) < NEW_PUBLISHER_SECS as i64 {
+            MAX_KEPT_BLOCKS_NEW_PUBLISHER
+        } else {
+            MAX_KEPT_BLOCKS_PER_PUBLISHER
+        };
+        let mut stmt = self.conn.prepare(
+            "SELECT seq, hash FROM kept_blocks WHERE publisher = ?1 ORDER BY seq DESC LIMIT -1 OFFSET ?2",
+        )?;
+        let extra: Vec<(i64, Vec<u8>)> = stmt
+            .query_map(params![pid, cap as i64], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<std::result::Result<_, _>>()?;
+        drop(stmt);
+        for (seq, h) in extra {
+            self.conn.execute(
+                "DELETE FROM kept_blocks WHERE publisher = ?1 AND seq = ?2",
+                params![pid, seq],
+            )?;
+            if let Ok(h) = h.try_into() {
+                dropped.push(h);
+            }
+        }
         Ok(dropped)
     }
 

@@ -28,7 +28,7 @@ const FETCH_PARALLEL: usize = 4;
 /// Byte di blocchi al massimo per un registro (tetto contro lo spam).
 const MAX_FEED_BYTES: u64 = 32 * 1024 * 1024;
 /// Blocchi dopo i quali il nostro registro si riscrive in una fotografia.
-const SNAPSHOT_AFTER_BLOCKS: u64 = 500;
+const SNAPSHOT_AFTER_BLOCKS: u64 = 100;
 
 /// Stato del catalogo locale, per la scheda Stato.
 #[derive(Debug, Default, Clone, Serialize)]
@@ -347,25 +347,42 @@ impl App {
                     .flatten()
                     .map(|(s, _)| s)
                     .unwrap_or(0);
-                if h.seq > local {
-                    todo.push(h);
+                if h.seq > local && backoff_ready(&h.publisher, now_secs()) {
+                    todo.push((local > 0, h));
                 }
             }
         }
+        // Prima i registri che abbiamo già copiato in passato, poi gli altri in ordine casuale:
+        // pseudonimi nuovi che puntano a blocchi inesistenti non tengono fermi gli altri.
+        shuffle(&mut todo);
+        todo.sort_by_key(|(known, _)| !*known);
+        let todo: Vec<Head> = todo.into_iter().map(|(_, h)| h).collect();
         let limit = Arc::new(tokio::sync::Semaphore::new(FETCH_PARALLEL));
         let mut jobs = tokio::task::JoinSet::new();
         for h in todo {
             let (me, limit) = (self.clone(), limit.clone());
             jobs.spawn(async move {
                 let _p = limit.acquire().await;
-                match me.copy_feed(&h).await {
+                let r = me.copy_feed(&h).await;
+                backoff_note(&h.publisher, r.is_ok(), now_secs());
+                match r {
                     Ok(_) => Ok(()),
                     Err(e) => Err(format!("{}: {e:#}", crate::session::hex(&h.publisher[..6]))),
                 }
             });
         }
         let (mut copied, mut bad, mut last_err) = (0, 0, None);
-        while let Some(r) = jobs.join_next().await {
+        // Tempo massimo per un giro: quello che resta si riprende al giro dopo.
+        let deadline = tokio::time::Instant::now() + SYNC_BUDGET;
+        loop {
+            let r = match tokio::time::timeout_at(deadline, jobs.join_next()).await {
+                Ok(Some(r)) => r,
+                Ok(None) => break,
+                Err(_) => {
+                    jobs.abort_all();
+                    break;
+                }
+            };
             match r {
                 Ok(Ok(())) => copied += 1,
                 Ok(Err(e)) => {
@@ -653,5 +670,42 @@ mod tests {
         })
         .await;
         assert!(r.is_err());
+    }
+}
+
+/// Tempo massimo di un giro di copia dei registri.
+const SYNC_BUDGET: Duration = Duration::from_secs(8 * 60);
+
+/// Registri che non si riescono a copiare: si riprova dopo 10 minuti, poi 20, 40... fino a
+/// un giorno. Un pseudonimo che punta a blocchi inesistenti costa un tentativo ogni tanto,
+/// non uno a ogni giro.
+static BACKOFF: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<Bytes32, (u32, u64)>>,
+> = std::sync::LazyLock::new(Default::default);
+
+fn backoff_ready(publisher: &Bytes32, now: u64) -> bool {
+    BACKOFF
+        .lock()
+        .unwrap()
+        .get(publisher)
+        .is_none_or(|(_, next)| now >= *next)
+}
+
+fn backoff_note(publisher: &Bytes32, ok: bool, now: u64) {
+    let mut m = BACKOFF.lock().unwrap();
+    if ok {
+        m.remove(publisher);
+        return;
+    }
+    let e = m.entry(*publisher).or_insert((0, 0));
+    e.0 = (e.0 + 1).min(8);
+    e.1 = now + (600u64 << (e.0 - 1)).min(24 * 3600);
+}
+
+fn shuffle<T>(v: &mut [T]) {
+    for i in (1..v.len()).rev() {
+        let mut b = [0u8; 8];
+        let _ = getrandom::fill(&mut b);
+        v.swap(i, (u64::from_le_bytes(b) % (i as u64 + 1)) as usize);
     }
 }

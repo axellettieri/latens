@@ -488,7 +488,8 @@ pub struct RelayBook {
 struct BookState {
     directory: Vec<String>,
     /// Esito dell'ultimo controllo per URL, con il momento.
-    checked: HashMap<String, (bool, Instant)>,
+    /// Esito dell'ultima prova per URL: (raggiungibile, quando, fallimenti di fila).
+    checked: HashMap<String, (bool, Instant, u32)>,
     last_refresh: Option<Instant>,
     /// Trasferimenti falliti di recente per relay (memoria locale, mai condivisa).
     failures: HashMap<String, (u32, Instant)>,
@@ -510,6 +511,19 @@ fn own_local(url: &str) -> Option<SocketAddr> {
 }
 
 const RECHECK: Duration = Duration::from_secs(10 * 60);
+/// Prove nuove al massimo per giro, scelte a caso, e quante insieme: la directory la può
+/// riempire chiunque, e senza tetto ogni nodo "bombarderebbe" gli indirizzi annunciati.
+const MAX_CHECKS_PER_REFRESH: usize = 24;
+const PARALLEL_CHECKS: usize = 8;
+
+/// Dopo `fails` fallimenti di fila si riprova dopo 10 minuti, poi 20, 40... fino a 12 ore.
+fn recheck_after(ok: bool, fails: u32) -> Duration {
+    if ok || fails == 0 {
+        RECHECK
+    } else {
+        (RECHECK * 2u32.pow(fails.min(7) - 1)).min(Duration::from_secs(12 * 3600))
+    }
+}
 
 impl RelayBook {
     pub fn new(configured: Vec<String>) -> Arc<Self> {
@@ -591,17 +605,37 @@ impl RelayBook {
         self.verifier.update(&dir);
         let mut alive = Vec::new();
         let mut checks = tokio::task::JoinSet::new();
+        let mut to_check = Vec::new();
         for a in &dir {
             let url = canonical(&a.url);
             let cached = self.state.lock().unwrap().checked.get(&url).copied();
             match cached {
-                Some((ok, at)) if at.elapsed() < RECHECK => {
+                Some((ok, at, fails)) if at.elapsed() < recheck_after(ok, fails) => {
                     if ok {
                         alive.push(url);
                     }
                 }
-                _ => {
+                Some((ok, _, _)) => {
+                    // Scaduto: si conta come prima finché non si riprova.
+                    if ok {
+                        alive.push(url.clone());
+                    }
+                    to_check.push(url);
+                }
+                None => to_check.push(url),
+            }
+        }
+        to_check.sort();
+        to_check.dedup();
+        shuffle(&mut to_check);
+        to_check.truncate(MAX_CHECKS_PER_REFRESH);
+        let slots = Arc::new(tokio::sync::Semaphore::new(PARALLEL_CHECKS));
+        for url in to_check {
+            {
+                let slots = slots.clone();
+                {
                     checks.spawn(async move {
+                        let _p = slots.acquire().await;
                         let ok = match public_socket(&url) {
                             // Il nostro relay si controlla da localhost: dall'interno della rete
                             // di casa l'IP pubblico può non essere raggiungibile (NAT loopback).
@@ -617,15 +651,22 @@ impl RelayBook {
             }
         }
         while let Some(Ok((url, ok))) = checks.join_next().await {
-            self.state
-                .lock()
-                .unwrap()
-                .checked
-                .insert(url.clone(), (ok, Instant::now()));
+            let mut st = self.state.lock().unwrap();
+            let fails = match st.checked.get(&url) {
+                Some((_, _, f)) if !ok => f + 1,
+                _ if !ok => 1,
+                _ => 0,
+            };
+            st.checked.insert(url.clone(), (ok, Instant::now(), fails));
+            drop(st);
             if ok {
                 alive.push(url);
+            } else {
+                alive.retain(|u| u != &url);
             }
         }
+        alive.sort();
+        alive.dedup();
         let alive = normalize_relays(&cap_per_network(alive));
         let mut st = self.state.lock().unwrap();
         st.directory = alive;
@@ -880,5 +921,13 @@ mod ipv6_tests {
         );
         assert!(d.iter().any(|a| a.url == "http://217.160.210.204:3340"));
         assert!(d.iter().any(|a| latens::directory::is_v6_url(&a.url)));
+    }
+}
+
+fn shuffle<T>(v: &mut [T]) {
+    for i in (1..v.len()).rev() {
+        let mut b = [0u8; 8];
+        let _ = getrandom::fill(&mut b);
+        v.swap(i, (u64::from_le_bytes(b) % (i as u64 + 1)) as usize);
     }
 }

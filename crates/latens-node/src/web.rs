@@ -27,7 +27,13 @@ const FAVICON: &[u8] = include_bytes!("web/favicon.png");
 struct Ctx {
     app: Arc<App>,
     token: String,
+    /// Codici monouso per aprire l'interfaccia nel browser senza mettere il token sulla riga
+    /// di comando (visibile ad altri utenti dello stesso computer): (codice, scadenza).
+    boots: Arc<std::sync::Mutex<Vec<(String, std::time::Instant)>>>,
 }
+
+/// Durata di un codice monouso di apertura.
+const BOOT_TTL: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// Scrive un file leggibile solo dal proprietario e dal suo gruppo (su Linux il servizio gira
 /// come utente `latens`, e chi è nel gruppo `latens` può aprire l'interfaccia).
@@ -71,6 +77,7 @@ pub async fn serve(app: Arc<App>) -> Result<String> {
     let ctx = Ctx {
         app,
         token: token.clone(),
+        boots: Default::default(),
     };
 
     let api = Router::new()
@@ -101,7 +108,10 @@ pub async fn serve(app: Arc<App>) -> Result<String> {
         .route("/config", get(get_config).post(set_config))
         .route("/i18n", get(i18n))
         .route("/pick", get(pick_available).post(pick))
-        .layer(middleware::from_fn_with_state(ctx.clone(), require_token));
+        .route("/boot", post(new_boot))
+        .layer(middleware::from_fn_with_state(ctx.clone(), require_token))
+        // Senza token: scambia un codice monouso con il token.
+        .route("/session", post(open_session));
 
     let router = Router::new()
         .route("/", get(|| async { Html(INDEX) }))
@@ -135,6 +145,77 @@ async fn local_host_only(req: Request, next: Next) -> Response {
             crate::tr!("cli.web.host_not_allowed"),
         )
             .into_response()
+    }
+}
+
+/// Nuovo codice monouso per aprire l'interfaccia (chiede il token).
+async fn new_boot(State(ctx): State<Ctx>) -> String {
+    let code = hex(&crate::data::random32());
+    let mut b = ctx.boots.lock().unwrap();
+    let now = std::time::Instant::now();
+    b.retain(|(_, until)| *until > now);
+    b.truncate(16);
+    b.push((code.clone(), now + BOOT_TTL));
+    code
+}
+
+/// Scambia un codice monouso (header `x-latens-boot`) con il token; il codice si consuma.
+async fn open_session(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
+    let code = headers
+        .get("x-latens-boot")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let mut b = ctx.boots.lock().unwrap();
+    let now = std::time::Instant::now();
+    b.retain(|(_, until)| *until > now);
+    match b.iter().position(|(c, _)| !code.is_empty() && c == code) {
+        Some(i) => {
+            b.remove(i);
+            ctx.token.clone().into_response()
+        }
+        None => (StatusCode::UNAUTHORIZED, crate::tr!("cli.web.bad_token")).into_response(),
+    }
+}
+
+/// Indirizzo da aprire nel browser per l'interfaccia indicata in `gui_url` (con il token):
+/// chiede al nodo un codice monouso e restituisce `http://…/#b=<codice>`. Il token resta nel
+/// file privato e non passa sulla riga di comando del browser.
+pub fn launch_url(gui_url: &str) -> String {
+    use std::io::{Read, Write};
+    let gui_url = gui_url.trim();
+    let Some(rest) = gui_url.strip_prefix("http://") else {
+        return gui_url.to_string();
+    };
+    let (addr, frag) = rest.split_once('/').unwrap_or((rest, ""));
+    let base = format!("http://{addr}/");
+    let Some(token) = frag.strip_prefix("#t=") else {
+        return base;
+    };
+    let ask = || -> Option<String> {
+        let sa: std::net::SocketAddr = addr.parse().ok()?;
+        let mut s =
+            std::net::TcpStream::connect_timeout(&sa, std::time::Duration::from_secs(2)).ok()?;
+        s.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .ok()?;
+        let req = format!(
+            "POST /api/boot HTTP/1.1\r\nHost: {addr}\r\nx-latens-token: {token}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        s.write_all(req.as_bytes()).ok()?;
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).ok()?;
+        if !resp.starts_with("HTTP/1.1 200") {
+            return None;
+        }
+        let body = resp.split("\r\n\r\n").nth(1)?.trim();
+        // Con il trasferimento a blocchi il corpo è preceduto dalla lunghezza in esadecimale.
+        let code = body
+            .lines()
+            .find(|l| l.len() == 64 && l.bytes().all(|c| c.is_ascii_hexdigit()))?;
+        Some(code.to_string())
+    };
+    match ask() {
+        Some(code) => format!("{base}#b={code}"),
+        None => base,
     }
 }
 

@@ -1864,7 +1864,9 @@ pub async fn run_blocking_web(data_dir: PathBuf, headless: bool) -> Result<()> {
     let url = crate::web::serve(app.clone()).await?;
     println!("{}", crate::tr!("cli.app.interfaccia", url));
     if !headless {
-        let _ = open::that(&url);
+        let url = url.clone();
+        // Bloccante (piccola richiesta HTTP al nostro server): fuori dal runtime.
+        let _ = tokio::task::spawn_blocking(move || open::that(crate::web::launch_url(&url))).await;
     }
     tokio::select! {
         _ = shutdown_signal() => {}

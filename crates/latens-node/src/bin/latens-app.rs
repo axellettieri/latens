@@ -47,7 +47,7 @@ fn already_running(dir: &std::path::Path) -> Option<String> {
 fn main() {
     let dir = data_dir();
     if let Some(url) = already_running(&dir) {
-        let _ = open::that(&url);
+        let _ = open::that(web::launch_url(&url));
         return;
     }
     let rt = match tokio::runtime::Runtime::new() {
@@ -68,7 +68,7 @@ fn main() {
     // Il runtime continua a lavorare in un thread suo; il thread principale gestisce l'icona.
     let handle = rt.handle().clone();
     std::thread::spawn(move || rt.block_on(std::future::pending::<()>()));
-    let _ = open::that(&url);
+    let _ = open::that(web::launch_url(&url));
 
     // "Chiudi Latens" dall'interfaccia: un segnale da un thread a parte.
     let (quit_tx, quit_rx) = std::sync::mpsc::channel::<()>();
@@ -174,7 +174,7 @@ mod tray {
                 }
                 Event::UserEvent(UserEvent::Menu(e)) => {
                     if e.id == open_id {
-                        let _ = open::that(&url);
+                        let _ = open::that(web::launch_url(&url));
                     } else if e.id == quit_id {
                         tray.take();
                         on_quit();
