@@ -91,6 +91,9 @@ pub struct LocalFeed {
     /// Segni dichiarati per ciascuna voce (solo quelli diversi da zero).
     #[serde(default)]
     pub flags: BTreeMap<String, u32>,
+    /// Formato dei blocchi con cui è scritto il registro (0 = prima della 0.2.0).
+    #[serde(default)]
+    pub format: u8,
 }
 
 impl LocalFeed {
@@ -199,11 +202,15 @@ impl App {
                 }
             }
         }
-        if ops.is_empty() && feed.seq > 0 {
+        // Registro scritto da una versione con un altro formato dei blocchi (aggiornamento):
+        // i blocchi vecchi gli altri non li sanno leggere, si riparte da una fotografia.
+        let old_format = feed.seq > 0 && feed.format != crate::feed::FEED_VERSION;
+        if ops.is_empty() && feed.seq > 0 && !old_format {
             return Ok(());
         }
         // Troppe voci tolte o troppi blocchi: si riparte da una fotografia completa.
         let snapshot = feed.seq == 0
+            || old_format
             || feed.removed_since_snapshot + removed > (wanted.len() as u64) / 2 + 100
             || feed.blocks.len() as u64 >= SNAPSHOT_AFTER_BLOCKS;
         let now = now_secs();
@@ -260,6 +267,7 @@ impl App {
             let _ = self.catalog_db.lock().unwrap().apply_block(b, now);
         }
         feed.entries = wanted;
+        feed.format = crate::feed::FEED_VERSION;
         feed.sha = shas;
         feed.flags = flag_map;
         feed.save(&self.data_dir);
