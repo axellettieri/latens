@@ -23,3 +23,5 @@ pub mod shards;
 pub mod sim;
 pub mod upnp;
 pub mod web;
+#[cfg(test)]
+mod fuzz_decoders;
