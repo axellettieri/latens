@@ -187,9 +187,9 @@ class Model:
         # Teste già scritte: per chi è acceso nelle ultime 3 ore, per gli altri all'ultima accensione.
         when = np.where(on, -self.rng.random(len(idx)) * p.heartbeat, self.last_online[idx])
         order = np.argsort(when)
-        for chunk in np.array_split(idx[order], max(1, len(idx) // 5000)):
-            self.head_slot[chunk] = self._place(chunk, self.group[chunk], 0.0)
-        self.dir_time[self.group[idx], self.head_slot[idx]] = np.where(self.head_slot[idx] >= 0, when, -1e18)
+        self.head_slot[idx[order]] = self._place(idx[order], self.group[idx[order]], 0.0)
+        ok = self.head_slot[idx] >= 0
+        self.dir_time[self.group[idx][ok], self.head_slot[idx][ok]] = when[ok]
         self.last_heartbeat[a] = when[on]
         self.writes_total = 0.0
         self.lost_heads_round = 0
@@ -258,25 +258,40 @@ class Model:
         return (self.dir_owner >= 0) & (now - self.dir_time <= self.p.head_max_age)
 
     def _place(self, ids, groups, now):
-        """Prima scrittura (o casella persa): sceglie come pick_slot. Restituisce le caselle."""
-        p = self.p
+        """Prima scrittura (o casella persa): sceglie come pick_slot (prima le caselle libere
+        nell'ordine della catena, poi la più vecchia). Restituisce le caselle."""
+        ids = np.asarray(ids)
+        groups = np.asarray(groups)
         out = np.full(len(ids), -1, np.int64)
+        if not len(ids):
+            return out
         valid = self._valid(now)
-        for i, (u, g) in enumerate(zip(ids, groups)):
-            row = valid[g]
-            free = np.nonzero(~row)[0]
-            if len(free):
-                s = free[0]
-            else:
-                s = int(np.argmin(self.dir_time[g]))
-                victim = self.dir_owner[g, s]
-                if 0 <= victim < self.n:
-                    self.lost_heads_round += 1
-                    self.head_slot[victim] = -1
-            self.dir_owner[g, s] = u
-            self.dir_time[g, s] = now
-            valid[g, s] = True
-            out[i] = s
+        nslots = self.dir_owner.shape[1]
+        order = np.argsort(groups, kind="stable")
+        gs = groups[order]
+        bounds = np.flatnonzero(np.diff(gs)) + 1
+        for chunk in np.split(order, bounds):
+            g = groups[chunk[0]]
+            free = np.flatnonzero(~valid[g])
+            used = np.flatnonzero(valid[g])
+            used = used[np.argsort(self.dir_time[g, used], kind="stable")]
+            cand = np.concatenate([free, used])
+            # Più scrittori che caselle: gli ultimi sovrascrivono di nuovo dall'inizio.
+            take = cand[np.arange(len(chunk)) % nslots]
+            victims = self.dir_owner[g, take]
+            real = (victims >= 0) & (victims < self.n) & valid[g, take]
+            vic = victims[real]
+            vic = vic[~np.isin(vic, ids[chunk])]
+            self.lost_heads_round += len(vic)
+            self.head_slot[vic] = -1
+            self.dir_owner[g, take] = ids[chunk]
+            self.dir_time[g, take] = now
+            out[chunk] = take
+        # Scrittori che hanno ripreso la stessa casella più volte nel lotto: vale l'ultimo.
+        lost_in_batch = self.dir_owner[groups, out] != ids
+        real_lost = ids[lost_in_batch & (ids < self.n)]
+        self.lost_heads_round += len(real_lost)
+        out[lost_in_batch] = -1
         self.writes_total += len(ids)
         return out
 
