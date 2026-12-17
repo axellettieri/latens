@@ -339,10 +339,17 @@ pub async fn serve_probes(control: &Control, issuer: Arc<Issuer>) -> Result<Vec<
                 }
                 Some(p) => {
                     last = Instant::now();
-                    match public_socket(&p.url) {
-                        Err(e) => ProbeReply::Unreachable(e.to_string()),
+                    // Al richiedente si risponde solo "raggiungibile" o "no", senza il motivo:
+                    // "rifiutata" e "nessuna risposta" direbbero se una porta di un terzo è
+                    // chiusa o filtrata, e la verifica diventerebbe uno scanner di porte.
+                    let unreachable = || ProbeReply::Unreachable(String::new());
+                    match public_socket(&p.url).and_then(|a| {
+                        anyhow::ensure!(a.port() >= 1024, "porta riservata");
+                        Ok(a)
+                    }) {
+                        Err(_) => unreachable(),
                         Ok(addr) => match check_relay(addr).await {
-                            Err(e) => ProbeReply::Unreachable(e.to_string()),
+                            Err(_) => unreachable(),
                             Ok(()) => {
                                 // Gettoni solo al proprietario dell'URL: la richiesta deve essere
                                 // firmata dall'identità che la directory associa a quell'URL.
@@ -445,6 +452,11 @@ pub async fn probe_from_network(
                 return Some(true);
             }
             Some(ProbeReply::Unreachable(e)) => {
+                let e = if e.is_empty() {
+                    crate::tr!("cli.relays.probe_negative")
+                } else {
+                    e
+                };
                 println!("{}", crate::tr!("cli.relays.verifica_da", a.url, e))
             }
             None => {}

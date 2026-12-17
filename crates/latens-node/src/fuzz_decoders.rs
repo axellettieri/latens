@@ -31,7 +31,10 @@ fn mutate(rng: &mut Rng, base: &[u8]) -> Vec<u8> {
             1 if !v.is_empty() => {
                 // Lunghezze enormi in varint al posto di un byte.
                 let i = rng.below(v.len());
-                v.splice(i..i + 1, [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f]);
+                v.splice(
+                    i..i + 1,
+                    [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f],
+                );
             }
             2 if !v.is_empty() => v.truncate(rng.below(v.len())),
             3 => {

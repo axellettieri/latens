@@ -412,6 +412,7 @@ impl App {
         let opts = FetchOptions {
             max_sources: 1,
             max_rounds: 2,
+            max_size: Some(MAX_BLOCK_BYTES as u64),
             wallet: None,
             min_relays_to_spend: usize::MAX,
             hide_sizes: false,

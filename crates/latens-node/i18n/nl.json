@@ -467,5 +467,7 @@
  "help.cmd.search": "Zoekt in de lokale catalogus van de gegevensmap (bijgehouden door een volledig knooppunt, `latens app`) naar bestanden die alle opgegeven woorden bevatten",
  "help.cmd.share": "Deelt een bestand, kondigt het aan in de catalogus en beantwoordt verzoeken tot Ctrl+C",
  "help.cmd.share-private": "Deelt een bestand privé: drukt de door te geven code af, kondigt het niet aan, levert het tot Ctrl+C",
- "help.cmd.simulate": "Simulatie met veel nodes in één proces: echte relays op 127.0.0.1, berichtennetwerk in het geheugen met vertragingen, chaos halverwege (aanbieders en relays uitgeschakeld)"
+ "help.cmd.simulate": "Simulatie met veel nodes in één proces: echte relays op 127.0.0.1, berichtennetwerk in het geheugen met vertragingen, chaos halverwege (aanbieders en relays uitgeschakeld)",
+ "cli.session.offer_too_big": "aanbod geweigerd: opgegeven grootte te groot ({0} bytes)",
+ "cli.relays.probe_negative": "vanaf daar niet bereikbaar"
 }

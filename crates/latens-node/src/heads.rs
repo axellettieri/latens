@@ -141,7 +141,9 @@ enum Slot {
     /// Testa di un formato più recente del nostro: un nodo aggiornato. Non la si prende finché
     /// ci sono caselle libere, e la si conta per l'avviso nella scheda Stato. Le teste di formati
     /// più vecchi sono resti di nodi che si sono aggiornati: contano come caselle libere.
-    Foreign { publisher: Option<Bytes32> },
+    Foreign {
+        publisher: Option<Bytes32>,
+    },
 }
 
 fn read_slot(seal_key: &Bytes32, data: &[u8], now: u64) -> Option<Slot> {
@@ -385,7 +387,10 @@ mod tests {
         let stale = seal(&keys.seal_key, &old, random24());
         c.write_slot(&seed, HEAD_SLOTS, 0, stale).await.unwrap();
         let h = Head::new(&a, 1, None, None, NOW, true);
-        assert_eq!(publish_head(&c, &h, Some((0, 0)), NOW).await.unwrap(), (0, 0));
+        assert_eq!(
+            publish_head(&c, &h, Some((0, 0)), NOW).await.unwrap(),
+            (0, 0)
+        );
         let (got, foreign) = read_group(&c, group_of(&a.public()), NOW).await.unwrap();
         assert_eq!((got.len(), foreign), (1, 0));
     }

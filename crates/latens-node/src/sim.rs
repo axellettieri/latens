@@ -257,6 +257,7 @@ pub async fn simulate(cfg: SimConfig) -> Result<()> {
             let opts = FetchOptions {
                 max_sources: 3,
                 max_rounds: 3,
+                max_size: None,
                 wallet: None,
                 min_relays_to_spend: usize::MAX,
                 hide_sizes: d % 2 == 0,
@@ -312,6 +313,7 @@ pub async fn simulate(cfg: SimConfig) -> Result<()> {
                     let opts = FetchOptions {
                         max_sources: 3,
                         max_rounds: 1,
+                        max_size: None,
                         wallet: None,
                         min_relays_to_spend: usize::MAX,
                         hide_sizes: false,

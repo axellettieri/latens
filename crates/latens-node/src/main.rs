@@ -755,6 +755,7 @@ async fn main() -> Result<()> {
             let opts = FetchOptions {
                 max_sources: 4,
                 max_rounds: 5,
+                max_size: None,
                 wallet: Some(Wallet::load(&net.data)),
                 min_relays_to_spend: latens::credits::MIN_RELAYS_TO_SPEND,
                 hide_sizes: false,
@@ -936,6 +937,7 @@ async fn main() -> Result<()> {
             let opts = FetchOptions {
                 max_sources,
                 max_rounds: 5,
+                max_size: None,
                 wallet: Some(Wallet::load(&net.data)),
                 min_relays_to_spend: latens::credits::MIN_RELAYS_TO_SPEND,
                 hide_sizes,
@@ -1271,6 +1273,7 @@ async fn demo(
     let opts = FetchOptions {
         max_sources: 4,
         max_rounds: 3,
+        max_size: None,
         wallet: None,
         min_relays_to_spend: latens::credits::MIN_RELAYS_TO_SPEND,
         hide_sizes,
@@ -1427,6 +1430,7 @@ async fn demo_content(
     let opts = FetchOptions {
         max_sources: 4,
         max_rounds: 3,
+        max_size: None,
         wallet: None,
         min_relays_to_spend: latens::credits::MIN_RELAYS_TO_SPEND,
         hide_sizes: false,
@@ -1613,6 +1617,7 @@ async fn demo_credits() -> Result<()> {
             let opts = FetchOptions {
                 max_sources: 1,
                 max_rounds: 3,
+                max_size: None,
                 wallet: w,
                 min_relays_to_spend: 0,
                 hide_sizes: false,

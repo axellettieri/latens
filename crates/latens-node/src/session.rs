@@ -646,7 +646,13 @@ pub struct FetchOptions {
     pub hide_sizes: bool,
     /// Quante volte ripubblicare la richiesta se restano pezzi e nessun fornitore attivo.
     pub max_rounds: usize,
+    /// Dimensione massima accettata da un fornitore (`None`: [`MAX_OFFER_SIZE`]). La dimensione
+    /// la dichiara il fornitore: senza tetto una cifra enorme bloccherebbe il download.
+    pub max_size: Option<u64>,
 }
+
+/// Dimensione massima di un file offerto, se chi scarica non ne indica una: 16 TiB.
+pub const MAX_OFFER_SIZE: u64 = 16 << 40;
 
 /// Memoria locale dei relay: un trasferimento riuscito cancella i fallimenti.
 /// Conta solo i guasti del relay stesso (non raggiungibile, pieno): un'interruzione a metà
@@ -767,7 +773,9 @@ pub async fn fetch(
                         Some(Call::Offer { session: s, offer, commit_b, size, relays: theirs, queued }) if s == session => {
                             let mine = relays.current();
                             let common = intersect(&mine, &theirs);
-                            if !acceptable(&theirs, &common) || common.len() * 2 < mine.len() {
+                            if size > opts.max_size.unwrap_or(MAX_OFFER_SIZE) {
+                                Reply::Error(crate::tr!("cli.session.offer_too_big", size))
+                            } else if !acceptable(&theirs, &common) || common.len() * 2 < mine.len() {
                                 Reply::Error(crate::tr!("cli.session.troppo_pochi_relay_in_comune", common.len(), mine.len(), theirs.len()))
                             } else if active >= opts.max_sources || (queued && !workers.is_empty()) {
                                 // Un fornitore in coda serve solo se non stiamo già scaricando.

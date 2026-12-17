@@ -13,6 +13,8 @@ pub mod credits;
 pub mod data;
 pub mod feed;
 pub mod foreground;
+#[cfg(test)]
+mod fuzz_decoders;
 pub mod heads;
 pub mod i18n;
 pub mod load;
@@ -23,5 +25,3 @@ pub mod shards;
 pub mod sim;
 pub mod upnp;
 pub mod web;
-#[cfg(test)]
-mod fuzz_decoders;

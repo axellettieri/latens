@@ -467,5 +467,7 @@
  "help.cmd.search": "Cherche dans le catalogue local du dossier de données (tenu à jour par un nœud complet, `latens app`) les fichiers qui contiennent tous les mots indiqués",
  "help.cmd.share": "Partage un fichier, l'annonce dans le catalogue et répond aux demandes jusqu'à Ctrl+C",
  "help.cmd.share-private": "Partage un fichier en privé : affiche le code à transmettre, ne l'annonce pas, le sert jusqu'à Ctrl+C",
- "help.cmd.simulate": "Simulation avec de nombreux nœuds dans un processus : vrais relais sur 127.0.0.1, réseau de messages en mémoire avec latences, chaos à mi-parcours (fournisseurs et relais éteints)"
+ "help.cmd.simulate": "Simulation avec de nombreux nœuds dans un processus : vrais relais sur 127.0.0.1, réseau de messages en mémoire avec latences, chaos à mi-parcours (fournisseurs et relais éteints)",
+ "cli.session.offer_too_big": "offre refusée : taille déclarée trop grande ({0} octets)",
+ "cli.relays.probe_negative": "injoignable depuis là"
 }

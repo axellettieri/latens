@@ -111,10 +111,9 @@ pub async fn check_and_map(port: u16) -> Reachability {
 
     let public_v4 = r.external_ipv4.is_some_and(|ip| !is_non_public_v4(ip));
     (r.status, r.summary) = match (public_v4, r.upnp_mapped, r.ipv6) {
-        (true, _, _) if r.direct_ipv4 => (
-            Status::Verde,
-            crate::tr!("cli.upnp.direct_public_ip", port),
-        ),
+        (true, _, _) if r.direct_ipv4 => {
+            (Status::Verde, crate::tr!("cli.upnp.direct_public_ip", port))
+        }
         (true, true, _) => (
             Status::Verde,
             crate::tr!("cli.upnp.porta_aperta_automaticamente_sul_router", port),

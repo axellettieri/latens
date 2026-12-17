@@ -467,5 +467,7 @@
  "help.cmd.search": "在数据文件夹的本地目录中（由完整节点 `latens app` 保持更新）搜索包含所有指定词语的文件",
  "help.cmd.share": "共享文件，在目录中公告，并响应请求直到按 Ctrl+C",
  "help.cmd.share-private": "私密共享文件：打印要传递的代码，不公告，提供到按 Ctrl+C 为止",
- "help.cmd.simulate": "在一个进程中模拟多个节点：127.0.0.1 上的真实中继、带延迟的内存消息网络、测试中途制造混乱（关闭提供者和中继）"
+ "help.cmd.simulate": "在一个进程中模拟多个节点：127.0.0.1 上的真实中继、带延迟的内存消息网络、测试中途制造混乱（关闭提供者和中继）",
+ "cli.session.offer_too_big": "已拒绝报价：声明的大小过大（{0} 字节）",
+ "cli.relays.probe_negative": "从那里无法访问"
 }

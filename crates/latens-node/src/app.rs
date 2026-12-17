@@ -1415,6 +1415,7 @@ impl App {
         let opts = FetchOptions {
             max_sources,
             max_rounds: 5,
+            max_size: None,
             wallet: Some(self.wallet.clone()),
             min_relays_to_spend: latens::credits::MIN_RELAYS_TO_SPEND,
             hide_sizes,
