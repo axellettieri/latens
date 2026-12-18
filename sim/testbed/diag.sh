@@ -66,15 +66,18 @@ memoria() {
   python3 - "$OUT/traffico.csv" <<'PY'
 import csv, statistics as st, sys
 rows = [r for r in csv.DictReader(open(sys.argv[1])) if r["acceso"] == "1"]
-by = {}
-for r in rows:
-    by.setdefault(int(float(r["t"])) // 600 * 600, []).append(r)
-prev = {}
-print(f"{'min':>5} {'nodi':>5} {'RAM med':>8} {'RAM p90':>8} {'RAM max':>8}")
-for t in sorted(by):
-    v = sorted(int(r["rss_kb"]) / 1024 for r in by[t])
-    p90 = v[int(0.9 * (len(v) - 1))]
-    print(f"{t // 60:>5} {len({r['nodo'] for r in by[t]}):>5} {st.median(v):>8.0f} {p90:>8.0f} {v[-1]:>8.0f}")
+for ruolo in ("bootstrap", "passivo", "condivide"):
+    by = {}
+    for r in rows:
+        if r["ruolo"] == ruolo:
+            by.setdefault(int(float(r["t"])) // 600 * 600, []).append(int(r["rss_kb"]) / 1024)
+    if not by:
+        continue
+    print(f"--- {ruolo} ---")
+    print(f"{'min':>5} {'nodi':>5} {'RAM med':>8} {'RAM max':>8}")
+    for t in sorted(by):
+        v = sorted(by[t])
+        print(f"{t // 60:>5} {len(v):>5} {st.median(v):>8.0f} {v[-1]:>8.0f}")
 PY
   free -m | head -2
 }
