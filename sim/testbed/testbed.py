@@ -283,6 +283,10 @@ def run(args):
     global NETEM
     require_root()
     NETEM = not args.no_netem
+    # I nodi partono dalla loro cartella: il binario serve con il percorso completo.
+    args.bin = os.path.abspath(args.bin)
+    if not os.access(args.bin, os.X_OK):
+        sys.exit(f"binario non eseguibile: {args.bin}")
     rng = random.Random(args.seed)
     clean()
     setup_bridge()
