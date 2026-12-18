@@ -42,7 +42,7 @@ free -g | head -2
 echo "=== 3. prove: $DIM nodi, $ORE ore ciascuna ==="
 rm -rf "$OUT"
 python3 testbed.py clean
-python3 testbed.py sweep --bin "$SRC/target/release/latens" --sizes "$DIM" --modes app --hours "$ORE" --out "$OUT" > "$OUT.log" 2>&1
+LATENS_VEILID_STATS=300 python3 testbed.py sweep --bin "$SRC/target/release/latens" --sizes "$DIM" --modes app --hours "$ORE" --out "$OUT" > "$OUT.log" 2>&1
 tail -3 "$OUT.log"
 
 echo "=== 4. confronto ==="
@@ -70,6 +70,19 @@ for d in sorted(glob.glob(os.path.join(root, "app_*"))):
         for role, v in json.load(open(s)).get("per_ruolo", {}).items():
             print(f"        {role}: {v['nodi']} nodi, mediana {v['mb_giorno_mediana']:.0f} MB/giorno (p95 {v['mb_giorno_p95']:.0f})")
 PY
+echo "=== 5. memoria per ruolo e contenuto di Veilid ==="
+for d in "$OUT"/app_*; do
+  echo "######## $(basename "$d") ########"
+  bash "$SRC/sim/testbed/diag.sh" --memoria --cartella "$d" 2>/dev/null | grep -v '^=== memoria'
+  for n in nodo0000 nodo0003; do
+    f=$d/$n/nodo.log
+    [ -f "$f" ] || continue
+    echo "--- $n: Veilid all'inizio e alla fine ---"
+    grep -a 'veilid stats' "$f" | grep -v '|' | head -4 | cut -c1-120
+    grep -a 'veilid stats' "$f" | grep -v '|' | tail -4 | cut -c1-120
+    grep -a 'veilid stats.*remote |' "$f" | tail -1 | cut -c1-300
+  done
+done
 tar czf "$TB/scala.tgz" -C "$TB" scala scala.log 2>/dev/null
 chown "$U" "$TB/scala.tgz"
 echo "log completi: $TB/scala.tgz"

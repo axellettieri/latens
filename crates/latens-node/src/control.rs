@@ -363,6 +363,41 @@ pub fn effective_bootstrap_records(network_key: Option<&str>, extra: &[String]) 
     out
 }
 
+/// Diagnostica: con LATENS_VEILID_STATS=<secondi> scrive periodicamente su stderr quanto
+/// tiene Veilid in memoria (nodi conosciuti, percorsi anonimi, record della DHT), come righe
+/// "veilid stats". Spento se la variabile manca.
+fn spawn_veilid_stats(api: VeilidAPI) {
+    let Some(every) = std::env::var("LATENS_VEILID_STATS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|v| *v > 0)
+    else {
+        return;
+    };
+    tokio::spawn(async move {
+        let started = std::time::Instant::now();
+        loop {
+            tokio::time::sleep(Duration::from_secs(every)).await;
+            for cmd in ["entries", "route list", "record list local", "record list remote"] {
+                match api.debug(cmd.to_string()).await {
+                    Ok(out) => {
+                        let t = started.elapsed().as_secs();
+                        eprintln!("veilid stats t={t} {cmd}: {} lines, {} bytes", out.lines().count(), out.len());
+                        // I riepiloghi brevi (contatori dei record) per intero, su una riga.
+                        if cmd.starts_with("record") && out.len() < 600 {
+                            eprintln!("veilid stats t={t} {cmd} | {}", out.split_whitespace().collect::<Vec<_>>().join(" "));
+                        }
+                    }
+                    Err(e) => eprintln!("veilid stats {cmd}: {e}"),
+                }
+            }
+        }
+    });
+}
+
+/// Tetto, in MB, a ciascuna delle due cache in memoria dei valori della DHT di Veilid.
+const DHT_CACHE_MB: u32 = 32;
+
 /// Indirizzi da contattare per entrare nella rete, ricavati dai record di bootstrap nel
 /// vecchio formato `0|0|<chiave>|<host>|T<porta>,U<porta>`: un URL `tcp://` e uno `udp://` per
 /// record. URL espliciti e non "host:porta": un nome nudo Veilid 0.6 lo prova solo su WSS e
@@ -562,6 +597,13 @@ impl VeilidControl {
                 config.network.detect_address_changes = Some(false);
             }
         }
+        // Cache dei valori della DHT in memoria: Veilid la dimensiona a 1/32 della RAM ciascuna
+        // (locale e remota: ~2 GB per processo su una macchina da 32 GB) e la riempie man mano
+        // che legge e ospita record. I record di Latens sono piccoli: 32 MB bastano.
+        config.network.dht.local_max_subkey_cache_memory_mb =
+            config.network.dht.local_max_subkey_cache_memory_mb.min(DHT_CACHE_MB);
+        config.network.dht.remote_max_subkey_cache_memory_mb =
+            config.network.dht.remote_max_subkey_cache_memory_mb.min(DHT_CACHE_MB);
         if !settings.bootstrap_records.is_empty() {
             config.network.routing_table.bootstrap_records = settings.bootstrap_records.clone();
             if private {
@@ -724,6 +766,7 @@ impl VeilidControl {
             }
         });
 
+        spawn_veilid_stats(api.clone());
         Ok(Self { api, rc, state })
     }
 
