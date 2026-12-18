@@ -168,7 +168,36 @@ def add_node_net(i, link, loss):
     sh(f"ip netns exec {n} tc qdisc add dev {c} root netem delay {delay}ms {jitter}ms loss {loss}% rate {up}mbit limit 10000")
 
 
+LOCK = "/run/latens-testbed.pid"
+
+
+def stop_other_runner():
+    """Ferma una prova precedente ancora viva. Senza, il suo arresto finale (che pulisce
+    namespace e bridge) spegnerebbe i nodi della prova nuova."""
+    try:
+        pid = int(open(LOCK).read().strip())
+    except (OSError, ValueError):
+        return
+    if pid == os.getpid():
+        return
+    try:
+        cmd = open(f"/proc/{pid}/cmdline", "rb").read().replace(b"\0", b" ").decode(errors="replace")
+    except OSError:
+        cmd = ""
+    if "testbed.py" not in cmd:
+        return
+    print(f"fermo la prova precedente ancora in corso (pid {pid})")
+    os.kill(pid, signal.SIGTERM)
+    for _ in range(60):
+        if not os.path.exists(f"/proc/{pid}"):
+            break
+        time.sleep(1)
+    else:
+        os.kill(pid, signal.SIGKILL)
+
+
 def clean():
+    stop_other_runner()
     for line in sh("ip netns list", check=False, quiet=True).splitlines():
         name = line.split()[0] if line.strip() else ""
         if re.fullmatch(r"lt\d+", name):
@@ -378,6 +407,9 @@ def run(args):
     args.bin = os.path.abspath(args.bin)
     if not os.access(args.bin, os.X_OK):
         sys.exit(f"binario non eseguibile: {args.bin}")
+    stop_other_runner()
+    with open(LOCK, "w") as f:
+        f.write(str(os.getpid()))
     rng = random.Random(args.seed)
     clean()
     setup_bridge()
