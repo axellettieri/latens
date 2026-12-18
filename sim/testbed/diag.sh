@@ -74,10 +74,10 @@ for ruolo in ("bootstrap", "passivo", "condivide"):
     if not by:
         continue
     print(f"--- {ruolo} ---")
-    print(f"{'min':>5} {'nodi':>5} {'RAM med':>8} {'RAM max':>8}")
+    print(f"{'min':>5} {'campioni':>8} {'RAM med':>8} {'RAM max':>8}")
     for t in sorted(by):
         v = sorted(by[t])
-        print(f"{t // 60:>5} {len(v):>5} {st.median(v):>8.0f} {v[-1]:>8.0f}")
+        print(f"{t // 60:>5} {len(v):>8} {st.median(v):>8.0f} {v[-1]:>8.0f}")
 PY
   free -m | head -2
 }
