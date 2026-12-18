@@ -2,7 +2,7 @@
 # Diagnostica del banco di prova su una macchina Linux (ai-one): compila Latens dal ramo
 # fase-12, prova un nodo nuovo sulla rete vera e fa una prova breve con i log di Veilid.
 #
-# Uso: bash diag.sh [--solo-sintesi] [--spenti] [--senza-rete-vera] [--minuti N]
+# Uso: bash diag.sh [--solo-sintesi] [--spenti] [--cartella DIR] [--senza-rete-vera] [--minuti N]
 # La password di sudo la chiede una volta sola, all'inizio: poi lo script gira da root e
 # torna all'utente normale solo per compilare. Si può lasciare andare senza guardarlo.
 set -u
@@ -23,6 +23,7 @@ while [ $# -gt 0 ]; do
     --spenti) SOLO_SPENTI=1 ;;
     --senza-rete-vera) RETE_VERA=0 ;;
     --minuti) MINUTI=$2; shift ;;
+    --cartella) OUT=$2; shift ;;
   esac
   shift
 done
@@ -51,6 +52,10 @@ spenti() {
     tail -2 "$f" | cut -c1-240
   done
   echo "=== kernel (memoria esaurita, processi uccisi) ==="
+  echo "=== CPU usata dai nodi (secondi di CPU per secondo, media sull'ultima ora) ==="
+  awk -F, 'NR>1 && $8!="" {if(!($2 in t0)){t0[$2]=$1;c0[$2]=$8} t1[$2]=$1;c1[$2]=$8}
+           END {s=0; for(n in t1) if(t1[n]>t0[n]) s+=(c1[n]-c0[n])/(t1[n]-t0[n]); printf "totale: %.1f core\n", s}' "$OUT/traffico.csv"
+  nproc
   dmesg -T 2>/dev/null | grep -iE 'oom|killed process|segfault|latens' | tail -10
   journalctl -k --since '-4 hours' 2>/dev/null | grep -iE 'oom|killed process|segfault' | tail -5
 }
