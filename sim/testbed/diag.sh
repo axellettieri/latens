@@ -32,9 +32,9 @@ sintesi() {
   echo "=== sintesi dei log ==="
   for f in "$OUT"/nodo*/nodo.log; do
     echo "--- $(basename "$(dirname "$f")") ---"
-    grep -E 'stage:|Bootstrap with|own bootstrap|only bootstrap|Published new|bootstrap peers|Bootstrap error|Address filter|BOOT|B02T|not ready|ready in|record not available|relay|Not publishing|confirmation|capabilities' "$f" \
+    grep -E 'Attempting bootstrap|Bootstrap peers|suitable|payload|Bootstrap error|WARN|ERROR|stage:|Bootstrap with|own bootstrap|only bootstrap|Published new|bootstrap peers|Bootstrap error|Address filter|BOOT|B02T|not ready|ready in|record not available|relay|Not publishing|confirmation|capabilities' "$f" \
       | sed -E 's/^[0-9T:.-]+Z +//; s/ __VEILID_LOG_KEY.*//; s/VLD0:[A-Za-z0-9_-]+/K/g; s/[0-9]+\.[0-9]+(ms|s)/X/g; s/:[0-9]{4,5}\b/:P/g' \
-      | sort | uniq -c | sort -rn | head -20
+      | cut -c1-220 | sort | uniq -c | sort -rn | head -30
   done
 }
 
