@@ -86,6 +86,14 @@ def setup_bridge():
 
 def add_node_net(i, link, loss):
     n, h, c = ns(i), f"lt{i}h", f"lt{i}n"
+    # Resti di una prova precedente: il kernel toglie le veth dei namespace cancellati in
+    # modo asincrono, quindi possono esserci ancora per qualche istante.
+    if os.path.exists(f"/sys/class/net/{h}"):
+        sh(f"ip link del {h}", check=False, quiet=True)
+    for _ in range(50):
+        if not os.path.exists(f"/sys/class/net/{h}"):
+            break
+        time.sleep(0.1)
     sh(f"ip netns add {n}")
     sh(f"ip link add {h} type veth peer name {c}")
     sh(f"ip link set {c} netns {n}")
@@ -113,8 +121,15 @@ def clean():
                 except ProcessLookupError:
                     pass
             sh(f"ip netns del {name}", check=False, quiet=True)
+    for name in os.listdir("/sys/class/net"):
+        if re.fullmatch(r"lt\d+h", name):
+            sh(f"ip link del {name}", check=False, quiet=True)
     if os.path.exists(f"/sys/class/net/{BRIDGE}"):
         sh(f"ip link del {BRIDGE}", check=False, quiet=True)
+    for _ in range(50):
+        if not any(re.fullmatch(r"lt\d+h", x) for x in os.listdir("/sys/class/net")):
+            break
+        time.sleep(0.1)
     print("pulito: namespace lt*, bridge e processi dei nodi")
 
 
