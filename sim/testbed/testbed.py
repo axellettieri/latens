@@ -40,6 +40,11 @@ BRIDGE = "ltbr0"
 # pubblico. I namespace non hanno un gateway: questi indirizzi esistono solo qui dentro.
 NET_PREFIX = "11."
 BRIDGE_IP = "11.255.255.254"
+# IPv6: Veilid cerca relay per ogni tipo di indirizzo che il nodo non raggiunge direttamente,
+# IPv6 compreso; in una rete solo IPv4 nessuno può farli e i nodi restano "in attesa di relay"
+# per sempre. Ogni nodo ha quindi anche un IPv6 globale (2a0f:ff00::/32, mai uscito da qui).
+HAS_IPV6 = os.path.exists("/proc/net/if_inet6")
+BRIDGE_IP6 = "2a0f:ff00::1"
 PREFIX_LEN = 8
 WORDS = ("alpine debian ubuntu fedora arch gentoo linux kernel manuale guida concerto "
          "documentario lezione podcast album demo archivio foto mappa dataset corso tesi "
@@ -56,6 +61,10 @@ def sh(cmd, check=True, quiet=False):
     if not quiet and r.returncode != 0:
         print(f"  (ignorato) {cmd}: {r.stderr.strip()[:200]}")
     return r.stdout
+
+
+def node_ip6(i):
+    return f"2a0f:ff00:{(i >> 16) & 0xffff:x}:{i & 0xffff:x}::2"
 
 
 def node_ip(i):
@@ -80,14 +89,35 @@ def setup_bridge():
         return
     sh(f"ip link add {BRIDGE} type bridge")
     sh(f"ip addr add {BRIDGE_IP}/{PREFIX_LEN} dev {BRIDGE}")
+    if HAS_IPV6:
+        sh(f"sysctl -qw net.ipv6.conf.{BRIDGE}.accept_ra=0", check=False, quiet=True)
+        sh(f"ip -6 addr add {BRIDGE_IP6}/32 dev {BRIDGE} nodad")
     sh(f"ip link set {BRIDGE} up")
+    if HAS_IPV6:
+        old6 = open("/proc/sys/net/ipv6/conf/all/forwarding").read().strip()
+        with open("/run/latens-testbed-ip6_forward", "w") as f:
+            f.write(old6)
+        sh("sysctl -qw net.ipv6.conf.all.forwarding=1")
+    # Il bridge fa da router tra i nodi (ognuno ha un /32): inoltro acceso, niente redirect.
+    old = open("/proc/sys/net/ipv4/ip_forward").read().strip()
+    with open("/run/latens-testbed-ip_forward", "w") as f:
+        f.write(old)
+    sh("sysctl -qw net.ipv4.ip_forward=1")
+    sh(f"sysctl -qw net.ipv4.conf.{BRIDGE}.send_redirects=0", check=False, quiet=True)
+    sh("sysctl -qw net.ipv4.conf.all.send_redirects=0", check=False, quiet=True)
     # Il bridge non inoltra fuori: i pacchetti dei nodi verso altri indirizzi si scartano.
     if shutil.which("iptables"):
         sh(f"iptables -I FORWARD -i {BRIDGE} ! -o {BRIDGE} -j DROP", check=False, quiet=True)
+        # Tra un nodo e l'altro sì (Docker mette il criterio predefinito di FORWARD a DROP).
+        sh(f"iptables -I FORWARD -i {BRIDGE} -o {BRIDGE} -j ACCEPT", check=False, quiet=True)
+        if HAS_IPV6 and shutil.which("ip6tables"):
+            sh(f"ip6tables -I FORWARD -i {BRIDGE} ! -o {BRIDGE} -j DROP", check=False, quiet=True)
+            sh(f"ip6tables -I FORWARD -i {BRIDGE} -o {BRIDGE} -j ACCEPT", check=False, quiet=True)
     elif shutil.which("nft"):
         sh("nft add table inet latens_tb", check=False, quiet=True)
         sh("nft 'add chain inet latens_tb fwd { type filter hook forward priority -10; }'", check=False, quiet=True)
         sh(f"nft add rule inet latens_tb fwd iifname {BRIDGE} oifname != {BRIDGE} drop", check=False, quiet=True)
+        sh(f"nft add rule inet latens_tb fwd iifname {BRIDGE} oifname {BRIDGE} accept", check=False, quiet=True)
     for f in ("/proc/sys/net/bridge/bridge-nf-call-iptables",):
         if os.path.exists(f):
             with open(f, "w") as fh:
@@ -105,15 +135,30 @@ def add_node_net(i, link, loss):
             break
         time.sleep(0.1)
     sh(f"ip netns add {n}")
+    # DNS: nel namespace non c'è Internet, e una ricerca di nome resterebbe appesa per secondi
+    # (Veilid risolve i nomi in modo bloccante e ferma i suoi thread). Con il server DNS su
+    # 127.0.0.1, dove nessuno ascolta, la risposta "porta chiusa" arriva subito.
+    # "ip netns exec" monta da solo /etc/netns/<nome>/resolv.conf al posto di quello vero.
+    os.makedirs(f"/etc/netns/{n}", exist_ok=True)
+    with open(f"/etc/netns/{n}/resolv.conf", "w") as f:
+        f.write("nameserver 127.0.0.1\noptions timeout:1 attempts:1\n")
     sh(f"ip link add {h} type veth peer name {c}")
     sh(f"ip link set {c} netns {n}")
     sh(f"ip link set {h} master {BRIDGE} up")
-    sh(f"ip netns exec {n} ip addr add {node_ip(i)}/{PREFIX_LEN} dev {c}")
+    # Indirizzo /32: per Veilid gli altri nodi non sono "sulla stessa rete locale" (con una
+    # sottorete comune li tratterebbe come LAN e non come Internet). Tutto passa dal bridge,
+    # che instrada tra i nodi e scarta il resto (regola DROP in setup_bridge). Senza una
+    # route predefinita Veilid non apre neanche le porte.
+    sh(f"ip netns exec {n} ip addr add {node_ip(i)}/32 dev {c}")
     sh(f"ip netns exec {n} ip link set {c} up")
     sh(f"ip netns exec {n} ip link set lo up")
-    # Veilid non apre le porte senza una route predefinita: la si dà verso il bridge, che
-    # però non inoltra nulla fuori (regola DROP in setup_bridge).
-    sh(f"ip netns exec {n} ip route add default via {BRIDGE_IP}")
+    sh(f"ip netns exec {n} ip route add {BRIDGE_IP} dev {c}")
+    sh(f"ip netns exec {n} ip route add default via {BRIDGE_IP} dev {c}")
+    if HAS_IPV6:
+        sh(f"ip netns exec {n} sysctl -qw net.ipv6.conf.all.accept_ra=0", check=False, quiet=True)
+        sh(f"ip netns exec {n} ip -6 addr add {node_ip6(i)}/128 dev {c} nodad")
+        sh(f"ip netns exec {n} ip -6 route add {BRIDGE_IP6} dev {c}")
+        sh(f"ip netns exec {n} ip -6 route add default via {BRIDGE_IP6} dev {c}")
     if not NETEM:
         return
     _, down, up, delay = link
@@ -134,18 +179,37 @@ def clean():
                 except ProcessLookupError:
                     pass
             sh(f"ip netns del {name}", check=False, quiet=True)
+    if os.path.isdir("/etc/netns"):
+        for name in os.listdir("/etc/netns"):
+            if re.fullmatch(r"lt\d+", name):
+                shutil.rmtree(f"/etc/netns/{name}", ignore_errors=True)
     for name in os.listdir("/sys/class/net"):
         if re.fullmatch(r"lt\d+h", name):
             sh(f"ip link del {name}", check=False, quiet=True)
     if os.path.exists(f"/sys/class/net/{BRIDGE}"):
         sh(f"ip link del {BRIDGE}", check=False, quiet=True)
     if shutil.which("iptables"):
+        while subprocess.run(f"iptables -D FORWARD -i {BRIDGE} -o {BRIDGE} -j ACCEPT", shell=True,
+                             capture_output=True).returncode == 0:
+            pass
         while sh(f"iptables -D FORWARD -i {BRIDGE} ! -o {BRIDGE} -j DROP", check=False, quiet=True) == "" and \
                 subprocess.run(f"iptables -C FORWARD -i {BRIDGE} ! -o {BRIDGE} -j DROP", shell=True,
                                capture_output=True).returncode == 0:
             pass
     if shutil.which("nft"):
         sh("nft delete table inet latens_tb", check=False, quiet=True)
+    if shutil.which("ip6tables"):
+        for rule in (f"FORWARD -i {BRIDGE} -o {BRIDGE} -j ACCEPT", f"FORWARD -i {BRIDGE} ! -o {BRIDGE} -j DROP"):
+            while subprocess.run(f"ip6tables -D {rule}", shell=True, capture_output=True).returncode == 0:
+                pass
+    if os.path.exists("/run/latens-testbed-ip6_forward"):
+        old = open("/run/latens-testbed-ip6_forward").read().strip()
+        sh(f"sysctl -qw net.ipv6.conf.all.forwarding={old}", check=False, quiet=True)
+        os.remove("/run/latens-testbed-ip6_forward")
+    if os.path.exists("/run/latens-testbed-ip_forward"):
+        old = open("/run/latens-testbed-ip_forward").read().strip()
+        sh(f"sysctl -qw net.ipv4.ip_forward={old}", check=False, quiet=True)
+        os.remove("/run/latens-testbed-ip_forward")
     for _ in range(50):
         if not any(re.fullmatch(r"lt\d+h", x) for x in os.listdir("/sys/class/net")):
             break
@@ -282,9 +346,15 @@ def env_for():
 
 
 def write_app_config(n, key, records, files):
+    # Come sui server: l'URL pubblico del relay dà a Veilid l'indirizzo fisso del nodo. Senza,
+    # in una rete appena nata nessuno può confermare l'indirizzo degli altri.
     cfg = {
+        "relay_public_url": f"http://{node_ip(n.i)}:3340",
         "network_key": key,
         "bootstrap_records": records,
+        # Veilid 0.6 non entra nella rete dai record "0|..." (li offre soltanto): con Latens
+        # 0.2.0 servono anche gli indirizzi diretti. Dalla 0.2.1 Latens li ricava da solo.
+        "bootstrap": [r.split("|")[3] + ":5150" for r in records],
         "veilid_port": 5150,
         "relay_port": 3340,
         "gui_port": 8080,
@@ -502,6 +572,20 @@ def check():
         print(r.stdout.strip() or r.stderr.strip())
         ok = "tcp ok" in r.stdout and "udp ok" in r.stdout
         srv.kill()
+        if HAS_IPV6:
+            srv6 = subprocess.Popen(["ip", "netns", "exec", ns(0), sys.executable, "-c",
+                                     "import socket;s=socket.socket(socket.AF_INET6);s.bind(('::',5151));"
+                                     "s.listen(1);c,_=s.accept();c.send(b'ok')"])
+            time.sleep(1)
+            r6 = subprocess.run(["ip", "netns", "exec", ns(1), sys.executable, "-c",
+                                 "import socket;s=socket.create_connection(('%s',5151),3);"
+                                 "print('tcp6',s.recv(2).decode())" % node_ip6(0)],
+                                capture_output=True, text=True, timeout=15)
+            print(r6.stdout.strip() or r6.stderr.strip())
+            ok = ok and "tcp6 ok" in r6.stdout
+            srv6.kill()
+        else:
+            print("ATTENZIONE: niente IPv6 su questa macchina: i nodi Veilid resteranno in attesa di relay")
     except Exception as e:
         print(f"errore: {e}")
         ok = False

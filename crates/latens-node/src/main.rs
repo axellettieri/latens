@@ -450,6 +450,15 @@ enum Cmd {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Diagnostica: LATENS_LOG=veilid_core=debug (sintassi di RUST_LOG) scrive su stderr i
+    // messaggi interni di Veilid e di Latens. Spento se la variabile manca.
+    if let Ok(filter) = std::env::var("LATENS_LOG") {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::new(filter))
+            .with_writer(std::io::stderr)
+            .with_ansi(false)
+            .try_init();
+    }
     // Console di Windows: testi in UTF-8 (accenti, ü, giapponese...), non nella code page OEM.
     #[cfg(windows)]
     {

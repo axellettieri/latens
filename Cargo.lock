@@ -3381,6 +3381,7 @@ dependencies = [
  "tao",
  "tempfile",
  "tokio",
+ "tracing-subscriber",
  "tray-icon",
  "unicode-normalization",
  "veilid-core",

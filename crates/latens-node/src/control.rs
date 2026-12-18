@@ -363,6 +363,38 @@ pub fn effective_bootstrap_records(network_key: Option<&str>, extra: &[String]) 
     out
 }
 
+/// Indirizzi "ip:porta" da contattare per entrare nella rete, ricavati dai record di
+/// bootstrap nel vecchio formato `0|0|<chiave>|<host>|T<porta>,U<porta>`. Prende la porta TCP
+/// (quella UDP se manca); le righe di altri formati sono ignorate.
+pub fn bootstrap_entries_from_records(records: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for r in records {
+        let f: Vec<&str> = r.trim().split('|').collect();
+        if f.len() < 5 || f[0] != "0" || f[3].is_empty() {
+            continue;
+        }
+        let ports: Vec<&str> = f[4].split(',').collect();
+        let pick = |p: char| {
+            ports
+                .iter()
+                .find_map(|x| x.strip_prefix(p).and_then(|n| n.parse::<u16>().ok()))
+        };
+        let Some(port) = pick('T').or_else(|| pick('U')) else {
+            continue;
+        };
+        let host = f[3];
+        let entry = if host.contains(':') && !host.starts_with('[') {
+            format!("[{host}]:{port}")
+        } else {
+            format!("{host}:{port}")
+        };
+        if !out.contains(&entry) {
+            out.push(entry);
+        }
+    }
+    out
+}
+
 #[derive(Clone)]
 pub struct VeilidControl {
     api: VeilidAPI,
@@ -534,6 +566,14 @@ impl VeilidControl {
                 // Solo i record: niente nomi della rete pubblica da interrogare.
                 if settings.bootstrap.is_empty() {
                     config.network.routing_table.bootstrap = Vec::new();
+                }
+                // Veilid 0.6 non parte più dai record nel vecchio formato ("0|..."): li
+                // offre agli altri ma non li usa per entrare nella rete. Gli indirizzi dei
+                // nodi di bootstrap vanno quindi anche nell'elenco da contattare direttamente.
+                for entry in bootstrap_entries_from_records(&settings.bootstrap_records) {
+                    if !config.network.routing_table.bootstrap.contains(&entry) {
+                        config.network.routing_table.bootstrap.push(entry);
+                    }
                 }
             }
         }
@@ -1057,6 +1097,20 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn indirizzi_dai_record_di_bootstrap() {
+        let r = |x: &str| x.to_string();
+        let got = bootstrap_entries_from_records(&[
+            r("0|0|VLD0:abc|194.164.58.46|T5150,U5150"),
+            r("0|0|VLD0:def|10.0.0.1|U6000"),
+            r("0|0|VLD0:ghi|2001:db8::1|T5150"),
+            r("0|0|VLD0:abc|194.164.58.46|T5150,U5150"),
+            r("2|qualcosa"),
+            r("0|0|VLD0:x||T5150"),
+        ]);
+        assert_eq!(got, ["194.164.58.46:5150", "10.0.0.1:6000", "[2001:db8::1]:5150"]);
+    }
 
     #[tokio::test]
     async fn mem_chiamata_andata_e_ritorno() {
