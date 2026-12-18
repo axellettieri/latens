@@ -2,7 +2,7 @@
 # Diagnostica del banco di prova su una macchina Linux (ai-one): compila Latens dal ramo
 # fase-12, prova un nodo nuovo sulla rete vera e fa una prova breve con i log di Veilid.
 #
-# Uso: bash diag.sh [--solo-sintesi] [--spenti] [--cartella DIR] [--senza-rete-vera] [--minuti N]
+# Uso: bash diag.sh [--solo-sintesi] [--spenti] [--memoria] [--cartella DIR] [--senza-rete-vera] [--minuti N]
 # La password di sudo la chiede una volta sola, all'inizio: poi lo script gira da root e
 # torna all'utente normale solo per compilare. Si può lasciare andare senza guardarlo.
 set -u
@@ -21,6 +21,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --solo-sintesi) SOLO_SINTESI=1 ;;
     --spenti) SOLO_SPENTI=1 ;;
+    --memoria) SOLO_MEMORIA=1 ;;
     --senza-rete-vera) RETE_VERA=0 ;;
     --minuti) MINUTI=$2; shift ;;
     --cartella) OUT=$2; shift ;;
@@ -59,6 +60,29 @@ spenti() {
   dmesg -T 2>/dev/null | grep -iE 'oom|killed process|segfault|latens' | tail -10
   journalctl -k --since '-4 hours' 2>/dev/null | grep -iE 'oom|killed process|segfault' | tail -5
 }
+
+memoria() {
+  echo "=== memoria dei nodi accesi nel tempo (MB): mediana, 90%, massimo; e traffico mediano ==="
+  python3 - "$OUT/traffico.csv" <<'PY'
+import csv, statistics as st, sys
+rows = [r for r in csv.DictReader(open(sys.argv[1])) if r["acceso"] == "1"]
+by = {}
+for r in rows:
+    by.setdefault(int(float(r["t"])) // 600 * 600, []).append(r)
+prev = {}
+print(f"{'min':>5} {'nodi':>5} {'RAM med':>8} {'RAM p90':>8} {'RAM max':>8}")
+for t in sorted(by):
+    v = sorted(int(r["rss_kb"]) / 1024 for r in by[t])
+    p90 = v[int(0.9 * (len(v) - 1))]
+    print(f"{t // 60:>5} {len({r['nodo'] for r in by[t]}):>5} {st.median(v):>8.0f} {p90:>8.0f} {v[-1]:>8.0f}")
+PY
+  free -m | head -2
+}
+
+if [ "${SOLO_MEMORIA:-0}" = 1 ]; then
+  memoria
+  exit 0
+fi
 
 if [ "${SOLO_SPENTI:-0}" = 1 ]; then
   spenti
