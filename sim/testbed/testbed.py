@@ -517,8 +517,8 @@ def summarize(root):
     warm = 900
     by = {}
     for t, i, role, on, s, r, rss, cpu in rows:
-        if t < warm:
-            continue
+        if t < warm or not on:
+            continue  # spento: i contatori ripartono da zero e falserebbero il conto
         d = by.setdefault(i, {"ruolo": role, "t": [], "s": [], "r": [], "rss": []})
         d["t"].append(t)
         d["s"].append(s)

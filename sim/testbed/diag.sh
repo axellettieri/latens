@@ -2,7 +2,7 @@
 # Diagnostica del banco di prova su una macchina Linux (ai-one): compila Latens dal ramo
 # fase-12, prova un nodo nuovo sulla rete vera e fa una prova breve con i log di Veilid.
 #
-# Uso: bash diag.sh [--solo-sintesi] [--senza-rete-vera] [--minuti N]
+# Uso: bash diag.sh [--solo-sintesi] [--spenti] [--senza-rete-vera] [--minuti N]
 # La password di sudo la chiede una volta sola, all'inizio: poi lo script gira da root e
 # torna all'utente normale solo per compilare. Si può lasciare andare senza guardarlo.
 set -u
@@ -20,6 +20,7 @@ MINUTI=15
 while [ $# -gt 0 ]; do
   case "$1" in
     --solo-sintesi) SOLO_SINTESI=1 ;;
+    --spenti) SOLO_SPENTI=1 ;;
     --senza-rete-vera) RETE_VERA=0 ;;
     --minuti) MINUTI=$2; shift ;;
   esac
@@ -37,6 +38,27 @@ sintesi() {
       | cut -c1-220 | sort | uniq -c | sort -rn | head -30
   done
 }
+
+spenti() {
+  echo "=== quando si è spento ogni nodo ==="
+  awk -F, 'NR>1 && $4==1 {last[$2]=$1} NR>1 && $4==0 && !($2 in morto) && ($2 in last) {morto[$2]=$1}
+           END {for (n in last) printf "nodo %s: acceso fino a %s s, spento a %s s\n", n, last[n], (n in morto ? morto[n] : "mai")}' \
+    "$OUT/traffico.csv" | sort -t' ' -k2 -n
+  echo "=== ultime righe di ogni nodo (errori, panic, uscita) ==="
+  for f in "$OUT"/nodo*/nodo.log; do
+    echo "--- $(basename "$(dirname "$f")") ---"
+    grep -aE 'panic|PANIC|thread .* panicked|fatal|FATAL|ERROR|killed|exiting|shutting|stopp' "$f" | grep -v 'iroh_relay::server::client' | tail -4 | cut -c1-240
+    tail -2 "$f" | cut -c1-240
+  done
+  echo "=== kernel (memoria esaurita, processi uccisi) ==="
+  dmesg -T 2>/dev/null | grep -iE 'oom|killed process|segfault|latens' | tail -10
+  journalctl -k --since '-4 hours' 2>/dev/null | grep -iE 'oom|killed process|segfault' | tail -5
+}
+
+if [ "${SOLO_SPENTI:-0}" = 1 ]; then
+  spenti
+  exit 0
+fi
 
 if [ "$SOLO_SINTESI" = 1 ]; then
   sintesi
@@ -75,6 +97,7 @@ LATENS_LOG='warn,rtab=debug,attach=info,stor=info,net=info' \
 tail -6 "$OUT/stato.csv"
 
 sintesi
+spenti
 tar czf "$TB/diag1.tgz" -C "$TB" diag1 diag1.log 2>/dev/null
 chown "$U" "$TB/diag1.tgz"
 echo "log completi: $TB/diag1.tgz"
