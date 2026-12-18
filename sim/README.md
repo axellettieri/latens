@@ -45,8 +45,8 @@ Opzioni utili:
 
 `testbed.py clean` toglie tutto: namespace, bridge, processi.
 
-La rete del banco di prova usa indirizzi 198.18.0.0/15 (riservati ai test: i nodi li trattano
-come pubblici, così fanno anche da relay) e una chiave di rete nuova a ogni prova. I namespace
+La rete del banco di prova usa indirizzi 11.0.0.0/8 (pubblici per Veilid, che scarta i blocchi
+riservati; i nodi così fanno anche da relay) e una chiave di rete nuova a ogni prova. I namespace
 non hanno un gateway: niente esce dalla macchina e niente tocca la rete Latens vera.
 
 ## 2. Modello

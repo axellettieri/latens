@@ -2,8 +2,9 @@
 """Banco di prova: molti nodi Latens veri su una sola macchina Linux, per misurare il
 traffico di Veilid e di Latens al crescere della rete.
 
-Ogni nodo vive in un suo namespace di rete con un indirizzo proprio (198.18.0.0/15, il blocco
-riservato ai test di prestazioni: sembra pubblico ai nodi, ma non esce dalla macchina), è
+Ogni nodo vive in un suo namespace di rete con un indirizzo proprio (11.0.0.0/8: Veilid lo
+tratta come pubblico, mentre scarta i blocchi riservati come 198.18.0.0/15; i namespace non
+escono solo verso il bridge, che scarta tutto ciò che non è per un altro nodo), è
 collegato a un bridge comune con ritardi, perdite e banda simulati (tc netem) e forma con gli
 altri una rete Veilid privata con una chiave nuova a ogni prova: nessun contatto con la rete
 Latens vera. Il traffico di ogni nodo si legge dai contatori della sua interfaccia, quindi
@@ -34,9 +35,12 @@ import sys
 import time
 
 BRIDGE = "ltbr0"
-NET_PREFIX = "198.18."            # nodi: 198.18.a.b, bridge: 198.19.255.254/15
-BRIDGE_IP = "198.19.255.254"
-PREFIX_LEN = 15
+# Indirizzi dei nodi: 11.0.0.0/8. Veilid accetta solo indirizzi "globali" (ip_extra.rs:
+# niente privati, CGNAT, documentazione, benchmark 198.18/15), quindi serve un blocco
+# pubblico. I namespace non hanno un gateway: questi indirizzi esistono solo qui dentro.
+NET_PREFIX = "11."
+BRIDGE_IP = "11.255.255.254"
+PREFIX_LEN = 8
 WORDS = ("alpine debian ubuntu fedora arch gentoo linux kernel manuale guida concerto "
          "documentario lezione podcast album demo archivio foto mappa dataset corso tesi "
          "ricetta romanzo saggio rivista fumetto video audio raccolta progetto").split()
@@ -55,7 +59,7 @@ def sh(cmd, check=True, quiet=False):
 
 
 def node_ip(i):
-    return f"{NET_PREFIX}{i // 250}.{i % 250 + 2}"
+    return f"{NET_PREFIX}{i // 62500}.{(i // 250) % 250}.{i % 250 + 2}"
 
 
 def ns(i):
@@ -77,7 +81,13 @@ def setup_bridge():
     sh(f"ip link add {BRIDGE} type bridge")
     sh(f"ip addr add {BRIDGE_IP}/{PREFIX_LEN} dev {BRIDGE}")
     sh(f"ip link set {BRIDGE} up")
-    # Il bridge non inoltra fuori: nessuna regola NAT, e i namespace non hanno un gateway.
+    # Il bridge non inoltra fuori: i pacchetti dei nodi verso altri indirizzi si scartano.
+    if shutil.which("iptables"):
+        sh(f"iptables -I FORWARD -i {BRIDGE} ! -o {BRIDGE} -j DROP", check=False, quiet=True)
+    elif shutil.which("nft"):
+        sh("nft add table inet latens_tb", check=False, quiet=True)
+        sh("nft 'add chain inet latens_tb fwd { type filter hook forward priority -10; }'", check=False, quiet=True)
+        sh(f"nft add rule inet latens_tb fwd iifname {BRIDGE} oifname != {BRIDGE} drop", check=False, quiet=True)
     for f in ("/proc/sys/net/bridge/bridge-nf-call-iptables",):
         if os.path.exists(f):
             with open(f, "w") as fh:
@@ -101,6 +111,9 @@ def add_node_net(i, link, loss):
     sh(f"ip netns exec {n} ip addr add {node_ip(i)}/{PREFIX_LEN} dev {c}")
     sh(f"ip netns exec {n} ip link set {c} up")
     sh(f"ip netns exec {n} ip link set lo up")
+    # Veilid non apre le porte senza una route predefinita: la si dà verso il bridge, che
+    # però non inoltra nulla fuori (regola DROP in setup_bridge).
+    sh(f"ip netns exec {n} ip route add default via {BRIDGE_IP}")
     if not NETEM:
         return
     _, down, up, delay = link
@@ -126,6 +139,13 @@ def clean():
             sh(f"ip link del {name}", check=False, quiet=True)
     if os.path.exists(f"/sys/class/net/{BRIDGE}"):
         sh(f"ip link del {BRIDGE}", check=False, quiet=True)
+    if shutil.which("iptables"):
+        while sh(f"iptables -D FORWARD -i {BRIDGE} ! -o {BRIDGE} -j DROP", check=False, quiet=True) == "" and \
+                subprocess.run(f"iptables -C FORWARD -i {BRIDGE} ! -o {BRIDGE} -j DROP", shell=True,
+                               capture_output=True).returncode == 0:
+            pass
+    if shutil.which("nft"):
+        sh("nft delete table inet latens_tb", check=False, quiet=True)
     for _ in range(50):
         if not any(re.fullmatch(r"lt\d+h", x) for x in os.listdir("/sys/class/net")):
             break
@@ -503,6 +523,7 @@ def sweep(args):
 
 
 def main():
+    sys.stdout.reconfigure(line_buffering=True)
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
 
