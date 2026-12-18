@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+# Prove a scala crescente nel banco di prova (ai-one): compila fase-12 se serve, poi fa girare
+# reti di 20, 50 e 100 nodi app una dopo l'altra e alla fine stampa un confronto.
+#
+# Uso: bash scala.sh [--dimensioni 20,50,100] [--ore 1]
+# La password di sudo la chiede una volta sola, all'inizio. Poi si può lasciare andare.
+set -u
+if [ "$(id -u)" -ne 0 ]; then
+  exec sudo env HOME_UTENTE="$HOME" UTENTE="$USER" bash "$0" "$@"
+fi
+H=${HOME_UTENTE:-/home/axel}
+U=${UTENTE:-axel}
+TB=$H/latens-tb
+SRC=$H/latens-src
+OUT=$TB/scala
+DIM=20,50,100
+ORE=1
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --dimensioni) DIM=$2; shift ;;
+    --ore) ORE=$2; shift ;;
+  esac
+  shift
+done
+cd "$TB" || exit 1
+come_utente() { sudo -u "$U" -H bash -c "$1"; }
+
+echo "=== 1. compilazione di fase-12 ==="
+come_utente "git -C $SRC fetch -q origin fase-12 && git -C $SRC checkout -q -B fase-12 origin/fase-12"
+come_utente ". ~/.cargo/env; cd $SRC && cargo build --release -q -p latens-node --bin latens 2>&1 | grep -E '^error'; test -x target/release/latens" \
+  || { echo "COMPILAZIONE FALLITA"; exit 1; }
+git -C "$SRC" log -1 --format='commit %h %s'
+cp "$SRC/sim/testbed/testbed.py" testbed.py
+
+echo "=== 2. limiti del sistema per molti nodi ==="
+sysctl -qw net.ipv4.neigh.default.gc_thresh1=4096 net.ipv4.neigh.default.gc_thresh2=8192 net.ipv4.neigh.default.gc_thresh3=16384
+sysctl -qw net.ipv6.neigh.default.gc_thresh1=4096 net.ipv6.neigh.default.gc_thresh2=8192 net.ipv6.neigh.default.gc_thresh3=16384
+sysctl -qw fs.inotify.max_user_instances=8192 fs.inotify.max_user_watches=1048576
+ulimit -n 1048576
+free -g | head -2
+
+echo "=== 3. prove: $DIM nodi, $ORE ore ciascuna ==="
+rm -rf "$OUT"
+python3 testbed.py clean
+python3 testbed.py sweep --bin "$SRC/target/release/latens" --sizes "$DIM" --modes app --hours "$ORE" --out "$OUT" > "$OUT.log" 2>&1
+tail -3 "$OUT.log"
+
+echo "=== 4. confronto ==="
+python3 - "$OUT" <<'PY'
+import csv, glob, json, os, statistics as st, sys
+root = sys.argv[1]
+print(f"{'nodi':>5} {'teste viste':>12} {'release':>8} {'vicini':>7} {'Veilid giu KB/s':>16} {'su KB/s':>8} {'RAM max MB':>11} {'spenti':>7}")
+for d in sorted(glob.glob(os.path.join(root, "app_*"))):
+    n = int(d.rsplit("_", 1)[1])
+    rows = list(csv.DictReader(open(os.path.join(d, "stato.csv"))))
+    if not rows:
+        print(f"{n:>5}  nessun dato"); continue
+    last_t = max(float(r["t"]) for r in rows)
+    last = [r for r in rows if float(r["t"]) >= last_t - 1]
+    num = lambda k: [float(r[k]) for r in last if r[k] not in ("", None)]
+    med = lambda v: st.median(v) if v else float("nan")
+    tr = list(csv.DictReader(open(os.path.join(d, "traffico.csv"))))
+    rss = max((int(r["rss_kb"]) for r in tr), default=0) / 1024
+    t_end = max(float(r["t"]) for r in tr)
+    off = len({r["nodo"] for r in tr if float(r["t"]) >= t_end - 1 and r["acceso"] == "0"})
+    print(f"{n:>5} {med(num('teste_viste')):>12.0f} {med(num('release_disponibili')):>8.0f} {med(num('pari')):>7.0f} "
+          f"{med(num('veilid_giu_bps'))/1000:>16.1f} {med(num('veilid_su_bps'))/1000:>8.1f} {rss:>11.0f} {off:>7}")
+    s = os.path.join(d, "riassunto.json")
+    if os.path.exists(s):
+        for role, v in json.load(open(s)).get("per_ruolo", {}).items():
+            print(f"        {role}: {v['nodi']} nodi, mediana {v['mb_giorno_mediana']:.0f} MB/giorno (p95 {v['mb_giorno_p95']:.0f})")
+PY
+tar czf "$TB/scala.tgz" -C "$TB" scala scala.log 2>/dev/null
+chown "$U" "$TB/scala.tgz"
+echo "log completi: $TB/scala.tgz"
