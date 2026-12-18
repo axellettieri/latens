@@ -67,7 +67,8 @@ fi
 
 echo "=== 4. prova breve nel banco di prova, $MINUTI min, con i log di Veilid ==="
 rm -rf "$OUT"
-curl -fsSL -o testbed.py https://raw.githubusercontent.com/axellettieri/latens/fase-12/sim/testbed/testbed.py
+# Lo script del banco di prova dalla stessa copia appena compilata (niente cache di GitHub).
+cp "$SRC/sim/testbed/testbed.py" testbed.py
 ORE=$(python3 -c "print($MINUTI/60)")
 LATENS_LOG='warn,rtab=debug,attach=info,stor=info,net=info' \
   python3 testbed.py run --bin "$BIN" --nodes 5 --hours "$ORE" --out "$OUT" > "$OUT.log" 2>&1

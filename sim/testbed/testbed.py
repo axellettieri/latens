@@ -354,7 +354,8 @@ def write_app_config(n, key, records, files):
         "bootstrap_records": records,
         # Veilid 0.6 non entra nella rete dai record "0|..." (li offre soltanto): con Latens
         # 0.2.0 servono anche gli indirizzi diretti. Dalla 0.2.1 Latens li ricava da solo.
-        "bootstrap": [r.split("|")[3] + ":5150" for r in records],
+        # URL espliciti: un nome nudo Veilid 0.6 lo prova solo su WSS e WebTransport.
+        "bootstrap": [f"{p}://{r.split('|')[3]}:5150" for r in records for p in ("tcp", "udp")],
         "veilid_port": 5150,
         "relay_port": 3340,
         "gui_port": 8080,

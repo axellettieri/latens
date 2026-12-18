@@ -363,9 +363,11 @@ pub fn effective_bootstrap_records(network_key: Option<&str>, extra: &[String]) 
     out
 }
 
-/// Indirizzi "ip:porta" da contattare per entrare nella rete, ricavati dai record di
-/// bootstrap nel vecchio formato `0|0|<chiave>|<host>|T<porta>,U<porta>`. Prende la porta TCP
-/// (quella UDP se manca); le righe di altri formati sono ignorate.
+/// Indirizzi da contattare per entrare nella rete, ricavati dai record di bootstrap nel
+/// vecchio formato `0|0|<chiave>|<host>|T<porta>,U<porta>`: un URL `tcp://` e uno `udp://` per
+/// record. URL espliciti e non "host:porta": un nome nudo Veilid 0.6 lo prova solo su WSS e
+/// WebTransport (i suoi `bootstrap_protocols`), che i nostri bootstrap non hanno con un
+/// certificato valido. Le righe di altri formati sono ignorate.
 pub fn bootstrap_entries_from_records(records: &[String]) -> Vec<String> {
     let mut out = Vec::new();
     for r in records {
@@ -373,23 +375,24 @@ pub fn bootstrap_entries_from_records(records: &[String]) -> Vec<String> {
         if f.len() < 5 || f[0] != "0" || f[3].is_empty() {
             continue;
         }
-        let ports: Vec<&str> = f[4].split(',').collect();
-        let pick = |p: char| {
-            ports
-                .iter()
-                .find_map(|x| x.strip_prefix(p).and_then(|n| n.parse::<u16>().ok()))
-        };
-        let Some(port) = pick('T').or_else(|| pick('U')) else {
-            continue;
-        };
-        let host = f[3];
-        let entry = if host.contains(':') && !host.starts_with('[') {
-            format!("[{host}]:{port}")
+        let host = if f[3].contains(':') && !f[3].starts_with('[') {
+            format!("[{}]", f[3])
         } else {
-            format!("{host}:{port}")
+            f[3].to_string()
         };
-        if !out.contains(&entry) {
-            out.push(entry);
+        for p in f[4].split(',') {
+            let (scheme, port) = match p.split_at_checked(1) {
+                Some(("T", n)) => ("tcp", n),
+                Some(("U", n)) => ("udp", n),
+                _ => continue,
+            };
+            let Ok(port) = port.parse::<u16>() else {
+                continue;
+            };
+            let entry = format!("{scheme}://{host}:{port}");
+            if !out.contains(&entry) {
+                out.push(entry);
+            }
         }
     }
     out
@@ -1109,7 +1112,15 @@ mod tests {
             r("2|qualcosa"),
             r("0|0|VLD0:x||T5150"),
         ]);
-        assert_eq!(got, ["194.164.58.46:5150", "10.0.0.1:6000", "[2001:db8::1]:5150"]);
+        assert_eq!(
+            got,
+            [
+                "tcp://194.164.58.46:5150",
+                "udp://194.164.58.46:5150",
+                "udp://10.0.0.1:6000",
+                "tcp://[2001:db8::1]:5150",
+            ]
+        );
     }
 
     #[tokio::test]
