@@ -363,6 +363,33 @@ pub fn effective_bootstrap_records(network_key: Option<&str>, extra: &[String]) 
     out
 }
 
+/// Quante operazioni Latens chiede a Veilid, per tipo: (numero, byte di dati). Servono a capire
+/// quanta parte del traffico di Veilid nasce dalle richieste di Latens.
+mod ops {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    pub const NAMES: [&str; 14] = [
+        "route_new", "route_release", "route_import", "app_call", "app_call_in", "dht_open",
+        "dht_create", "dht_inspect", "dht_get_net", "dht_get_local", "dht_set", "dht_watch",
+        "dht_inspect_watch", "dht_watch_change",
+    ];
+    static COUNT: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
+    static BYTES: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
+    pub fn add(name: &str, bytes: usize) {
+        if let Some(i) = NAMES.iter().position(|n| *n == name) {
+            COUNT[i].fetch_add(1, Relaxed);
+            BYTES[i].fetch_add(bytes as u64, Relaxed);
+        }
+    }
+    pub fn snapshot() -> String {
+        NAMES
+            .iter()
+            .enumerate()
+            .map(|(i, n)| format!("{n}={}/{}B", COUNT[i].load(Relaxed), BYTES[i].load(Relaxed)))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+}
+
 /// Diagnostica: con LATENS_VEILID_STATS=<secondi> scrive periodicamente su stderr quanto
 /// tiene Veilid in memoria (nodi conosciuti, percorsi anonimi, record della DHT), come righe
 /// "veilid stats". Spento se la variabile manca.
@@ -378,6 +405,7 @@ fn spawn_veilid_stats(api: VeilidAPI) {
         let started = std::time::Instant::now();
         loop {
             tokio::time::sleep(Duration::from_secs(every)).await;
+            eprintln!("latens ops t={} {}", started.elapsed().as_secs(), ops::snapshot());
             for cmd in ["entries", "route list", "record list local", "record list remote"] {
                 match api.debug(cmd.to_string()).await {
                     Ok(out) => {
@@ -700,6 +728,7 @@ impl VeilidControl {
             while let Some(update) = rx.recv().await {
                 match update {
                     VeilidUpdate::AppCall(call) => {
+                        ops::add("app_call_in", call.message().len());
                         let target = call.route_id().and_then(|r| {
                             state2.lock().unwrap().routes.get(&r.to_string()).cloned()
                         });
@@ -732,6 +761,7 @@ impl VeilidControl {
                         });
                     }
                     VeilidUpdate::ValueChange(change) => {
+                        ops::add("dht_watch_change", 0);
                         let key = format!("{:?}", change.key.opaque());
                         let tx = state2.lock().unwrap().watches.get(&key).cloned();
                         if let Some(tx) = tx {
@@ -771,6 +801,7 @@ impl VeilidControl {
     }
 
     async fn listen(&self) -> Result<Listener> {
+        ops::add("route_new", 0);
         let blob = retry(|| self.api.new_private_route())
             .await
             .with_context(|| crate::tr!("cli.control.creazione_private_route"))?;
@@ -788,6 +819,7 @@ impl VeilidControl {
             for k in gone {
                 st.routes.remove(&k);
                 if let Some(id) = st.route_ids.remove(&k) {
+                    ops::add("route_release", 0);
                     let _ = self.api.release_private_route(id);
                 }
             }
@@ -802,6 +834,8 @@ impl VeilidControl {
     }
 
     async fn call(&self, route: &[u8], msg: Vec<u8>) -> Result<Vec<u8>> {
+        ops::add("route_import", route.len());
+        ops::add("app_call", msg.len());
         let route_id: RouteId = self
             .api
             .import_remote_private_route(route.to_vec())
@@ -857,6 +891,7 @@ impl VeilidControl {
             .map_err(|e| anyhow!(crate::tr!("cli.control.chiave_record", e)))?;
 
         for _ in 0..30 {
+            ops::add("dht_open", 0);
             match self
                 .rc
                 .open_dht_record(key.clone(), Some(owner.clone()), None)
@@ -865,6 +900,7 @@ impl VeilidControl {
                 Ok(_) => return Ok(key),
                 Err(VeilidAPIError::KeyNotFound { .. }) => {
                     // Primo uso in assoluto di questo record: lo creiamo noi.
+                    ops::add("dht_create", 0);
                     match self
                         .rc
                         .create_dht_record(CRYPTO_KIND_VLD0, schema.clone(), Some(owner.clone()))
@@ -892,6 +928,7 @@ impl VeilidControl {
         let key = self.open_shared(owner_seed, slots).await?;
         // Un giro per sapere quali caselle esistono in rete e quali abbiamo già uguali in
         // copia locale: dalla rete scarichiamo solo quelle cambiate, le altre le legge la copia.
+        ops::add("dht_inspect", 0);
         let present: Vec<(u32, bool)> = match self
             .rc
             .inspect_dht_record(key.clone(), None, DHTReportScope::SyncGet)
@@ -913,6 +950,7 @@ impl VeilidControl {
         let mut reads = tokio::task::JoinSet::new();
         for (subkey, refresh) in present {
             let (rc, key) = (self.rc.clone(), key.clone());
+            ops::add(if refresh { "dht_get_net" } else { "dht_get_local" }, 0);
             reads.spawn(async move { (subkey, rc.get_dht_value(key, subkey, refresh).await) });
         }
         let mut out = vec![None; slots as usize];
@@ -931,6 +969,7 @@ impl VeilidControl {
         idx: u16,
     ) -> Result<Option<Vec<u8>>> {
         let key = self.open_shared(owner_seed, slots).await?;
+        ops::add("dht_get_net", 0);
         Ok(self
             .rc
             .get_dht_value(key, idx as u32, true)
@@ -958,6 +997,7 @@ impl VeilidControl {
     /// aggiornato, quindi riscrivendo la versione nuova supera quella in rete.
     async fn set_checked(&self, key: &RecordKey, subkey: u32, data: Vec<u8>) -> Result<()> {
         for attempt in 0..4 {
+            ops::add("dht_set", data.len());
             match self
                 .rc
                 .set_dht_value(key.clone(), subkey, data.clone(), None)
@@ -1031,6 +1071,7 @@ impl VeilidControl {
             .unwrap()
             .watches
             .insert(id.clone(), change_tx);
+        ops::add("dht_watch", 0);
         if let Err(e) = self
             .rc
             .watch_dht_values(key.clone(), None, None, None)
@@ -1066,6 +1107,7 @@ impl VeilidControl {
             let mut reads = tokio::task::JoinSet::new();
             for subkey in next.drain(..) {
                 let (rc, key) = (self.rc.clone(), key.clone());
+                ops::add("dht_get_net", 0);
                 reads.spawn(async move { rc.get_dht_value(key, subkey, true).await });
             }
             while let Some(res) = reads.join_next().await {
@@ -1100,6 +1142,7 @@ impl VeilidControl {
                     None => next = Vec::new(),
                 },
                 _ = tokio::time::sleep(fallback) => {
+                    ops::add("dht_inspect_watch", 0);
                     next = match self.rc.inspect_dht_record(key.clone(), None, DHTReportScope::UpdateGet).await {
                         Ok(report) => {
                             let newer = report.newer_online_subkeys();

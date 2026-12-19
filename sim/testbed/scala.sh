@@ -85,6 +85,30 @@ for d in "$OUT"/app_*; do
     grep -a 'veilid stats.*remote |' "$f" | tail -1 | cut -c1-300
   done
 done
+echo "=== 6. operazioni chieste da Latens a Veilid (al minuto per nodo, mediana e massimo) ==="
+for d in "$OUT"/app_*; do
+  echo "######## $(basename "$d") ########"
+  python3 - "$d" <<'PY'
+import glob, os, re, statistics as st, sys
+rates = {}
+for f in glob.glob(os.path.join(sys.argv[1], "nodo*", "nodo.log")):
+    lines = [l for l in open(f, errors="replace") if l.startswith("latens ops t=")]
+    if len(lines) < 2:
+        continue
+    def parse(l):
+        t = int(re.match(r"latens ops t=(\d+)", l).group(1))
+        return t, {m[0]: (int(m[1]), int(m[2])) for m in re.findall(r"(\w+)=(\d+)/(\d+)B", l)}
+    (t0, a), (t1, b) = parse(lines[1]), parse(lines[-1])
+    mins = (t1 - t0) / 60
+    for k in b:
+        rates.setdefault(k, []).append(((b[k][0] - a[k][0]) / mins, (b[k][1] - a[k][1]) / mins))
+print(f"{'operazione':>18} {'n/min med':>10} {'n/min max':>10} {'KB/min med':>11}")
+for k, v in rates.items():
+    n = [x[0] for x in v]; kb = [x[1] / 1024 for x in v]
+    if max(n) > 0:
+        print(f"{k:>18} {st.median(n):>10.1f} {max(n):>10.1f} {st.median(kb):>11.1f}")
+PY
+done
 tar czf "$TB/scala.tgz" -C "$TB" scala scala.log 2>/dev/null
 chown "$U" "$TB/scala.tgz"
 echo "log completi: $TB/scala.tgz"
