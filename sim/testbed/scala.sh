@@ -2,7 +2,8 @@
 # Prove a scala crescente nel banco di prova (ai-one): compila fase-12 se serve, poi fa girare
 # reti di 20, 50 e 100 nodi app una dopo l'altra e alla fine stampa un confronto.
 #
-# Uso: bash scala.sh [--dimensioni 20,50,100] [--ore 1]
+# Uso: bash scala.sh [--dimensioni 20,50,100] [--ore 1] [--arene N]
+# --arene N: MALLOC_ARENA_MAX=N per i nodi (prova della frammentazione della memoria di glibc).
 # La password di sudo la chiede una volta sola, all'inizio. Poi si può lasciare andare.
 set -u
 if [ "$(id -u)" -ne 0 ]; then
@@ -19,6 +20,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --dimensioni) DIM=$2; shift ;;
     --ore) ORE=$2; shift ;;
+    --arene) export MALLOC_ARENA_MAX=$2; shift ;;
   esac
   shift
 done
@@ -39,7 +41,7 @@ sysctl -qw fs.inotify.max_user_instances=8192 fs.inotify.max_user_watches=104857
 ulimit -n 1048576
 free -g | head -2
 
-echo "=== 3. prove: $DIM nodi, $ORE ore ciascuna ==="
+echo "=== 3. prove: $DIM nodi, $ORE ore ciascuna (MALLOC_ARENA_MAX=${MALLOC_ARENA_MAX:-predefinito}) ==="
 rm -rf "$OUT"
 python3 testbed.py clean
 LATENS_VEILID_STATS=300 python3 testbed.py sweep --bin "$SRC/target/release/latens" --sizes "$DIM" --modes app --hours "$ORE" --out "$OUT" > "$OUT.log" 2>&1
