@@ -423,6 +423,37 @@ fn spawn_veilid_stats(api: VeilidAPI) {
     });
 }
 
+/// Diagnostica (solo prove): LATENS_VEILID_TUNE="chiave=valore,..." cambia alcuni parametri
+/// interni della DHT di Veilid, per misurarne l'effetto sul traffico.
+fn apply_veilid_tune(config: &mut VeilidConfig) {
+    let Ok(spec) = std::env::var("LATENS_VEILID_TUNE") else {
+        return;
+    };
+    let mut internal = config.internal.clone().unwrap_or_default();
+    for kv in spec.split(',').filter(|s| !s.is_empty()) {
+        let Some((k, v)) = kv.split_once('=') else { continue };
+        let Ok(v) = v.trim().parse::<u32>() else { continue };
+        let d = &mut internal.network.dht;
+        let slot = match k.trim() {
+            "max_find_node_count" => &mut d.max_find_node_count,
+            "resolve_node_fanout" => &mut d.resolve_node_fanout,
+            "get_value_fanout" => &mut d.get_value_fanout,
+            "set_value_fanout" => &mut d.set_value_fanout,
+            "consensus_width" => &mut d.consensus_width,
+            "min_peer_count" => &mut d.min_peer_count,
+            "get_value_count" => &mut d.get_value_count,
+            "set_value_count" => &mut d.set_value_count,
+            other => {
+                eprintln!("LATENS_VEILID_TUNE: parametro sconosciuto {other}");
+                continue;
+            }
+        };
+        *slot = v;
+        eprintln!("LATENS_VEILID_TUNE: {} = {v}", k.trim());
+    }
+    config.internal = Some(internal);
+}
+
 /// Tetto, in MB, a ciascuna delle due cache in memoria dei valori della DHT di Veilid.
 const DHT_CACHE_MB: u32 = 32;
 
@@ -574,6 +605,7 @@ impl VeilidControl {
             internal.network.dht.get_value_count = PRIVATE_GET_VALUE_COUNT;
             config.internal = Some(internal);
         }
+        apply_veilid_tune(&mut config);
         if !settings.bootstrap.is_empty() {
             config.network.routing_table.bootstrap = settings.bootstrap.clone();
             if private {
@@ -714,9 +746,19 @@ impl VeilidControl {
             }
         }
 
+        // Diagnostica (solo prove): LATENS_UNSAFE_ROUTING=1 manda le operazioni senza percorsi
+        // di sicurezza, per misurare quanto traffico aggiungono. Mai in uso normale.
+        let unsafe_routing = std::env::var("LATENS_UNSAFE_ROUTING").is_ok_and(|v| v == "1");
         let rc = api
             .routing_context()
-            .and_then(|rc| rc.with_default_safety())
+            .and_then(|rc| {
+                if unsafe_routing {
+                    eprintln!("ATTENZIONE: LATENS_UNSAFE_ROUTING=1, operazioni senza percorsi di sicurezza (solo prove)");
+                    rc.with_safety(veilid_core::SafetySelection::Unsafe(veilid_core::Sequencing::PreferOrdered))
+                } else {
+                    rc.with_default_safety()
+                }
+            })
             .map_err(|e| anyhow!(crate::tr!("cli.control.routing_context", e)))?;
         let state = Arc::new(Mutex::new(VeilidState::default()));
 

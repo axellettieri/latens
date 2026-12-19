@@ -4,6 +4,8 @@
 #
 # Uso: bash scala.sh [--dimensioni 20,50,100] [--ore 1] [--arene N] [--modi app,idle]
 # --modi: app = nodi Latens completi; idle = solo Veilid con le capacità di un nodo app.
+# --varianti nome~VAR=val@VAR2=val+nome2~VAR=val : una prova per variante, con quelle variabili
+#   d'ambiente per i nodi (niente spazi né virgolette; "base" senza variabili).
 # --arene N: MALLOC_ARENA_MAX=N per i nodi (prova della frammentazione della memoria di glibc).
 # La password di sudo la chiede una volta sola, all'inizio. Poi si può lasciare andare.
 set -u
@@ -17,6 +19,7 @@ SRC=$H/latens-src
 OUT=$TB/scala
 DIM=20,50,100
 MODI=app
+VARIANTI=
 ORE=1
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -24,6 +27,7 @@ while [ $# -gt 0 ]; do
     --ore) ORE=$2; shift ;;
     --arene) export MALLOC_ARENA_MAX=$2; shift ;;
     --modi) MODI=$2; shift ;;
+    --varianti) VARIANTI=$2; shift ;;
   esac
   shift
 done
@@ -45,9 +49,22 @@ ulimit -n 1048576
 free -g | head -2
 
 echo "=== 3. prove: $DIM nodi, $ORE ore ciascuna (MALLOC_ARENA_MAX=${MALLOC_ARENA_MAX:-predefinito}) ==="
-rm -rf "$OUT"
+rm -rf "$OUT" "$OUT.log"
 python3 testbed.py clean
-LATENS_VEILID_STATS=300 python3 testbed.py sweep --bin "$SRC/target/release/latens" --sizes "$DIM" --modes "$MODI" --hours "$ORE" --out "$OUT" > "$OUT.log" 2>&1
+if [ -z "$VARIANTI" ]; then
+  LATENS_VEILID_STATS=300 python3 testbed.py sweep --bin "$SRC/target/release/latens" --sizes "$DIM" --modes "$MODI" --hours "$ORE" --out "$OUT" >> "$OUT.log" 2>&1
+else
+  IFS='+' read -ra VV <<< "$VARIANTI"
+  for v in "${VV[@]}"; do
+    nome=${v%%~*}; vars=""; [ "$v" != "$nome" ] && vars=${v#*~}
+    echo "--- variante $nome: ${vars:-nessuna variabile} ---"
+    (
+      IFS='@' read -ra EE <<< "$vars"
+      for e in "${EE[@]}"; do [ -n "$e" ] && export "$e"; done
+      LATENS_VEILID_STATS=300 python3 testbed.py sweep --bin "$SRC/target/release/latens" --sizes "$DIM" --modes "$MODI" --hours "$ORE" --out "$OUT/$nome" >> "$OUT.log" 2>&1
+    )
+  done
+fi
 tail -3 "$OUT.log"
 
 echo "=== 4. confronto ==="
@@ -55,11 +72,11 @@ python3 - "$OUT" <<'PY'
 import csv, glob, json, os, statistics as st, sys
 root = sys.argv[1]
 print(f"{'nodi':>5} {'teste viste':>12} {'release':>8} {'vicini':>7} {'Veilid giu KB/s':>16} {'su KB/s':>8} {'RAM max MB':>11} {'spenti':>7}")
-for d in sorted(glob.glob(os.path.join(root, "*_[0-9]*"))):
+for d in sorted(glob.glob(os.path.join(root, "*_[0-9]*")) + glob.glob(os.path.join(root, "*", "*_[0-9]*"))):
     if not os.path.isdir(d):
         continue
     n = int(d.rsplit("_", 1)[1])
-    print(f"--- {os.path.basename(d)} ---")
+    print(f"--- {os.path.relpath(d, root)} ---")
     sp = os.path.join(d, "stato.csv")
     rows = list(csv.DictReader(open(sp))) if os.path.exists(sp) else []
     if not rows:
@@ -81,8 +98,8 @@ for d in sorted(glob.glob(os.path.join(root, "*_[0-9]*"))):
             print(f"        {role}: {v['nodi']} nodi, mediana {v['mb_giorno_mediana']:.0f} MB/giorno (p95 {v['mb_giorno_p95']:.0f})")
 PY
 echo "=== 5. memoria per ruolo e contenuto di Veilid ==="
-for d in "$OUT"/*_[0-9]*/; do d=${d%/}
-  echo "######## $(basename "$d") ########"
+for d in $(find "$OUT" -mindepth 1 -maxdepth 2 -type d -name '*_[0-9]*' | sort); do
+  echo "######## ${d#$OUT/} ########"
   bash "$SRC/sim/testbed/diag.sh" --memoria --cartella "$d" 2>/dev/null | grep -v '^=== memoria'
   for n in nodo0000 nodo0003; do
     f=$d/$n/nodo.log
@@ -94,8 +111,8 @@ for d in "$OUT"/*_[0-9]*/; do d=${d%/}
   done
 done
 echo "=== 6. operazioni chieste da Latens a Veilid (al minuto per nodo, mediana e massimo) ==="
-for d in "$OUT"/*_[0-9]*/; do d=${d%/}
-  echo "######## $(basename "$d") ########"
+for d in $(find "$OUT" -mindepth 1 -maxdepth 2 -type d -name '*_[0-9]*' | sort); do
+  echo "######## ${d#$OUT/} ########"
   python3 - "$d" <<'PY'
 import glob, os, re, statistics as st, sys
 rates = {}
