@@ -2,6 +2,10 @@
 //! Nodo Latens: piano di controllo (Veilid), piano dati (relay iroh), catalogo,
 //! e l'applicazione con interfaccia web per l'uso quotidiano.
 
+/// Allocatore di memoria per tutti i binari (latens, latens-app): vedi Cargo.toml.
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 pub mod app;
 pub mod autostart;
 pub mod catalog;

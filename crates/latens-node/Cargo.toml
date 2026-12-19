@@ -20,6 +20,9 @@ name = "latens-app"
 path = "src/bin/latens-app.rs"
 
 [dependencies]
+# Allocatore: quello di glibc frammenta la memoria con molti thread e molto traffico (RAM che
+# sale senza che crescano i dati), quello di musl è lento. mimalloc va bene su tutti i sistemi.
+mimalloc = { version = "0.1", default-features = false }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter", "fmt", "ansi"] }
 latens = { path = "../.." }
 iroh = "1.7"
