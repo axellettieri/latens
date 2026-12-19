@@ -374,6 +374,17 @@ def env_for():
     return env
 
 
+def plain_argv(mode, key, i, data, records):
+    """Riga di comando dei nodi senza Latens: "veilid" = nodi di bootstrap (niente DHT),
+    "idle" = nodo Veilid come quello di un nodo app (DHT e messaggi) ma senza attività di Latens."""
+    common = ["--network-key", key, "--public-host", node_ip(i), "--veilid-port", "5150", "--data", data]
+    recs = sum((["--bootstrap-record", r] for r in records), [])
+    if mode == "idle":
+        boots = ",".join(f"{p}://{r.split('|')[3]}:5150" for r in records for p in ("tcp", "udp"))
+        return ["idle"] + common + recs + ["--bootstrap", boots]
+    return ["bootstrap"] + common + recs
+
+
 def write_app_config(n, key, records, files):
     # Come sui server: l'URL pubblico del relay dà a Veilid l'indirizzo fisso del nodo. Senza,
     # in una rete appena nata nessuno può confermare l'indirizzo degli altri.
@@ -441,9 +452,7 @@ def run(args):
             write_app_config(n, key, records, files)
             n.start(args.bin, ["app", "--headless", "--data", n.data], env_for())
         else:
-            n.start(args.bin, ["bootstrap", "--network-key", key, "--public-host", node_ip(i),
-                               "--veilid-port", "5150", "--data", n.data]
-                    + sum((["--bootstrap-record", r] for r in records), []), env_for())
+            n.start(args.bin, plain_argv(args.mode, key, i, n.data, records), env_for())
         nodes.append(n)
         time.sleep(args.stagger)
     with open(os.path.join(root, "meta.json"), "w") as f:
@@ -512,9 +521,7 @@ def run(args):
                             events.write(f"{now - t0:.0f},{n.i},spento,\n")
                         else:
                             argv = (["app", "--headless", "--data", n.data] if args.mode == "app" else
-                                    ["bootstrap", "--network-key", key, "--public-host", node_ip(n.i),
-                                     "--veilid-port", "5150", "--data", n.data]
-                                    + sum((["--bootstrap-record", r] for r in records), []))
+                                    plain_argv(args.mode, key, n.i, n.data, records))
                             n.start(args.bin, argv, env_for())
                             churn[n.i] = now + rng.weibullvariate(args.session_h * 3600, 0.55)
                             events.write(f"{now - t0:.0f},{n.i},acceso,\n")
@@ -646,7 +653,7 @@ def main():
 
     def common(p):
         p.add_argument("--bin", required=True, help="binario latens (Linux statico della release)")
-        p.add_argument("--mode", default="app", choices=["app", "veilid"])
+        p.add_argument("--mode", default="app", choices=["app", "veilid", "idle"])
         p.add_argument("--bootstraps", type=int, default=3)
         p.add_argument("--hours", type=float, default=2.0)
         p.add_argument("--share-frac", type=float, default=0.3)

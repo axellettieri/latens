@@ -358,6 +358,19 @@ enum Cmd {
         #[command(flatten)]
         net: NetOpts,
     },
+    /// Diagnostica: solo il nodo Veilid con le capacità di un nodo app (DHT, messaggi), senza
+    /// nessuna attività di Latens. Serve a misurare il traffico che Veilid fa da solo.
+    #[command(hide = true)]
+    Idle {
+        #[command(flatten)]
+        net: NetOpts,
+        /// Porta UDP/TCP del nodo Veilid
+        #[arg(long)]
+        veilid_port: Option<u16>,
+        /// Indirizzo pubblico del nodo (rete privata senza altri che lo confermino)
+        #[arg(long)]
+        public_host: Option<String>,
+    },
     /// Cerca nel catalogo locale della cartella dati (lo tiene aggiornato un nodo completo, `latens app`) i file che contengono tutte le parole indicate
     Search {
         /// Parole da cercare (anche senza virgolette)
@@ -956,6 +969,11 @@ async fn main() -> Result<()> {
                         .await?
                 );
             }
+        }
+        Cmd::Idle { net, veilid_port, public_host } => {
+            let control = start_control_on(&net, veilid_port, false, public_host, false).await?;
+            tokio::signal::ctrl_c().await.ok();
+            control.shutdown().await;
         }
         Cmd::Heads { net } => {
             let control = start_control(&net).await?;

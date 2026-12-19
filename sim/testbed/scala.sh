@@ -2,7 +2,8 @@
 # Prove a scala crescente nel banco di prova (ai-one): compila fase-12 se serve, poi fa girare
 # reti di 20, 50 e 100 nodi app una dopo l'altra e alla fine stampa un confronto.
 #
-# Uso: bash scala.sh [--dimensioni 20,50,100] [--ore 1] [--arene N]
+# Uso: bash scala.sh [--dimensioni 20,50,100] [--ore 1] [--arene N] [--modi app,idle]
+# --modi: app = nodi Latens completi; idle = solo Veilid con le capacità di un nodo app.
 # --arene N: MALLOC_ARENA_MAX=N per i nodi (prova della frammentazione della memoria di glibc).
 # La password di sudo la chiede una volta sola, all'inizio. Poi si può lasciare andare.
 set -u
@@ -15,12 +16,14 @@ TB=$H/latens-tb
 SRC=$H/latens-src
 OUT=$TB/scala
 DIM=20,50,100
+MODI=app
 ORE=1
 while [ $# -gt 0 ]; do
   case "$1" in
     --dimensioni) DIM=$2; shift ;;
     --ore) ORE=$2; shift ;;
     --arene) export MALLOC_ARENA_MAX=$2; shift ;;
+    --modi) MODI=$2; shift ;;
   esac
   shift
 done
@@ -44,7 +47,7 @@ free -g | head -2
 echo "=== 3. prove: $DIM nodi, $ORE ore ciascuna (MALLOC_ARENA_MAX=${MALLOC_ARENA_MAX:-predefinito}) ==="
 rm -rf "$OUT"
 python3 testbed.py clean
-LATENS_VEILID_STATS=300 python3 testbed.py sweep --bin "$SRC/target/release/latens" --sizes "$DIM" --modes app --hours "$ORE" --out "$OUT" > "$OUT.log" 2>&1
+LATENS_VEILID_STATS=300 python3 testbed.py sweep --bin "$SRC/target/release/latens" --sizes "$DIM" --modes "$MODI" --hours "$ORE" --out "$OUT" > "$OUT.log" 2>&1
 tail -3 "$OUT.log"
 
 echo "=== 4. confronto ==="
@@ -52,12 +55,16 @@ python3 - "$OUT" <<'PY'
 import csv, glob, json, os, statistics as st, sys
 root = sys.argv[1]
 print(f"{'nodi':>5} {'teste viste':>12} {'release':>8} {'vicini':>7} {'Veilid giu KB/s':>16} {'su KB/s':>8} {'RAM max MB':>11} {'spenti':>7}")
-for d in sorted(glob.glob(os.path.join(root, "app_*"))):
+for d in sorted(glob.glob(os.path.join(root, "*_[0-9]*"))):
+    if not os.path.isdir(d):
+        continue
     n = int(d.rsplit("_", 1)[1])
-    rows = list(csv.DictReader(open(os.path.join(d, "stato.csv"))))
+    print(f"--- {os.path.basename(d)} ---")
+    sp = os.path.join(d, "stato.csv")
+    rows = list(csv.DictReader(open(sp))) if os.path.exists(sp) else []
     if not rows:
-        print(f"{n:>5}  nessun dato"); continue
-    last_t = max(float(r["t"]) for r in rows)
+        print(f"{n:>5}  (nessuno stato Latens: nodi solo Veilid)")
+    last_t = max((float(r["t"]) for r in rows), default=0)
     last = [r for r in rows if float(r["t"]) >= last_t - 1]
     num = lambda k: [float(r[k]) for r in last if r[k] not in ("", None)]
     med = lambda v: st.median(v) if v else float("nan")
@@ -65,15 +72,16 @@ for d in sorted(glob.glob(os.path.join(root, "app_*"))):
     rss = max((int(r["rss_kb"]) for r in tr), default=0) / 1024
     t_end = max(float(r["t"]) for r in tr)
     off = len({r["nodo"] for r in tr if float(r["t"]) >= t_end - 1 and r["acceso"] == "0"})
-    print(f"{n:>5} {med(num('teste_viste')):>12.0f} {med(num('release_disponibili')):>8.0f} {med(num('pari')):>7.0f} "
+    if rows: print(f"{n:>5} {med(num('teste_viste')):>12.0f} {med(num('release_disponibili')):>8.0f} {med(num('pari')):>7.0f} "
           f"{med(num('veilid_giu_bps'))/1000:>16.1f} {med(num('veilid_su_bps'))/1000:>8.1f} {rss:>11.0f} {off:>7}")
+    else: print(f"        RAM max {rss:.0f} MB, nodi spenti {off}")
     s = os.path.join(d, "riassunto.json")
     if os.path.exists(s):
         for role, v in json.load(open(s)).get("per_ruolo", {}).items():
             print(f"        {role}: {v['nodi']} nodi, mediana {v['mb_giorno_mediana']:.0f} MB/giorno (p95 {v['mb_giorno_p95']:.0f})")
 PY
 echo "=== 5. memoria per ruolo e contenuto di Veilid ==="
-for d in "$OUT"/app_*; do
+for d in "$OUT"/*_[0-9]*/; do d=${d%/}
   echo "######## $(basename "$d") ########"
   bash "$SRC/sim/testbed/diag.sh" --memoria --cartella "$d" 2>/dev/null | grep -v '^=== memoria'
   for n in nodo0000 nodo0003; do
@@ -86,7 +94,7 @@ for d in "$OUT"/app_*; do
   done
 done
 echo "=== 6. operazioni chieste da Latens a Veilid (al minuto per nodo, mediana e massimo) ==="
-for d in "$OUT"/app_*; do
+for d in "$OUT"/*_[0-9]*/; do d=${d%/}
   echo "######## $(basename "$d") ########"
   python3 - "$d" <<'PY'
 import glob, os, re, statistics as st, sys
