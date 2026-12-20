@@ -135,6 +135,7 @@ impl App {
         let control = self.control.get().cloned().context("rete non pronta")?;
         let h = Hash::from_bytes(p.blob);
         let opts = FetchOptions {
+                direct: Vec::new(),
             max_sources: 1,
             max_rounds: 2,
             max_size: Some(lists::MAX_LIST_BYTES as u64),

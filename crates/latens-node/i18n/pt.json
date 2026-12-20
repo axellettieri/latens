@@ -517,5 +517,7 @@
  "help.cmd.search": "Procura no catálogo local da pasta de dados (mantido atualizado por um nó completo, `latens app`) os ficheiros que contêm todas as palavras indicadas",
  "help.cmd.share": "Compartilha um arquivo, anuncia-o no catálogo e atende às solicitações até Ctrl+C",
  "help.cmd.share-private": "Compartilha um arquivo em privado: imprime o código a repassar, não o anuncia, serve-o até Ctrl+C",
- "help.cmd.simulate": "Simulação com muitos nós em um processo: relays reais em 127.0.0.1, rede de mensagens em memória com atrasos, caos no meio do teste (fornecedores e relays desligados)"
+ "help.cmd.simulate": "Simulação com muitos nós em um processo: relays reais em 127.0.0.1, rede de mensagens em memória com atrasos, caos no meio do teste (fornecedores e relays desligados)",
+ "cli.inbox.write_failed": "caixa postal não atualizada: {0}",
+ "cli.session.richiesta_diretta": "pedido enviado diretamente a {0} fontes do catálogo ({1} aceitaram-no); à espera de fornecedores..."
 }

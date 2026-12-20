@@ -20,6 +20,7 @@ pub mod foreground;
 #[cfg(test)]
 mod fuzz_decoders;
 pub mod heads;
+pub mod inbox;
 pub mod i18n;
 pub mod lists;
 pub mod load;

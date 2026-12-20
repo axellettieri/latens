@@ -517,5 +517,7 @@
  "help.cmd.search": "Sucht im lokalen Katalog des Datenordners (von einem vollständigen Knoten, `latens app`, aktuell gehalten) nach Dateien, die alle angegebenen Wörter enthalten",
  "help.cmd.share": "Gibt eine Datei frei, kündigt sie im Katalog an und beantwortet Anfragen bis Strg+C",
  "help.cmd.share-private": "Gibt eine Datei privat frei: gibt den weiterzugebenden Code aus, kündigt sie nicht an, stellt sie bis Strg+C bereit",
- "help.cmd.simulate": "Simulation mit vielen Knoten in einem Prozess: echte Relays auf 127.0.0.1, Nachrichtennetz im Speicher mit Verzögerungen, Chaos zur Halbzeit (Anbieter und Relays abgeschaltet)"
+ "help.cmd.simulate": "Simulation mit vielen Knoten in einem Prozess: echte Relays auf 127.0.0.1, Nachrichtennetz im Speicher mit Verzögerungen, Chaos zur Halbzeit (Anbieter und Relays abgeschaltet)",
+ "cli.inbox.write_failed": "Postfach nicht aktualisiert: {0}",
+ "cli.session.richiesta_diretta": "Anfrage direkt an {0} Quellen aus dem Katalog gesendet ({1} haben sie angenommen); warte auf Anbieter..."
 }

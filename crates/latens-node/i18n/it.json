@@ -517,5 +517,7 @@
  "help.cmd.search": "Cerca nel catalogo locale della cartella dati (lo tiene aggiornato un nodo completo, `latens app`) i file che contengono tutte le parole indicate",
  "help.cmd.share": "Condivide un file, lo annuncia nel catalogo e serve le richieste finché non si preme Ctrl+C",
  "help.cmd.share-private": "Condivide un file in privato: stampa il codice da passare, non lo annuncia, lo serve fino a Ctrl+C",
- "help.cmd.simulate": "Simulazione con molti nodi in un processo: relay veri su 127.0.0.1, rete dei messaggi in memoria con ritardi, caos a metà prova (fornitori e relay spenti)"
+ "help.cmd.simulate": "Simulazione con molti nodi in un processo: relay veri su 127.0.0.1, rete dei messaggi in memoria con ritardi, caos a metà prova (fornitori e relay spenti)",
+ "cli.inbox.write_failed": "casella postale non aggiornata: {0}",
+ "cli.session.richiesta_diretta": "richiesta inviata direttamente a {0} fonti del catalogo ({1} l'hanno presa in carico); attendo fornitori..."
 }

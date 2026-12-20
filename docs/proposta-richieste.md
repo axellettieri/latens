@@ -1,6 +1,8 @@
 # Proposta: richieste che arrivano solo a chi ha il file
 
-Stato: **proposta da decidere**. Nessuna riga di codice è stata scritta.
+Stato: **approvata il 20/12/2026** (B subito; A rinviato a quando la 0.2.x non sarà più in rete).
+B è implementata nella fase 12: `crates/latens-node/src/inbox.rs`, campo `ext` 2 della testa,
+primo giro diretto in `session::fetch` (fino a 5 fonti, 15 s di attesa poi la tabella).
 
 ## 1. Il problema, misurato
 

@@ -289,7 +289,11 @@ impl App {
             feed.snapshot,
             now,
             online,
-            self.list_pointers_ext(),
+            {
+                let mut ext = self.list_pointers_ext();
+                ext.push((heads::HEAD_EXT_INBOX, self.inbox.public().to_vec()));
+                ext
+            },
         );
         let res = heads::publish_head(&control, &head, feed.head_slot, now).await;
         {
@@ -395,6 +399,19 @@ impl App {
         {
             let me = self.clone();
             tokio::spawn(async move { me.fetch_lists(pointers).await });
+        }
+        {
+            let mut boxes = self.inboxes.lock().unwrap();
+            for h in &all {
+                match heads::inbox_in(&h.ext) {
+                    Some(k) => {
+                        boxes.insert(h.publisher, k);
+                    }
+                    None => {
+                        boxes.remove(&h.publisher);
+                    }
+                }
+            }
         }
         let me = self.identity.public();
         let own_missing = failed == 0 && !all.iter().any(|h| h.publisher == me);
@@ -543,6 +560,7 @@ impl App {
         }
         let control = self.control.get().cloned().context("rete non pronta")?;
         let opts = FetchOptions {
+                direct: Vec::new(),
             max_sources: 1,
             max_rounds: 2,
             max_size: Some(MAX_BLOCK_BYTES as u64),

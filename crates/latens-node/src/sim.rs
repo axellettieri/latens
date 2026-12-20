@@ -266,6 +266,7 @@ pub async fn simulate(cfg: SimConfig) -> Result<()> {
             let start = Instant::now();
             let store = MemStore::new();
             let opts = FetchOptions {
+                direct: Vec::new(),
                 max_sources: 3,
                 max_rounds: 3,
                 max_size: None,
@@ -324,6 +325,7 @@ pub async fn simulate(cfg: SimConfig) -> Result<()> {
                 let (control, book, rep) = (control.clone(), book.clone(), rep.clone());
                 checks.spawn(async move {
                     let opts = FetchOptions {
+                direct: Vec::new(),
                         max_sources: 3,
                         max_rounds: 1,
                         max_size: None,

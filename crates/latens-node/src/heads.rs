@@ -35,6 +35,16 @@ pub const MAX_HEAD_EXT_BYTES: usize = 1024;
 pub const HEAD_GROUPS: u16 = 64;
 /// Caselle per record e record per gruppo: 64 × 8 = 512 pubblicatori per gruppo, 32.768 in tutto.
 pub const HEAD_SLOTS: u16 = 64;
+
+/// Campo `ext` della testa con la chiave pubblica della casella postale (32 byte).
+pub const HEAD_EXT_INBOX: u16 = 2;
+
+/// Chiave della casella postale annunciata in una testa, se c'è.
+pub fn inbox_in(ext: &[(u16, Vec<u8>)]) -> Option<Bytes32> {
+    ext.iter()
+        .find(|(t, v)| *t == HEAD_EXT_INBOX && v.len() == 32)
+        .and_then(|(_, v)| Bytes32::try_from(v.as_slice()).ok())
+}
 pub const HEAD_SHARDS: u16 = 8;
 /// Una testa più vecchia di così non conta più: la sua casella si può riusare.
 pub const HEAD_MAX_AGE_SECS: u64 = 7 * 24 * 3600;

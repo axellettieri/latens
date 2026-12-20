@@ -517,5 +517,7 @@
  "help.cmd.search": "Szuka w lokalnym katalogu folderu danych (aktualizowanym przez pełny węzeł, `latens app`) plików zawierających wszystkie podane słowa",
  "help.cmd.share": "Udostępnia plik, ogłasza go w katalogu i obsługuje żądania do Ctrl+C",
  "help.cmd.share-private": "Udostępnia plik prywatnie: wypisuje kod do przekazania, nie ogłasza go, udostępnia do Ctrl+C",
- "help.cmd.simulate": "Symulacja z wieloma węzłami w jednym procesie: prawdziwe przekaźniki na 127.0.0.1, sieć wiadomości w pamięci z opóźnieniami, chaos w połowie testu (wyłączeni dostawcy i przekaźniki)"
+ "help.cmd.simulate": "Symulacja z wieloma węzłami w jednym procesie: prawdziwe przekaźniki na 127.0.0.1, sieć wiadomości w pamięci z opóźnieniami, chaos w połowie testu (wyłączeni dostawcy i przekaźniki)",
+ "cli.inbox.write_failed": "skrzynka nie została zaktualizowana: {0}",
+ "cli.session.richiesta_diretta": "żądanie wysłane bezpośrednio do {0} źródeł z katalogu (przyjęło je {1}); czekam na dostawców..."
 }

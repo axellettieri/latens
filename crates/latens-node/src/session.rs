@@ -680,7 +680,13 @@ pub struct FetchOptions {
     /// Solo questi intervalli di byte `[inizio, fine)` di un file (campionamento): niente
     /// download intero. `None`: tutto.
     pub ranges: Option<Vec<(u64, u64)>>,
+    /// Percorsi delle caselle postali delle fonti note dal catalogo: il primo giro manda la
+    /// richiesta direttamente a loro; se nessuno risponde si passa alla tabella del gruppo.
+    pub direct: Vec<Vec<u8>>,
 }
+
+/// Attesa di una risposta dalle fonti contattate direttamente, prima di usare la tabella.
+pub const DIRECT_WAIT: Duration = Duration::from_secs(15);
 
 /// Dimensione massima di un file offerto, se chi scarica non ne indica una: 1 TiB
 /// (al massimo 262.144 pezzi da 4 MiB in coda).
@@ -759,20 +765,40 @@ pub async fn fetch(
             created: now(),
         };
         let t_pub = Instant::now();
-        let slot = control
-            .publish_request(&file_hash, seal(&keys.seal_key, &encode(&req), random24()))
-            .await?;
-        let round_timeout = offer_timeout(round);
-        println!(
-            "{}",
-            crate::tr!(
-                "cli.session.richiesta_pubblicata_giro_a_s",
-                round,
-                format!("{:.1}", t0.elapsed().as_secs_f64()),
-                format!("{:.1}", t_pub.elapsed().as_secs_f64()),
-                slot.map(|s| s.to_string()).unwrap_or_else(|| "-".into())
-            )
-        );
+        let sealed = seal(&keys.seal_key, &encode(&req), random24());
+        // Primo giro: direttamente alle fonti note, se ce ne sono e almeno una accetta.
+        let direct_accepted = if round == 1 && !opts.direct.is_empty() {
+            let bucket = latens::proto::request_bucket(&file_hash);
+            let mut sends = JoinSet::new();
+            for route in opts.direct.iter().cloned() {
+                let (c, s) = (control.clone(), sealed.clone());
+                sends.spawn(async move { crate::inbox::send(&c, &route, bucket, s).await });
+            }
+            let mut ok = 0usize;
+            while let Some(r) = sends.join_next().await {
+                ok += r.unwrap_or(false) as usize;
+            }
+            println!("{}", crate::tr!("cli.session.richiesta_diretta", opts.direct.len(), ok));
+            ok
+        } else {
+            0
+        };
+        let (slot, round_timeout) = if direct_accepted > 0 {
+            (None, DIRECT_WAIT)
+        } else {
+            let slot = control.publish_request(&file_hash, sealed).await?;
+            println!(
+                "{}",
+                crate::tr!(
+                    "cli.session.richiesta_pubblicata_giro_a_s",
+                    round,
+                    format!("{:.1}", t0.elapsed().as_secs_f64()),
+                    format!("{:.1}", t_pub.elapsed().as_secs_f64()),
+                    slot.map(|s| s.to_string()).unwrap_or_else(|| "-".into())
+                )
+            );
+            (slot, offer_timeout(round))
+        };
 
         let mut pending: HashMap<OfferId, Pending> = HashMap::new();
         // Per ogni fornitore attivo: dove segnalare il cambio di relay annunciato da B.

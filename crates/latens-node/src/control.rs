@@ -146,6 +146,33 @@ impl Control {
         }
     }
 
+    /// Legge una casella del record di un altro, conoscendone solo la chiave pubblica del
+    /// proprietario (sola lettura). `None` se il record o la casella non esistono.
+    pub async fn read_by_owner(
+        &self,
+        owner_public: &Bytes32,
+        slots: u16,
+        idx: u16,
+    ) -> Result<Option<Vec<u8>>> {
+        match self {
+            Control::Mem(c) => {
+                c.delay().await;
+                Ok(c.read_by_owner(owner_public, idx))
+            }
+            Control::Veilid(c) => c.read_by_owner(owner_public, slots, idx).await,
+        }
+    }
+
+    /// Consegna una richiesta arrivata alla casella postale come se fosse stata letta dalla
+    /// tabella del suo gruppo: la ricevono i fornitori di quel gruppo, che tengono solo ciò
+    /// che sanno decifrare.
+    pub fn inject_request(&self, bucket: u8, sealed: Vec<u8>) -> bool {
+        match self {
+            Control::Mem(c) => c.inject(bucket, sealed),
+            Control::Veilid(c) => c.inject_request(bucket, sealed),
+        }
+    }
+
     /// Comando di diagnostica di Veilid (`entries`, `nodeinfo`, `route list`...), per la
     /// scheda di diagnostica e per i server senza interfaccia.
     pub async fn debug(&self, cmd: &str) -> Result<String> {
@@ -197,6 +224,8 @@ struct MemState {
     tables: HashMap<Bytes32, Vec<Vec<u8>>>,
     watchers: HashMap<Bytes32, Vec<mpsc::Sender<Vec<u8>>>>,
     shared: HashMap<Bytes32, Vec<Option<Vec<u8>>>>,
+    /// Chiave pubblica del proprietario -> seme, per leggere un record conoscendo solo la prima.
+    by_public: HashMap<Bytes32, Bytes32>,
 }
 
 impl MemControl {
@@ -262,6 +291,10 @@ impl MemControl {
 
     fn write_slot(&self, owner_seed: &Bytes32, slots: u16, idx: u16, data: Vec<u8>) {
         let mut st = self.inner.lock().unwrap();
+        let public = ed25519_dalek::SigningKey::from_bytes(owner_seed)
+            .verifying_key()
+            .to_bytes();
+        st.by_public.insert(public, *owner_seed);
         let rec = st
             .shared
             .entry(*owner_seed)
@@ -269,6 +302,29 @@ impl MemControl {
         if let Some(slot) = rec.get_mut(idx as usize) {
             *slot = Some(data);
         }
+    }
+
+    /// Richieste scritte nella tabella di un file (prove).
+    pub fn table_len(&self, file_hash: &Bytes32) -> usize {
+        self.inner.lock().unwrap().tables.get(file_hash).map_or(0, |t| t.len())
+    }
+
+    fn read_by_owner(&self, owner_public: &Bytes32, idx: u16) -> Option<Vec<u8>> {
+        let st = self.inner.lock().unwrap();
+        let seed = st.by_public.get(owner_public)?;
+        st.shared.get(seed)?.get(idx as usize)?.clone()
+    }
+
+    fn inject(&self, bucket: u8, sealed: Vec<u8>) -> bool {
+        let mut st = self.inner.lock().unwrap();
+        let mut any = false;
+        for (fh, ws) in st.watchers.iter_mut() {
+            if latens::proto::request_bucket(fh) == bucket {
+                ws.retain(|w| w.try_send(sealed.clone()).is_ok());
+                any |= !ws.is_empty();
+            }
+        }
+        any
     }
 
     fn watch(&self, file_hash: &Bytes32) -> mpsc::Receiver<Vec<u8>> {
@@ -526,6 +582,8 @@ struct VeilidState {
     /// Tabelle delle richieste osservate -> chi serve file di quel gruppo. Un solo
     /// osservatore per tabella, che si ferma quando nessuno la usa più.
     request_subs: HashMap<String, Vec<mpsc::Sender<Vec<u8>>>>,
+    /// Gruppo delle richieste -> tabella osservata (per le richieste dalla casella postale).
+    bucket_ids: HashMap<u8, String>,
     traffic: VeilidTraffic,
 }
 
@@ -1103,12 +1161,63 @@ impl VeilidControl {
         Ok(())
     }
 
+    fn inject_request(&self, bucket: u8, sealed: Vec<u8>) -> bool {
+        let mut st = self.state.lock().unwrap();
+        let Some(id) = st.bucket_ids.get(&bucket).cloned() else {
+            return false;
+        };
+        match st.request_subs.get_mut(&id) {
+            Some(subs) => {
+                subs.retain(|s| !s.is_closed());
+                for s in subs.iter() {
+                    let _ = s.try_send(sealed.clone());
+                }
+                !subs.is_empty()
+            }
+            None => false,
+        }
+    }
+
+    async fn read_by_owner(
+        &self,
+        owner_public: &Bytes32,
+        slots: u16,
+        idx: u16,
+    ) -> Result<Option<Vec<u8>>> {
+        let schema = DHTSchema::dflt(slots).map_err(|e| anyhow!("{e}"))?;
+        let key = self
+            .api
+            .get_dht_record_key(
+                schema,
+                PublicKey::new(CRYPTO_KIND_VLD0, BarePublicKey::new(owner_public)),
+                None,
+            )
+            .await
+            .map_err(|e| anyhow!(crate::tr!("cli.control.chiave_record", e)))?;
+        ops::add("dht_open", 0);
+        match self.rc.open_dht_record(key.clone(), None, None).await {
+            Ok(_) => {}
+            Err(VeilidAPIError::KeyNotFound { .. }) => return Ok(None),
+            Err(e) => bail!("{}", crate::tr!("cli.control.apertura_record", e)),
+        }
+        ops::add("dht_get_net", 0);
+        let v = self
+            .rc
+            .get_dht_value(key.clone(), idx as u32, true)
+            .await
+            .map_err(|e| anyhow!("{e}"))?;
+        let _ = self.rc.close_dht_record(key).await;
+        Ok(v.map(|v| v.data().to_vec()))
+    }
+
     async fn watch_requests(&self, file_hash: &Bytes32) -> Result<mpsc::Receiver<Vec<u8>>> {
         let key = self.open_table(file_hash).await?;
         let id = format!("{:?}", key.opaque());
         let (out_tx, out_rx) = mpsc::channel(64);
         let first = {
             let mut st = self.state.lock().unwrap();
+            st.bucket_ids
+                .insert(latens::proto::request_bucket(file_hash), id.clone());
             let subs = st.request_subs.entry(id.clone()).or_default();
             subs.push(out_tx);
             subs.len() == 1

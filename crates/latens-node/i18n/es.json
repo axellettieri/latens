@@ -517,5 +517,7 @@
  "help.cmd.search": "Busca en el catálogo local de la carpeta de datos (lo mantiene actualizado un nodo completo, `latens app`) los archivos que contienen todas las palabras indicadas",
  "help.cmd.share": "Comparte un archivo, lo anuncia en el catálogo y atiende las solicitudes hasta pulsar Ctrl+C",
  "help.cmd.share-private": "Comparte un archivo en privado: imprime el código a entregar, no lo anuncia, lo sirve hasta Ctrl+C",
- "help.cmd.simulate": "Simulación con muchos nodos en un proceso: relays reales en 127.0.0.1, red de mensajes en memoria con retardos, caos a mitad de la prueba (proveedores y relays apagados)"
+ "help.cmd.simulate": "Simulación con muchos nodos en un proceso: relays reales en 127.0.0.1, red de mensajes en memoria con retardos, caos a mitad de la prueba (proveedores y relays apagados)",
+ "cli.inbox.write_failed": "buzón no actualizado: {0}",
+ "cli.session.richiesta_diretta": "solicitud enviada directamente a {0} fuentes del catálogo ({1} la aceptaron); esperando proveedores..."
 }

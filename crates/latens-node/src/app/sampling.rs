@@ -78,6 +78,7 @@ impl App {
         let mem = MemStore::new();
         let h = Hash::from_bytes(hash);
         let opts = FetchOptions {
+                direct: Vec::new(),
             max_sources: 1,
             max_rounds: 1,
             max_size: Some(size),

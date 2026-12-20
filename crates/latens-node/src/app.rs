@@ -226,6 +226,15 @@ pub struct Download {
     task: Option<AbortHandle>,
 }
 
+/// Fonti del catalogo a cui mandare direttamente la richiesta di un download.
+const DIRECT_SOURCES: usize = 5;
+
+fn random_key() -> [u8; 32] {
+    let mut k = [0u8; 32];
+    getrandom::fill(&mut k).expect("generatore casuale del sistema");
+    k
+}
+
 #[derive(Serialize)]
 pub struct DownloadView {
     pub hash: String,
@@ -330,6 +339,10 @@ pub struct App {
     pub control: OnceCell<Control>,
     pub net_status: Mutex<String>,
     identity: Arc<Identity>,
+    /// Casella postale: chi scarica dal catalogo ci manda le richieste direttamente.
+    inbox: Arc<crate::inbox::Inbox>,
+    /// Pubblicatore -> chiave della sua casella postale (dalle teste lette).
+    inboxes: Mutex<HashMap<Bytes32, Bytes32>>,
     pub shares: Mutex<BTreeMap<PathBuf, ShareInfo>>,
     pub folders: Mutex<BTreeMap<PathBuf, FolderInfo>>,
     pub private: Mutex<Vec<PrivateShare>>,
@@ -388,6 +401,7 @@ impl App {
         let identity = Arc::new(
             tokio::task::spawn_blocking(move || Identity::load_or_create(&data_dir2)).await??,
         );
+        let inbox = Arc::new(crate::inbox::Inbox::load_or_create(&data_dir)?);
         let relays = RelayBook::new(config.relays.clone());
         let data_dir_for_private = data_dir.clone();
         let wallet = Wallet::load(&data_dir);
@@ -406,6 +420,8 @@ impl App {
             control: OnceCell::new(),
             net_status: Mutex::new(crate::tr!("cli.app.connecting")),
             identity,
+            inbox,
+            inboxes: Mutex::new(HashMap::new()),
             shares: Mutex::new(BTreeMap::new()),
             folders: Mutex::new(BTreeMap::new()),
             private: Mutex::new(content::load_private(&data_dir_for_private)),
@@ -511,6 +527,7 @@ impl App {
                 let control = Control::Veilid(c);
                 self.relays
                     .spawn_refresh(control.clone(), DIRECTORY_REFRESH_EVERY);
+                tokio::spawn(self.inbox.clone().run(control.clone()));
                 let _ = self.control.set(control);
                 // Appena connessi: ritira le voci rimaste da un avvio precedente che non
                 // corrispondono più a file condivisi (attende la prima scansione).
@@ -1534,6 +1551,47 @@ impl App {
         reveal_in_file_manager(&path)
     }
 
+    /// Percorsi delle caselle postali di (al massimo [`DIRECT_SOURCES`]) pubblicatori vivi
+    /// di un contenuto, in ordine casuale.
+    async fn direct_routes(&self, control: &Control, hash: &Bytes32) -> Vec<Vec<u8>> {
+        let mut boxes: Vec<Bytes32> = {
+            let publishers = self
+                .catalog_db
+                .lock()
+                .unwrap()
+                .publishers_of(hash, now_secs())
+                .unwrap_or_default();
+            let known = self.inboxes.lock().unwrap();
+            let me = self.identity.public();
+            publishers
+                .iter()
+                .filter(|p| **p != me)
+                .filter_map(|p| known.get(p).copied())
+                .collect()
+        };
+        // Ordine casuale: il carico si divide fra le fonti.
+        let k = random_key();
+        boxes.sort_by_key(|b| *blake3::keyed_hash(&k, b).as_bytes());
+        boxes.truncate(DIRECT_SOURCES);
+        let mut lookups = tokio::task::JoinSet::new();
+        for b in boxes {
+            let c = control.clone();
+            lookups.spawn(async move {
+                tokio::time::timeout(Duration::from_secs(20), crate::inbox::lookup(&c, &b))
+                    .await
+                    .ok()
+                    .flatten()
+            });
+        }
+        let mut out = Vec::new();
+        while let Some(r) = lookups.join_next().await {
+            if let Ok(Some(route)) = r {
+                out.push(route);
+            }
+        }
+        out
+    }
+
     async fn run_download(self: Arc<Self>, hash: Hash, name: String, kind: DlKind) {
         // Aspetta che la rete dei messaggi sia pronta.
         let control = loop {
@@ -1555,7 +1613,14 @@ impl App {
         }
         let relays = self.relays.clone();
         let progress = self.set_state(hash, DlState::Cerca, None);
+        // Fonti note dal catalogo con una casella postale: la richiesta va prima a loro.
+        let direct = if matches!(kind, DlKind::Private(_)) {
+            Vec::new()
+        } else {
+            self.direct_routes(&control, hash.as_bytes()).await
+        };
         let opts = FetchOptions {
+                direct,
             max_sources,
             max_rounds: 5,
             max_size: None,
