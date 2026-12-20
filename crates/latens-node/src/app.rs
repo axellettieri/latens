@@ -1561,6 +1561,7 @@ impl App {
                 .unwrap()
                 .publishers_of(hash, now_secs())
                 .unwrap_or_default();
+            crate::control::count("direct_publishers", publishers.len());
             let known = self.inboxes.lock().unwrap();
             let me = self.identity.public();
             publishers
@@ -1570,6 +1571,7 @@ impl App {
                 .collect()
         };
         // Ordine casuale: il carico si divide fra le fonti.
+        crate::control::count("direct_with_inbox", boxes.len());
         let k = random_key();
         boxes.sort_by_key(|b| *blake3::keyed_hash(&k, b).as_bytes());
         boxes.truncate(DIRECT_SOURCES);
@@ -1589,6 +1591,7 @@ impl App {
                 out.push(route);
             }
         }
+        crate::control::count("direct_routes", out.len());
         out
     }
 

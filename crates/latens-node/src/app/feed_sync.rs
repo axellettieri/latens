@@ -551,7 +551,7 @@ impl App {
     }
 
     /// Scarica (via relay, come una release) un blocco e lo controlla.
-    async fn get_block(&self, hash: Bytes32) -> Result<Block> {
+    async fn get_block(&self, hash: Bytes32, direct: Vec<Vec<u8>>) -> Result<Block> {
         let h = Hash::from_bytes(hash);
         if let Ok(bytes) = self.store.blobs().get_bytes(h).await {
             if let Ok(b) = Block::decode_checked(&bytes) {
@@ -560,7 +560,7 @@ impl App {
         }
         let control = self.control.get().cloned().context("rete non pronta")?;
         let opts = FetchOptions {
-                direct: Vec::new(),
+            direct,
             max_sources: 1,
             max_rounds: 2,
             max_size: Some(MAX_BLOCK_BYTES as u64),
@@ -597,10 +597,17 @@ impl App {
             .head(&head.publisher)?
             .map(|(s, _)| s)
             .unwrap_or(0);
+        // I blocchi li ha di sicuro l'autore: la richiesta va prima alla sua casella postale.
+        let direct = match (heads::inbox_in(&head.ext), self.control.get()) {
+            (Some(k), Some(c)) => crate::inbox::lookup(c, &k).await.into_iter().collect(),
+            _ => Vec::new(),
+        };
+        crate::control::count("direct_feed_routes", direct.len());
         let me = self.clone();
         let chain = collect_chain(head, local, move |h| {
             let me = me.clone();
-            async move { me.get_block(h).await }
+            let direct = direct.clone();
+            async move { me.get_block(h, direct).await }
         })
         .await?;
         let now = now_secs();

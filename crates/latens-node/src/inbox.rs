@@ -165,7 +165,9 @@ fn handle(control: &Control, msg: &[u8], rate: &Mutex<(Instant, u32)>) -> InboxR
         }
         r.1 += 1;
     }
-    if control.inject_request(bucket, sealed) {
+    let delivered = control.inject_request(bucket, sealed);
+    crate::control::count(if delivered { "inbox_in_ok" } else { "inbox_in_unknown" }, 0);
+    if delivered {
         InboxReply::Accepted
     } else {
         InboxReply::Unknown
@@ -174,10 +176,17 @@ fn handle(control: &Control, msg: &[u8], rate: &Mutex<(Instant, u32)>) -> InboxR
 
 /// Percorso attuale della casella di un pubblicatore, se la voce è recente.
 pub async fn lookup(control: &Control, inbox_public: &Bytes32) -> Option<Vec<u8>> {
-    let raw = control
-        .read_by_owner(inbox_public, INBOX_SLOTS, 0)
-        .await
-        .ok()??;
+    let raw = match control.read_by_owner(inbox_public, INBOX_SLOTS, 0).await {
+        Ok(Some(r)) => r,
+        Ok(None) => {
+            crate::control::count("inbox_lookup_missing", 0);
+            return None;
+        }
+        Err(_) => {
+            crate::control::count("inbox_lookup_error", 0);
+            return None;
+        }
+    };
     let e: Entry = decode(&raw)?;
     let t = now();
     if e.version != INBOX_VERSION
@@ -185,6 +194,7 @@ pub async fn lookup(control: &Control, inbox_public: &Bytes32) -> Option<Vec<u8>
         || e.time > t + crate::relays::MAX_CLOCK_SKEW_SECS
         || e.route.is_empty()
     {
+        crate::control::count("inbox_lookup_stale", 0);
         return None;
     }
     Some(e.route)
@@ -193,8 +203,10 @@ pub async fn lookup(control: &Control, inbox_public: &Bytes32) -> Option<Vec<u8>
 /// Manda una richiesta a una casella; `true` se il fornitore l'ha presa in carico.
 pub async fn send(control: &Control, route: &[u8], bucket: u8, sealed: Vec<u8>) -> bool {
     let msg = encode(&InboxMsg::Request { bucket, sealed });
-    match control.call(route, msg).await {
+    let ok = match control.call(route, msg).await {
         Ok(raw) => decode::<InboxReply>(&raw) == Some(InboxReply::Accepted),
         Err(_) => false,
-    }
+    };
+    crate::control::count(if ok { "inbox_send_ok" } else { "inbox_send_fail" }, 0);
+    ok
 }

@@ -445,6 +445,11 @@ mod ops {
     }
 }
 
+/// Conta un evento di diagnostica (nelle righe "latens ops"), con una quantità.
+pub fn count(name: &str, amount: usize) {
+    ops::add(name, amount);
+}
+
 /// Esegue `f` attribuendo allo scopo `tag` le operazioni Veilid che fa (diagnostica).
 pub async fn tagged<F: std::future::Future>(tag: &'static str, f: F) -> F::Output {
     ops::PURPOSE.scope(tag, f).await
