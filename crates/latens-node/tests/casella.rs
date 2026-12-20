@@ -38,6 +38,7 @@ async fn download_con_richiesta_diretta_alla_casella() {
         hash,
         size,
         slots: UploadSlots::new(4),
+        answer: None,
     });
     let serve = tokio::spawn(p.serve());
 

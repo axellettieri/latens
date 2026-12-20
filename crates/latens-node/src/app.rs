@@ -348,6 +348,8 @@ pub struct App {
     pub private: Mutex<Vec<PrivateShare>>,
     /// Contenuti che stiamo servendo: i compiti da fermare se smettiamo.
     provided: Mutex<HashMap<Hash, Provided>>,
+    /// Probabilità di risposta per i blocchi dei registri copiati da altri (milionesimi).
+    copy_answer: Arc<std::sync::atomic::AtomicU32>,
     pub downloads: Mutex<Vec<Download>>,
     pub reach: Mutex<Option<Reachability>>,
     pub relay: Mutex<RelayState>,
@@ -426,6 +428,9 @@ impl App {
             folders: Mutex::new(BTreeMap::new()),
             private: Mutex::new(content::load_private(&data_dir_for_private)),
             provided: Mutex::new(HashMap::new()),
+            copy_answer: Arc::new(std::sync::atomic::AtomicU32::new(
+                crate::session::ANSWER_ALWAYS,
+            )),
             downloads: Mutex::new(Vec::new()),
             reach: Mutex::new(None),
             relay: Mutex::new(RelayState {
@@ -1381,6 +1386,19 @@ impl App {
         kind: ContentKind,
         announce: bool,
     ) {
+        self.provide_with(hash, size, name, kind, announce, None)
+    }
+
+    /// Come `provide`, con la probabilità di risposta alle richieste (`None` = sempre).
+    pub(crate) fn provide_with(
+        self: &Arc<Self>,
+        hash: Hash,
+        size: u64,
+        name: String,
+        kind: ContentKind,
+        announce: bool,
+        answer: Option<Arc<std::sync::atomic::AtomicU32>>,
+    ) {
         // Contenuto vietato da una lista attiva: non si serve né si annuncia (si ricorda,
         // per riprenderlo se la lista viene spenta).
         if let Some(why) = self.blocked_reason(hash.as_bytes()) {
@@ -1400,6 +1418,7 @@ impl App {
         let serve_slot: Arc<Mutex<Option<AbortHandle>>> = Arc::default();
         let slot = serve_slot.clone();
         let task = tokio::spawn(async move {
+            let answer = answer;
             // L'hash si calcola subito; l'annuncio parte quando la rete dei messaggi è pronta.
             let control = loop {
                 if let Some(c) = me.control.get() {
@@ -1416,6 +1435,7 @@ impl App {
                 hash,
                 size,
                 slots: me.slots.clone(),
+                answer: answer.clone(),
             });
             let serve = tokio::spawn(provider.serve());
             *slot.lock().unwrap() = Some(serve.abort_handle());

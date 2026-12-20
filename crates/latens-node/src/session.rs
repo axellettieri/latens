@@ -108,7 +108,14 @@ pub struct Provider {
     pub size: u64,
     /// Posti in upload del nodo, condivisi da tutti i contenuti serviti.
     pub slots: Arc<UploadSlots>,
+    /// Probabilità di rispondere a una richiesta, in milionesimi (None = sempre). Per i
+    /// contenuti che hanno quasi tutti (i blocchi dei registri copiati) rispondono in pochi:
+    /// altrimenti ogni richiesta riceverebbe un'offerta da ogni nodo della rete.
+    pub answer: Option<Arc<std::sync::atomic::AtomicU32>>,
 }
+
+/// Milionesimi: risposta certa.
+pub const ANSWER_ALWAYS: u32 = 1_000_000;
 
 impl Provider {
     /// Ascolta le richieste per il file e serve ciascuna in parallelo. Non termina da sola.
@@ -130,6 +137,15 @@ impl Provider {
                 || req.created > now() + crate::relays::MAX_CLOCK_SKEW_SECS
             {
                 continue;
+            }
+            if let Some(p) = &self.answer {
+                let ppm = p.load(std::sync::atomic::Ordering::Relaxed);
+                if ppm < ANSWER_ALWAYS
+                    && u32::from_le_bytes(random32()[..4].try_into().unwrap()) % ANSWER_ALWAYS >= ppm
+                {
+                    crate::control::count("answer_skipped", 0);
+                    continue;
+                }
             }
             let me = self.clone();
             let allowed = allowed.clone();
