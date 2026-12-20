@@ -507,6 +507,8 @@ def run(args):
                     if n.alive() and rng.random() < p:
                         hits = n.api("/search?q=" + rng.choice(WORDS))
                         hits = (hits or {}).get("hits", []) if isinstance(hits, dict) else (hits or [])
+                        if not hits:
+                            events.write(f"{now - t0:.0f},{n.i},ricerca_vuota,\n")
                         if hits:
                             h = rng.choice(hits)
                             n.api("/downloads", "POST", {"hash": h["hash"], "name": h["name"], "kind": h.get("kind", "file")})
@@ -528,6 +530,16 @@ def run(args):
                 events.flush()
             time.sleep(args.tick)
     finally:
+        # Esito dei download, prima di fermare i nodi.
+        if args.mode == "app":
+            states = {}
+            for n in nodes[args.bootstraps:]:
+                if n.alive():
+                    for d in (n.api("/downloads") or []):
+                        st = str(d.get("state", "?"))
+                        states[st] = states.get(st, 0) + 1
+            meta["download"] = states
+            print("download per stato:", states)
         print("fermo i nodi")
         for n in nodes:
             n.stop(timeout=5)
@@ -564,6 +576,12 @@ def summarize(root):
         d["r"].append(r)
         d["rss"].append(rss)
     out = {"per_ruolo": {}, "nodi": len(by)}
+    try:
+        out["download"] = json.load(open(os.path.join(root, "meta.json"))).get("download", {})
+        ev = [l.split(",")[2] for l in open(os.path.join(root, "eventi.csv")).read().splitlines()[1:]]
+        out["ricerche"] = {"con_risultati": ev.count("download"), "vuote": ev.count("ricerca_vuota")}
+    except (OSError, ValueError, IndexError):
+        pass
     roles = {}
     for i, d in by.items():
         if len(d["t"]) < 2 or d["t"][-1] - d["t"][0] < 600:

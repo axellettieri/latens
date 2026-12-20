@@ -94,7 +94,10 @@ for d in sorted(glob.glob(os.path.join(root, "*_[0-9]*")) + glob.glob(os.path.jo
     else: print(f"        RAM max {rss:.0f} MB, nodi spenti {off}")
     s = os.path.join(d, "riassunto.json")
     if os.path.exists(s):
-        for role, v in json.load(open(s)).get("per_ruolo", {}).items():
+        rj = json.load(open(s))
+        if rj.get("download") or rj.get("ricerche"):
+            print(f"        ricerche: {rj.get('ricerche')}  download a fine prova: {rj.get('download')}")
+        for role, v in rj.get("per_ruolo", {}).items():
             print(f"        {role}: {v['nodi']} nodi, mediana {v['mb_giorno_mediana']:.0f} MB/giorno (p95 {v['mb_giorno_p95']:.0f})")
 PY
 echo "=== 5. memoria per ruolo e contenuto di Veilid ==="
