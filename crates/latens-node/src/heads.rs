@@ -197,6 +197,15 @@ pub async fn publish_head(
     hint: Option<(u16, u16)>,
     now: u64,
 ) -> Result<(u16, u16)> {
+    crate::control::tagged("teste", publish_head_inner(control, head, hint, now)).await
+}
+
+async fn publish_head_inner(
+    control: &Control,
+    head: &Head,
+    hint: Option<(u16, u16)>,
+    now: u64,
+) -> Result<(u16, u16)> {
     let keys = group_keys(group_of(&head.publisher));
     let sealed = seal(&keys.seal_key, &encode(head), random24());
     if let Some((shard, idx)) = hint {
@@ -243,6 +252,10 @@ pub async fn publish_head(
 /// Legge le teste valide di un gruppo, una per pubblicatore (la più recente), e conta le
 /// caselle di formato sconosciuto.
 pub async fn read_group(control: &Control, group: u8, now: u64) -> Result<(Vec<Head>, usize)> {
+    crate::control::tagged("teste", read_group_inner(control, group, now)).await
+}
+
+async fn read_group_inner(control: &Control, group: u8, now: u64) -> Result<(Vec<Head>, usize)> {
     let keys = group_keys(group);
     let chain = read_chain(control, &keys.owner_seed, HEAD_SLOTS, HEAD_SHARDS, |d| {
         read_slot(&keys.seal_key, d, now)

@@ -134,6 +134,10 @@ fn read_announce(seal_key: &Bytes32, data: &[u8], t: u64) -> Option<RelayAnnounc
 
 /// Annunci validi presenti nella directory: uno per URL (il più recente).
 pub async fn read_directory(control: &Control) -> Result<Vec<RelayAnnounce>> {
+    crate::control::tagged("relay", read_directory_inner(control)).await
+}
+
+async fn read_directory_inner(control: &Control) -> Result<Vec<RelayAnnounce>> {
     let keys = directory_keys();
     let t = now();
     let chain = read_chain(
@@ -172,6 +176,17 @@ pub async fn read_directory(control: &Control) -> Result<Vec<RelayAnnounce>> {
 /// Pubblica l'annuncio del nostro relay. Casella: la nostra precedente, poi una libera
 /// o scaduta, infine la più vecchia.
 pub async fn announce(
+    control: &Control,
+    identity: &PowIdentity,
+    url: &str,
+    limit_mbit: u32,
+    probe_route: Vec<u8>,
+    issuer_keys: Vec<latens::credits::IssuerKey>,
+) -> Result<()> {
+    crate::control::tagged("relay", announce_inner(control, identity, url, limit_mbit, probe_route, issuer_keys)).await
+}
+
+async fn announce_inner(
     control: &Control,
     identity: &PowIdentity,
     url: &str,

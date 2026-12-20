@@ -74,7 +74,7 @@ impl Control {
                 c.publish(file_hash, sealed);
                 Ok(None)
             }
-            Control::Veilid(c) => c.publish_request(file_hash, sealed).await.map(Some),
+            Control::Veilid(c) => tagged("richieste", c.publish_request(file_hash, sealed)).await.map(Some),
         }
     }
 
@@ -90,7 +90,7 @@ impl Control {
     pub async fn watch_requests(&self, file_hash: &Bytes32) -> Result<mpsc::Receiver<Vec<u8>>> {
         match self {
             Control::Mem(c) => Ok(c.watch(file_hash)),
-            Control::Veilid(c) => c.watch_requests(file_hash).await,
+            Control::Veilid(c) => tagged("richieste", c.watch_requests(file_hash)).await,
         }
     }
 
@@ -366,28 +366,32 @@ pub fn effective_bootstrap_records(network_key: Option<&str>, extra: &[String]) 
 /// Quante operazioni Latens chiede a Veilid, per tipo: (numero, byte di dati). Servono a capire
 /// quanta parte del traffico di Veilid nasce dalle richieste di Latens.
 mod ops {
-    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-    pub const NAMES: [&str; 14] = [
-        "route_new", "route_release", "route_import", "app_call", "app_call_in", "dht_open",
-        "dht_create", "dht_inspect", "dht_get_net", "dht_get_local", "dht_set", "dht_watch",
-        "dht_inspect_watch", "dht_watch_change",
-    ];
-    static COUNT: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
-    static BYTES: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+    tokio::task_local! {
+        pub static PURPOSE: &'static str;
+    }
+    static OPS: Mutex<BTreeMap<String, (u64, u64)>> = Mutex::new(BTreeMap::new());
+    /// Conta un'operazione; con uno scopo attivo (vedi `tagged`) la registra come nome@scopo.
     pub fn add(name: &str, bytes: usize) {
-        if let Some(i) = NAMES.iter().position(|n| *n == name) {
-            COUNT[i].fetch_add(1, Relaxed);
-            BYTES[i].fetch_add(bytes as u64, Relaxed);
-        }
+        let key = match PURPOSE.try_with(|p| *p) {
+            Ok(p) => format!("{name}@{p}"),
+            Err(_) => name.to_string(),
+        };
+        let mut m = OPS.lock().unwrap_or_else(|e| e.into_inner());
+        let e = m.entry(key).or_default();
+        e.0 += 1;
+        e.1 += bytes as u64;
     }
     pub fn snapshot() -> String {
-        NAMES
-            .iter()
-            .enumerate()
-            .map(|(i, n)| format!("{n}={}/{}B", COUNT[i].load(Relaxed), BYTES[i].load(Relaxed)))
-            .collect::<Vec<_>>()
-            .join(" ")
+        let m = OPS.lock().unwrap_or_else(|e| e.into_inner());
+        m.iter().map(|(k, (n, b))| format!("{k}={n}/{b}B")).collect::<Vec<_>>().join(" ")
     }
+}
+
+/// Esegue `f` attribuendo allo scopo `tag` le operazioni Veilid che fa (diagnostica).
+pub async fn tagged<F: std::future::Future>(tag: &'static str, f: F) -> F::Output {
+    ops::PURPOSE.scope(tag, f).await
 }
 
 /// Diagnostica: con LATENS_VEILID_STATS=<secondi> scrive periodicamente su stderr quanto
@@ -748,7 +752,8 @@ impl VeilidControl {
 
         // Diagnostica (solo prove): LATENS_UNSAFE_ROUTING=1 manda le operazioni senza percorsi
         // di sicurezza, per misurare quanto traffico aggiungono. Mai in uso normale.
-        let unsafe_routing = std::env::var("LATENS_UNSAFE_ROUTING").is_ok_and(|v| v == "1");
+        let unsafe_routing = !settings.bootstrap_only
+            && std::env::var("LATENS_UNSAFE_ROUTING").is_ok_and(|v| v == "1");
         let rc = api
             .routing_context()
             .and_then(|rc| {
@@ -1096,7 +1101,7 @@ impl VeilidControl {
         };
         if first {
             let me = self.clone();
-            tokio::spawn(async move { me.watch_bucket(key, id).await });
+            tokio::spawn(tagged("richieste", async move { me.watch_bucket(key, id).await }));
         }
         Ok(out_rx)
     }
@@ -1149,7 +1154,7 @@ impl VeilidControl {
             let mut reads = tokio::task::JoinSet::new();
             for subkey in next.drain(..) {
                 let (rc, key) = (self.rc.clone(), key.clone());
-                ops::add("dht_get_net", 0);
+                ops::add("dht_get_watch", 0);
                 reads.spawn(async move { rc.get_dht_value(key, subkey, true).await });
             }
             while let Some(res) = reads.join_next().await {

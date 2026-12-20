@@ -363,6 +363,10 @@ pub struct SearchHit {
 
 /// Cerca i file che hanno TUTTE le parole della ricerca.
 pub async fn search(control: &Control, query: &str) -> Result<Vec<SearchHit>> {
+    crate::control::tagged("ricerca", search_inner(control, query)).await
+}
+
+async fn search_inner(control: &Control, query: &str) -> Result<Vec<SearchHit>> {
     let tokens = normalize_keywords(query);
     if tokens.is_empty() {
         return Ok(Vec::new());
