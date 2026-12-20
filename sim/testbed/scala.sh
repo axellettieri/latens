@@ -122,7 +122,7 @@ for f in glob.glob(os.path.join(sys.argv[1], "nodo*", "nodo.log")):
         continue
     def parse(l):
         t = int(re.match(r"latens ops t=(\d+)", l).group(1))
-        return t, {m[0]: (int(m[1]), int(m[2])) for m in re.findall(r"(\w+)=(\d+)/(\d+)B", l)}
+        return t, {m[0]: (int(m[1]), int(m[2])) for m in re.findall(r"([\w@]+)=(\d+)/(\d+)B", l)}
     (t0, a), (t1, b) = parse(lines[1]), parse(lines[-1])
     mins = (t1 - t0) / 60
     if mins <= 0:
