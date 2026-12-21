@@ -485,7 +485,12 @@ impl App {
             let (me, limit) = (self.clone(), limit.clone());
             jobs.spawn(async move {
                 let _p = limit.acquire().await;
-                let r = me.copy_feed(&h).await;
+                // Un registro che non arriva non tiene occupato un posto per tutto il giro: allo
+                // scadere conta come fallito e va in attesa come gli altri.
+                let r = match tokio::time::timeout(FEED_COPY_TIMEOUT, me.copy_feed(&h)).await {
+                    Ok(r) => r,
+                    Err(_) => Err(anyhow::anyhow!("timeout")),
+                };
                 backoff_note(&h.publisher, r.is_ok(), now_secs());
                 match r {
                     Ok(_) => Ok(()),
@@ -833,6 +838,10 @@ const PUBLISHER_EXPIRY_SECS: u64 = 30 * 24 * 3600;
 
 /// Tempo massimo di un giro di copia dei registri.
 const SYNC_BUDGET: Duration = Duration::from_secs(8 * 60);
+
+/// Tempo massimo per copiare un registro in un giro (un blocco costa al più due giri di
+/// richiesta da 30 s più il trasferimento).
+const FEED_COPY_TIMEOUT: Duration = Duration::from_secs(150);
 
 /// Registri che non si riescono a copiare: si riprova dopo 10 minuti, poi 20, 40... fino a
 /// un giorno. Un pseudonimo che punta a blocchi inesistenti costa un tentativo ogni tanto,
