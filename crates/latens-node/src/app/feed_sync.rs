@@ -400,6 +400,8 @@ impl App {
             let me = self.clone();
             tokio::spawn(async move { me.fetch_lists(pointers).await });
         }
+        *self.online_publishers.lock().unwrap() =
+            all.iter().filter(|h| h.online).map(|h| h.publisher).collect();
         {
             let mut boxes = self.inboxes.lock().unwrap();
             for h in &all {
@@ -598,9 +600,13 @@ impl App {
             .map(|(s, _)| s)
             .unwrap_or(0);
         // I blocchi li ha di sicuro l'autore: la richiesta va prima alla sua casella postale.
-        let direct = match (heads::inbox_in(&head.ext), self.control.get()) {
-            (Some(k), Some(c)) => crate::inbox::lookup(c, &k).await.into_iter().collect(),
-            _ => Vec::new(),
+        // Se l'autore è spento rispondono gli altri nodi che l'hanno copiato.
+        let direct = match self.control.get() {
+            Some(c) => {
+                let boxes = self.feed_boxes(&head.publisher, heads::inbox_in(&head.ext));
+                self.inbox_routes_of(c, boxes).await
+            }
+            None => Vec::new(),
         };
         crate::control::count("direct_feed_routes", direct.len());
         let me = self.clone();
@@ -622,11 +628,14 @@ impl App {
             }
             // Chi ha copiato un blocco lo serve: il registro resta copiabile anche quando il
             // suo autore è spento.
-            self.provide(
+            // Lo si serve solo a chi lo chiede alla nostra casella postale: osservare la
+            // tabella in rete per ogni blocco copiato costerebbe a ogni nodo ogni richiesta.
+            self.provide_with(
                 Hash::from_bytes(b.hash()),
                 b.encode().len() as u64,
                 String::new(),
                 ContentKind::File,
+                false,
                 false,
             );
         }

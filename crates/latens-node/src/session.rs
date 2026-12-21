@@ -108,6 +108,9 @@ pub struct Provider {
     pub size: u64,
     /// Posti in upload del nodo, condivisi da tutti i contenuti serviti.
     pub slots: Arc<UploadSlots>,
+    /// Falso: si risponde solo alle richieste dalla casella postale, senza osservare la
+    /// tabella in rete (i blocchi dei registri copiati, che ha quasi ogni nodo).
+    pub table: bool,
 }
 
 impl Provider {
@@ -119,7 +122,11 @@ impl Provider {
         crate::data::ensure_padding(&self.store).await.ok();
         let allowed =
             Arc::new(crate::data::allowed_hashes(&self.store, self.hash, self.kind).await);
-        let mut requests = self.control.watch_requests(&file_hash).await?;
+        let mut requests = if self.table {
+            self.control.watch_requests(&file_hash).await?
+        } else {
+            self.control.listen_local(&file_hash)
+        };
         while let Some(sealed) = requests.recv().await {
             let Some(req) = open(&keys.seal_key, &sealed).and_then(|pt| decode::<Request>(&pt))
             else {

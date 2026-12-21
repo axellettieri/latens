@@ -16,6 +16,16 @@ use latens_node::session::{fetch, FetchOptions, Provider};
 
 #[tokio::test(flavor = "multi_thread")]
 async fn download_con_richiesta_diretta_alla_casella() {
+    caso(true).await;
+}
+
+/// Fornitore che non osserva la tabella (blocchi dei registri copiati): solo la casella.
+#[tokio::test(flavor = "multi_thread")]
+async fn fornitore_senza_tabella_raggiunto_dalla_casella() {
+    caso(false).await;
+}
+
+async fn caso(table: bool) {
     relays::allow_loopback_relays_for_simulation();
     let mem_control = MemControl::default();
     let control = Control::Mem(mem_control.clone());
@@ -38,6 +48,7 @@ async fn download_con_richiesta_diretta_alla_casella() {
         hash,
         size,
         slots: UploadSlots::new(4),
+        table,
     });
     let serve = tokio::spawn(p.serve());
 
@@ -56,9 +67,9 @@ async fn download_con_richiesta_diretta_alla_casella() {
     }
     let route = route.expect("casella pubblicata");
 
-    // La casella accetta una richiesta per il gruppo del file (qui rumore, che il fornitore scarta).
+    // Una richiesta che nessun fornitore del gruppo sa decifrare non viene accettata.
     let bucket = latens::proto::request_bucket(hash.as_bytes());
-    assert!(inbox::send(&control, &route, bucket, vec![1, 2, 3]).await);
+    assert!(!inbox::send(&control, &route, bucket, vec![1, 2, 3]).await);
 
     // Un solo giro con richiesta diretta: la tabella del gruppo non deve servire.
     let mem = MemStore::new();

@@ -227,6 +227,10 @@ pub struct Download {
 }
 
 /// Fonti del catalogo a cui mandare direttamente la richiesta di un download.
+/// Per quanto si riusa una route letta da una casella postale.
+const INBOX_ROUTE_CACHE_SECS: u64 = 10 * 60;
+/// Altri nodi a cui chiedere i blocchi di un registro, oltre all'autore.
+const FEED_COPIERS: usize = 3;
 const DIRECT_SOURCES: usize = 5;
 
 fn random_key() -> [u8; 32] {
@@ -343,6 +347,10 @@ pub struct App {
     inbox: Arc<crate::inbox::Inbox>,
     /// Pubblicatore -> chiave della sua casella postale (dalle teste lette).
     inboxes: Mutex<HashMap<Bytes32, Bytes32>>,
+    /// Route lette dalle caselle postali, con l'ora della lettura (si rileggono dopo poco).
+    inbox_routes: Mutex<HashMap<Bytes32, (Vec<u8>, u64)>>,
+    /// Pubblicatori accesi all'ultima lettura delle teste.
+    online_publishers: Mutex<Vec<Bytes32>>,
     pub shares: Mutex<BTreeMap<PathBuf, ShareInfo>>,
     pub folders: Mutex<BTreeMap<PathBuf, FolderInfo>>,
     pub private: Mutex<Vec<PrivateShare>>,
@@ -422,6 +430,8 @@ impl App {
             identity,
             inbox,
             inboxes: Mutex::new(HashMap::new()),
+            inbox_routes: Mutex::new(HashMap::new()),
+            online_publishers: Mutex::new(Vec::new()),
             shares: Mutex::new(BTreeMap::new()),
             folders: Mutex::new(BTreeMap::new()),
             private: Mutex::new(content::load_private(&data_dir_for_private)),
@@ -1381,6 +1391,20 @@ impl App {
         kind: ContentKind,
         announce: bool,
     ) {
+        self.provide_with(hash, size, name, kind, announce, true)
+    }
+
+    /// Come `provide`; con `table` falso si risponde solo alle richieste dalla casella
+    /// postale, senza osservare la tabella delle richieste in rete.
+    pub(crate) fn provide_with(
+        self: &Arc<Self>,
+        hash: Hash,
+        size: u64,
+        name: String,
+        kind: ContentKind,
+        announce: bool,
+        table: bool,
+    ) {
         // Contenuto vietato da una lista attiva: non si serve né si annuncia (si ricorda,
         // per riprenderlo se la lista viene spenta).
         if let Some(why) = self.blocked_reason(hash.as_bytes()) {
@@ -1416,6 +1440,7 @@ impl App {
                 hash,
                 size,
                 slots: me.slots.clone(),
+                table,
             });
             let serve = tokio::spawn(provider.serve());
             *slot.lock().unwrap() = Some(serve.abort_handle());
@@ -1575,24 +1600,70 @@ impl App {
         let k = random_key();
         boxes.sort_by_key(|b| *blake3::keyed_hash(&k, b).as_bytes());
         boxes.truncate(DIRECT_SOURCES);
-        let mut lookups = tokio::task::JoinSet::new();
-        for b in boxes {
-            let c = control.clone();
-            lookups.spawn(async move {
-                tokio::time::timeout(Duration::from_secs(20), crate::inbox::lookup(&c, &b))
-                    .await
-                    .ok()
-                    .flatten()
-            });
-        }
+        let out = self.inbox_routes_of(control, boxes).await;
+        crate::control::count("direct_routes", out.len());
+        out
+    }
+
+    /// Route delle caselle postali indicate, in parallelo; una route letta da meno di
+    /// INBOX_ROUTE_CACHE_SECS si riusa (la casella si aggiorna ogni 30 minuti e resta valida
+    /// per qualche minuto in più).
+    pub(crate) async fn inbox_routes_of(&self, control: &Control, boxes: Vec<Bytes32>) -> Vec<Vec<u8>> {
+        let now = now_secs();
         let mut out = Vec::new();
+        let mut lookups = tokio::task::JoinSet::new();
+        {
+            let cache = self.inbox_routes.lock().unwrap();
+            for b in boxes {
+                match cache.get(&b) {
+                    Some((r, t)) if now.saturating_sub(*t) < INBOX_ROUTE_CACHE_SECS => {
+                        out.push(r.clone())
+                    }
+                    _ => {
+                        let c = control.clone();
+                        lookups.spawn(async move {
+                            let r = tokio::time::timeout(
+                                Duration::from_secs(20),
+                                crate::inbox::lookup(&c, &b),
+                            )
+                            .await
+                            .ok()
+                            .flatten();
+                            (b, r)
+                        });
+                    }
+                }
+            }
+        }
         while let Some(r) = lookups.join_next().await {
-            if let Ok(Some(route)) = r {
+            if let Ok((b, Some(route))) = r {
+                self.inbox_routes
+                    .lock()
+                    .unwrap()
+                    .insert(b, (route.clone(), now_secs()));
                 out.push(route);
             }
         }
-        crate::control::count("direct_routes", out.len());
         out
+    }
+
+    /// Caselle postali per i blocchi di un registro: quella dell'autore e quelle di qualche
+    /// altro nodo acceso a caso (chi ha copiato il registro lo serve).
+    pub(crate) fn feed_boxes(&self, author: &Bytes32, author_box: Option<Bytes32>) -> Vec<Bytes32> {
+        let me = self.identity.public();
+        let mut others: Vec<Bytes32> = {
+            let known = self.inboxes.lock().unwrap();
+            let online = self.online_publishers.lock().unwrap();
+            online
+                .iter()
+                .filter(|p| *p != author && **p != me)
+                .filter_map(|p| known.get(p).copied())
+                .collect()
+        };
+        let k = random_key();
+        others.sort_by_key(|b| *blake3::keyed_hash(&k, b).as_bytes());
+        others.truncate(FEED_COPIERS);
+        author_box.into_iter().chain(others).collect()
     }
 
     async fn run_download(self: Arc<Self>, hash: Hash, name: String, kind: DlKind) {

@@ -180,6 +180,7 @@ pub async fn simulate(cfg: SimConfig) -> Result<()> {
                 hash: hash.unwrap(),
                 size,
                 slots: UploadSlots::new(4),
+                table: true,
             });
             provider_tasks.push((f, tokio::spawn(p.serve()).abort_handle()));
             stores.push(mem);

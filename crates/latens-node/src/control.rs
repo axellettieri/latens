@@ -94,6 +94,15 @@ impl Control {
         }
     }
 
+    /// Flusso delle sole richieste arrivate alla casella postale per un file: per i contenuti
+    /// che non serve annunciare nella tabella in rete (i blocchi dei registri copiati).
+    pub fn listen_local(&self, file_hash: &Bytes32) -> mpsc::Receiver<Vec<u8>> {
+        match self {
+            Control::Mem(c) => c.listen_local(file_hash),
+            Control::Veilid(c) => c.listen_local(file_hash),
+        }
+    }
+
     /// Legge tutte le caselle di un record condiviso (proprietario derivato da `owner_seed`).
     pub async fn read_slots(
         &self,
@@ -226,6 +235,23 @@ struct MemState {
     shared: HashMap<Bytes32, Vec<Option<Vec<u8>>>>,
     /// Chiave pubblica del proprietario -> seme, per leggere un record conoscendo solo la prima.
     by_public: HashMap<Bytes32, Bytes32>,
+    /// Fornitori senza tabella (solo casella postale), per gruppo.
+    local: HashMap<u8, Vec<(Bytes32, mpsc::Sender<Vec<u8>>)>>,
+}
+
+/// Consegna una richiesta della casella ai fornitori del gruppo che sanno decifrarla, cioè
+/// a quelli del file chiesto. Vero se almeno uno l'ha ricevuta.
+fn deliver_local(subs: &mut Vec<(Bytes32, mpsc::Sender<Vec<u8>>)>, sealed: &[u8]) -> bool {
+    subs.retain(|(_, s)| !s.is_closed());
+    let mut any = false;
+    for (fh, s) in subs.iter() {
+        if latens::proto::open(&latens::proto::table_keys(fh).seal_key, sealed).is_some()
+            && s.try_send(sealed.to_vec()).is_ok()
+        {
+            any = true;
+        }
+    }
+    any
 }
 
 impl MemControl {
@@ -319,12 +345,24 @@ impl MemControl {
         let mut st = self.inner.lock().unwrap();
         let mut any = false;
         for (fh, ws) in st.watchers.iter_mut() {
-            if latens::proto::request_bucket(fh) == bucket {
+            if latens::proto::request_bucket(fh) == bucket
+                && latens::proto::open(&latens::proto::table_keys(fh).seal_key, &sealed).is_some()
+            {
                 ws.retain(|w| w.try_send(sealed.clone()).is_ok());
                 any |= !ws.is_empty();
             }
         }
-        any
+        any | deliver_local(st.local.entry(bucket).or_default(), &sealed)
+    }
+
+    fn listen_local(&self, file_hash: &Bytes32) -> mpsc::Receiver<Vec<u8>> {
+        let (tx, rx) = mpsc::channel(64);
+        let mut st = self.inner.lock().unwrap();
+        st.local
+            .entry(latens::proto::request_bucket(file_hash))
+            .or_default()
+            .push((*file_hash, tx));
+        rx
     }
 
     fn watch(&self, file_hash: &Bytes32) -> mpsc::Receiver<Vec<u8>> {
@@ -587,8 +625,10 @@ struct VeilidState {
     /// Tabelle delle richieste osservate -> chi serve file di quel gruppo. Un solo
     /// osservatore per tabella, che si ferma quando nessuno la usa più.
     request_subs: HashMap<String, Vec<mpsc::Sender<Vec<u8>>>>,
-    /// Gruppo delle richieste -> tabella osservata (per le richieste dalla casella postale).
-    bucket_ids: HashMap<u8, String>,
+    /// Gruppo delle richieste -> chi serve file di quel gruppo (con l'hash del file), per le
+    /// richieste arrivate alla casella postale. Ci sono anche i fornitori che non osservano la
+    /// tabella in rete (i blocchi dei registri copiati).
+    local_subs: HashMap<u8, Vec<(Bytes32, mpsc::Sender<Vec<u8>>)>>,
     traffic: VeilidTraffic,
 }
 
@@ -1168,19 +1208,20 @@ impl VeilidControl {
 
     fn inject_request(&self, bucket: u8, sealed: Vec<u8>) -> bool {
         let mut st = self.state.lock().unwrap();
-        let Some(id) = st.bucket_ids.get(&bucket).cloned() else {
-            return false;
-        };
-        match st.request_subs.get_mut(&id) {
-            Some(subs) => {
-                subs.retain(|s| !s.is_closed());
-                for s in subs.iter() {
-                    let _ = s.try_send(sealed.clone());
-                }
-                !subs.is_empty()
-            }
-            None => false,
-        }
+        deliver_local(st.local_subs.entry(bucket).or_default(), &sealed)
+    }
+
+    /// Fornitore che riceve solo le richieste dalla casella postale: niente tabella in rete.
+    fn listen_local(&self, file_hash: &Bytes32) -> mpsc::Receiver<Vec<u8>> {
+        let (tx, rx) = mpsc::channel(64);
+        let mut st = self.state.lock().unwrap();
+        let subs = st
+            .local_subs
+            .entry(latens::proto::request_bucket(file_hash))
+            .or_default();
+        subs.retain(|(_, s)| !s.is_closed());
+        subs.push((*file_hash, tx));
+        rx
     }
 
     async fn read_by_owner(
@@ -1221,8 +1262,12 @@ impl VeilidControl {
         let (out_tx, out_rx) = mpsc::channel(64);
         let first = {
             let mut st = self.state.lock().unwrap();
-            st.bucket_ids
-                .insert(latens::proto::request_bucket(file_hash), id.clone());
+            let local = st
+                .local_subs
+                .entry(latens::proto::request_bucket(file_hash))
+                .or_default();
+            local.retain(|(_, s)| !s.is_closed());
+            local.push((*file_hash, out_tx.clone()));
             let subs = st.request_subs.entry(id.clone()).or_default();
             subs.push(out_tx);
             subs.len() == 1
