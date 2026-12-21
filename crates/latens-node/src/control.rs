@@ -564,6 +564,11 @@ const PRIVATE_MAX_FIND_NODE_COUNT: u32 = 5;
 /// richieste con la rete, nel caso si perda una notifica.
 const WATCH_FALLBACK_SECS: u64 = 120;
 
+/// Senza osservazione attiva (Veilid ne accetta al massimo 32 per record), ogni quanto (s) si
+/// confronta una tabella delle richieste con la rete. Una richiesta vale 3 minuti e il primo
+/// giro del richiedente ne aspetta 30 s: a 20 s la si vede in tempo.
+const UNWATCHED_POLL_SECS: u64 = 20;
+
 /// Tetto, in MB, a ciascuna delle due cache in memoria dei valori della DHT di Veilid.
 const DHT_CACHE_MB: u32 = 32;
 
@@ -1362,7 +1367,10 @@ impl VeilidControl {
             let fallback = if watching {
                 Duration::from_secs(WATCH_FALLBACK_SECS)
             } else {
-                Duration::from_secs((buckets as u64).clamp(3, 30))
+                // Veilid accetta pochi osservatori per record: chi resta fuori confronta la
+                // tabella con la rete, ma non più spesso di così.
+                let _ = buckets;
+                Duration::from_secs(UNWATCHED_POLL_SECS)
             };
             tokio::select! {
                 changed = change_rx.recv() => match changed {
@@ -1387,7 +1395,12 @@ impl VeilidControl {
                             let newer = report.newer_online_subkeys();
                             (0..newer.len() as usize).filter_map(|i| newer.nth_subkey(i)).collect()
                         }
-                        Err(_) => all.clone(),
+                        // Senza il confronto non si rilegge tutta la tabella (64 letture):
+                        // si riprova al giro dopo.
+                        Err(_) => {
+                            ops::add("dht_inspect_watch_failed", 0);
+                            Vec::new()
+                        }
                     };
                 }
             }

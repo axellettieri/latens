@@ -1610,17 +1610,17 @@ impl App {
     /// per qualche minuto in più).
     pub(crate) async fn inbox_routes_of(&self, control: &Control, boxes: Vec<Bytes32>) -> Vec<Vec<u8>> {
         let now = now_secs();
-        let mut out = Vec::new();
+        let mut found: HashMap<Bytes32, Vec<u8>> = HashMap::new();
         let mut lookups = tokio::task::JoinSet::new();
         {
             let cache = self.inbox_routes.lock().unwrap();
-            for b in boxes {
-                match cache.get(&b) {
+            for b in &boxes {
+                match cache.get(b) {
                     Some((r, t)) if now.saturating_sub(*t) < INBOX_ROUTE_CACHE_SECS => {
-                        out.push(r.clone())
+                        found.insert(*b, r.clone());
                     }
                     _ => {
-                        let c = control.clone();
+                        let (c, b) = (control.clone(), *b);
                         lookups.spawn(async move {
                             let r = tokio::time::timeout(
                                 Duration::from_secs(20),
@@ -1641,10 +1641,11 @@ impl App {
                     .lock()
                     .unwrap()
                     .insert(b, (route.clone(), now_secs()));
-                out.push(route);
+                found.insert(b, route);
             }
         }
-        out
+        // Nell'ordine dato (per i registri l'autore è il primo).
+        boxes.iter().filter_map(|b| found.remove(b)).collect()
     }
 
     /// Caselle postali per i blocchi di un registro: quella dell'autore e quelle di qualche

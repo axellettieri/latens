@@ -775,15 +775,15 @@ pub async fn fetch(
         let sealed = seal(&keys.seal_key, &encode(&req), random24());
         // Primo giro: direttamente alle fonti note, se ce ne sono e almeno una accetta.
         let direct_accepted = if round == 1 && !opts.direct.is_empty() {
+            // In ordine (per i registri prima l'autore), fermandosi appena accettano abbastanza
+            // fonti: le altre caselle non vengono disturbate.
             let bucket = latens::proto::request_bucket(&file_hash);
-            let mut sends = JoinSet::new();
-            for route in opts.direct.iter().cloned() {
-                let (c, s) = (control.clone(), sealed.clone());
-                sends.spawn(async move { crate::inbox::send(&c, &route, bucket, s).await });
-            }
             let mut ok = 0usize;
-            while let Some(r) = sends.join_next().await {
-                ok += r.unwrap_or(false) as usize;
+            for route in opts.direct.iter().cloned() {
+                if ok >= opts.max_sources.max(1) {
+                    break;
+                }
+                ok += crate::inbox::send(control, &route, bucket, sealed.clone()).await as usize;
             }
             println!("{}", crate::tr!("cli.session.richiesta_diretta", opts.direct.len(), ok));
             ok
