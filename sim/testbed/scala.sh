@@ -6,6 +6,9 @@
 # --modi: app = nodi Latens completi; idle = solo Veilid con le capacità di un nodo app.
 # --varianti nome~VAR=val@VAR2=val+nome2~VAR=val : una prova per variante, con quelle variabili
 #   d'ambiente per i nodi (niente spazi né virgolette; "base" senza variabili).
+# --misto F: rete mista, la frazione F dei nodi app gira la release --vecchia (predefinita
+#   v0.2.3, scaricata da GitHub); nei riassunti hanno il ruolo "<ruolo>-vecchio".
+# --churn: i nodi si spengono e si riaccendono come nel modello.
 # --arene N: MALLOC_ARENA_MAX=N per i nodi (prova della frammentazione della memoria di glibc).
 # La password di sudo la chiede una volta sola, all'inizio. Poi si può lasciare andare.
 set -u
@@ -21,6 +24,9 @@ DIM=20,50,100
 MODI=app
 VARIANTI=
 ORE=1
+MISTO=
+VECCHIA=v0.2.3
+EXTRA=
 while [ $# -gt 0 ]; do
   case "$1" in
     --dimensioni) DIM=$2; shift ;;
@@ -28,6 +34,9 @@ while [ $# -gt 0 ]; do
     --arene) export MALLOC_ARENA_MAX=$2; shift ;;
     --modi) MODI=$2; shift ;;
     --varianti) VARIANTI=$2; shift ;;
+    --misto) MISTO=$2; shift ;;   # frazione dei nodi con la release 0.2.3 (rete mista)
+    --vecchia) VECCHIA=$2; shift ;;  # versione per --misto (predefinita v0.2.3)
+    --churn) EXTRA="$EXTRA --churn" ;;
   esac
   shift
 done
@@ -40,6 +49,15 @@ come_utente ". ~/.cargo/env; cd $SRC && cargo build --release -q -p latens-node 
   || { echo "COMPILAZIONE FALLITA"; exit 1; }
 git -C "$SRC" log -1 --format='commit %h %s'
 cp "$SRC/sim/testbed/testbed.py" testbed.py
+if [ -n "$MISTO" ]; then
+  mkdir -p "$TB/vecchia"
+  curl -fsSL "https://github.com/axellettieri/latens/releases/download/$VECCHIA/latens-linux-x86_64.tar.gz" | tar xz -C "$TB/vecchia" \
+    || { echo "SCARICAMENTO DI $VECCHIA FALLITO"; exit 1; }
+  OLDBIN=$(find "$TB/vecchia" -path "*${VECCHIA#v}*" -name latens -type f | head -1)
+  [ -x "$OLDBIN" ] || { echo "BINARIO $VECCHIA NON TROVATO"; exit 1; }
+  echo "rete mista: $MISTO dei nodi con $("$OLDBIN" --version 2>/dev/null || echo "$VECCHIA")"
+  EXTRA="$EXTRA --bin-old $OLDBIN --old-frac $MISTO"
+fi
 
 echo "=== 2. limiti del sistema per molti nodi ==="
 sysctl -qw net.ipv4.neigh.default.gc_thresh1=4096 net.ipv4.neigh.default.gc_thresh2=8192 net.ipv4.neigh.default.gc_thresh3=16384
@@ -52,7 +70,7 @@ echo "=== 3. prove: $DIM nodi, $ORE ore ciascuna (MALLOC_ARENA_MAX=${MALLOC_AREN
 rm -rf "$OUT" "$OUT.log"
 python3 testbed.py clean
 if [ -z "$VARIANTI" ]; then
-  LATENS_VEILID_STATS=300 python3 testbed.py sweep --bin "$SRC/target/release/latens" --sizes "$DIM" --modes "$MODI" --hours "$ORE" --out "$OUT" >> "$OUT.log" 2>&1
+  LATENS_VEILID_STATS=300 python3 testbed.py sweep --bin "$SRC/target/release/latens" --sizes "$DIM" --modes "$MODI" --hours "$ORE" $EXTRA --out "$OUT" >> "$OUT.log" 2>&1
 else
   IFS='+' read -ra VV <<< "$VARIANTI"
   for v in "${VV[@]}"; do
@@ -61,7 +79,7 @@ else
     (
       IFS='@' read -ra EE <<< "$vars"
       for e in "${EE[@]}"; do [ -n "$e" ] && export "$e"; done
-      LATENS_VEILID_STATS=300 python3 testbed.py sweep --bin "$SRC/target/release/latens" --sizes "$DIM" --modes "$MODI" --hours "$ORE" --out "$OUT/$nome" >> "$OUT.log" 2>&1
+      LATENS_VEILID_STATS=300 python3 testbed.py sweep --bin "$SRC/target/release/latens" --sizes "$DIM" --modes "$MODI" --hours "$ORE" $EXTRA --out "$OUT/$nome" >> "$OUT.log" 2>&1
     )
   done
 fi

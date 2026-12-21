@@ -418,6 +418,10 @@ def run(args):
     args.bin = os.path.abspath(args.bin)
     if not os.access(args.bin, os.X_OK):
         sys.exit(f"binario non eseguibile: {args.bin}")
+    if args.bin_old:
+        args.bin_old = os.path.abspath(args.bin_old)
+        if not os.access(args.bin_old, os.X_OK):
+            sys.exit(f"binario non eseguibile: {args.bin_old}")
     stop_other_runner()
     with open(LOCK, "w") as f:
         f.write(str(os.getpid()))
@@ -443,6 +447,7 @@ def run(args):
         add_node_net(i, link, args.loss)
         role = "condivide" if rng.random() < args.share_frac else "passivo"
         n = Node(i, role, os.path.join(root, f"nodo{i:04d}"), link)
+        n.bin = args.bin
         if args.mode == "app":
             files = 0
             if role == "condivide":
@@ -450,7 +455,10 @@ def run(args):
                 files = min(files, 400)
                 make_files(os.path.join(n.data, "condivisi"), files, rng)
             write_app_config(n, key, records, files)
-            n.start(args.bin, ["app", "--headless", "--data", n.data], env_for())
+            # Rete mista: una parte dei nodi gira la versione precedente (ruolo "<ruolo>-vecchio").
+            if args.bin_old and rng.random() < args.old_frac:
+                n.bin, n.role = args.bin_old, role + "-vecchio"
+            n.start(n.bin, ["app", "--headless", "--data", n.data], env_for())
         else:
             n.start(args.bin, plain_argv(args.mode, key, i, n.data, records), env_for())
         nodes.append(n)
@@ -524,7 +532,7 @@ def run(args):
                         else:
                             argv = (["app", "--headless", "--data", n.data] if args.mode == "app" else
                                     plain_argv(args.mode, key, n.i, n.data, records))
-                            n.start(args.bin, argv, env_for())
+                            n.start(getattr(n, "bin", args.bin), argv, env_for())
                             churn[n.i] = now + rng.weibullvariate(args.session_h * 3600, 0.55)
                             events.write(f"{now - t0:.0f},{n.i},acceso,\n")
                 events.flush()
@@ -672,6 +680,8 @@ def main():
     def common(p):
         p.add_argument("--bin", required=True, help="binario latens (Linux statico della release)")
         p.add_argument("--mode", default="app", choices=["app", "veilid", "idle"])
+        p.add_argument("--bin-old", help="secondo binario (versione precedente) per una rete mista")
+        p.add_argument("--old-frac", type=float, default=0.0, help="frazione dei nodi app con --bin-old")
         p.add_argument("--bootstraps", type=int, default=3)
         p.add_argument("--hours", type=float, default=2.0)
         p.add_argument("--share-frac", type=float, default=0.3)
