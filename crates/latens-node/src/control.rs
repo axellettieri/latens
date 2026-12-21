@@ -1300,6 +1300,7 @@ impl VeilidControl {
         let mut seen: HashSet<Bytes32> = HashSet::new();
         let all: Vec<u32> = (0..REQUEST_SLOTS as u32).collect();
         let mut next: Vec<u32> = all.clone();
+        let mut last_full = tokio::time::Instant::now();
         let mut given: Option<Vec<u8>> = None;
         loop {
             // Nessuno serve più file di questo gruppo: si smette di osservare.
@@ -1378,10 +1379,19 @@ impl VeilidControl {
                         next = subkeys;
                         given = value;
                     }
-                    // Osservazione scaduta o caduta: si riattiva e si rilegge tutto.
+                    // Osservazione scaduta o caduta: si riattiva e si rilegge tutto, ma non più
+                    // di una volta ogni WATCH_FALLBACK_SECS: un'osservazione che cade di
+                    // continuo (nodo appena riacceso, record pieno di osservatori) altrimenti
+                    // costa 64 letture a ogni notifica. Nel frattempo basta il confronto.
                     Some(_) => {
+                        ops::add("dht_watch_lost", 0);
                         watching = self.start_watch(&key).await;
-                        next = all.clone();
+                        if last_full.elapsed() >= Duration::from_secs(WATCH_FALLBACK_SECS) {
+                            last_full = tokio::time::Instant::now();
+                            next = all.clone();
+                        } else {
+                            next = Vec::new();
+                        }
                     }
                     None => next = Vec::new(),
                 },
