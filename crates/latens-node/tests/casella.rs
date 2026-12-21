@@ -51,6 +51,8 @@ async fn caso(table: bool) {
         table,
     });
     let serve = tokio::spawn(p.serve());
+    // Il fornitore si mette in ascolto dopo aver preparato l'elenco di ciò che serve.
+    tokio::time::sleep(Duration::from_millis(500)).await;
 
     // Casella del fornitore: percorso pubblicato nel suo record.
     let dir = tempfile::tempdir().unwrap();
