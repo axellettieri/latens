@@ -27,6 +27,7 @@ ORE=1
 MISTO=
 VECCHIA=v0.2.3
 EXTRA=
+SOLO_ANALISI=
 while [ $# -gt 0 ]; do
   case "$1" in
     --dimensioni) DIM=$2; shift ;;
@@ -37,12 +38,14 @@ while [ $# -gt 0 ]; do
     --misto) MISTO=$2; shift ;;   # frazione dei nodi con la release 0.2.3 (rete mista)
     --vecchia) VECCHIA=$2; shift ;;  # versione per --misto (predefinita v0.2.3)
     --churn) EXTRA="$EXTRA --churn" ;;
+    --solo-analisi) SOLO_ANALISI=1 ;;  # rifà solo i passi 4-6 sui risultati dell'ultima prova
   esac
   shift
 done
 cd "$TB" || exit 1
 come_utente() { sudo -u "$U" -H bash -c "$1"; }
 
+if [ -z "$SOLO_ANALISI" ]; then
 echo "=== 1. compilazione di fase-12 ==="
 come_utente "git -C $SRC fetch -q origin fase-12 && git -C $SRC checkout -q -B fase-12 origin/fase-12"
 come_utente ". ~/.cargo/env; cd $SRC && cargo build --release -q -p latens-node --bin latens 2>&1 | grep -E '^error'; test -x target/release/latens" \
@@ -85,6 +88,7 @@ else
 fi
 tail -3 "$OUT.log"
 
+fi
 echo "=== 4. confronto ==="
 python3 - "$OUT" <<'PY'
 import csv, glob, json, os, statistics as st, sys
@@ -110,6 +114,15 @@ for d in sorted(glob.glob(os.path.join(root, "*_[0-9]*")) + glob.glob(os.path.jo
     if rows: print(f"{n:>5} {med(num('teste_viste')):>12.0f} {med(num('release_disponibili')):>8.0f} {med(num('pari')):>7.0f} "
           f"{med(num('veilid_giu_bps'))/1000:>16.1f} {med(num('veilid_su_bps'))/1000:>8.1f} {rss:>11.0f} {off:>7}")
     else: print(f"        RAM max {rss:.0f} MB, nodi spenti {off}")
+    # Catalogo per ruolo all'ultima lettura (nella rete mista: nuovi e vecchi a parte).
+    tr_role = {r["nodo"]: r["ruolo"] for r in tr}
+    by_role = {}
+    for r in last:
+        by_role.setdefault(tr_role.get(r["nodo"], "?"), []).append(r)
+    if len(by_role) > 1:
+        for role, rr in sorted(by_role.items()):
+            g = lambda k: med([float(x[k]) for x in rr if x[k] not in ("", None)])
+            print(f"        {role}: teste {g('teste_viste'):.0f}, registri copiati {g('registri_copiati'):.0f}, release {g('release_disponibili'):.0f} ({len(rr)} nodi)")
     s = os.path.join(d, "riassunto.json")
     if os.path.exists(s):
         rj = json.load(open(s))
@@ -136,26 +149,40 @@ for d in $(find "$OUT" -mindepth 1 -maxdepth 2 -type d -name '*_[0-9]*' | sort);
   echo "######## ${d#$OUT/} ########"
   python3 - "$d" <<'PY'
 import glob, os, re, statistics as st, sys
-rates = {}
-for f in glob.glob(os.path.join(sys.argv[1], "nodo*", "nodo.log")):
-    lines = [l for l in open(f, errors="replace") if l.startswith("latens ops t=")]
-    if len(lines) < 2:
-        continue
+import csv
+d = sys.argv[1]
+roles = {}
+tp = os.path.join(d, "traffico.csv")
+if os.path.exists(tp):
+    roles = {int(r["nodo"]): r["ruolo"] for r in csv.DictReader(open(tp))}
+groups = {}
+for f in glob.glob(os.path.join(d, "nodo*", "nodo.log")):
+    i = int(re.search(r"nodo(\d+)", f).group(1))
+    g = "versione vecchia" if roles.get(i, "").endswith("-vecchio") else "versione nuova"
     def parse(l):
-        t = int(re.match(r"latens ops t=(\d+)", l).group(1))
-        return t, {m[0]: (int(m[1]), int(m[2])) for m in re.findall(r"([\w@]+)=(\d+)/(\d+)B", l)}
-    (t0, a), (t1, b) = parse(lines[1]), parse(lines[-1])
+        m = re.search(r"t=(\d+)", l)
+        if not m:
+            return None
+        return int(m.group(1)), {m[0]: (int(m[1]), int(m[2])) for m in re.findall(r"([\w@]+)=(\d+)/(\d+)B", l)}
+    lines = [p for p in (parse(l) for l in open(f, errors="replace") if l.startswith("latens ops")) if p]
+    if len(lines) < 3:
+        continue
+    (t0, a), (t1, b) = lines[1], lines[-1]
     mins = (t1 - t0) / 60
     if mins <= 0:
         continue
+    rates = groups.setdefault(g, {})
     for k in b:
         a0 = a.get(k, (0, 0))
         rates.setdefault(k, []).append(((b[k][0] - a0[0]) / mins, (b[k][1] - a0[1]) / mins))
-print(f"{'operazione':>26} {'n/min med':>10} {'n/min max':>10} {'KB/min med':>11}")
-for k, v in rates.items():
-    n = [x[0] for x in v]; kb = [x[1] / 1024 for x in v]
-    if max(n) > 0:
-        print(f"{k:>26} {st.median(n):>10.1f} {max(n):>10.1f} {st.median(kb):>11.1f}")
+for g, rates in sorted(groups.items()):
+    if len(groups) > 1:
+        print(f"--- {g} ---")
+    print(f"{'operazione':>26} {'n/min med':>10} {'n/min max':>10} {'KB/min med':>11}")
+    for k, v in sorted(rates.items()):
+        n = [x[0] for x in v]; kb = [x[1] / 1024 for x in v]
+        if max(n) > 0:
+            print(f"{k:>26} {st.median(n):>10.1f} {max(n):>10.1f} {st.median(kb):>11.1f}")
 PY
 done
 tar czf "$TB/scala.tgz" -C "$TB" scala scala.log 2>/dev/null
