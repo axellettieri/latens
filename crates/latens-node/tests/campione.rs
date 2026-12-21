@@ -54,7 +54,6 @@ async fn campione_di_un_zip_cifrato_via_relay() {
         hash,
         size,
         slots: UploadSlots::new(4),
-        answer: None,
     });
     let serve = tokio::spawn(p.serve());
 

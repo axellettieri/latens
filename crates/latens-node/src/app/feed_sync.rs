@@ -25,8 +25,6 @@ pub(super) const CATALOG_DB_FILE: &str = "catalogo.sqlite";
 const SYNC_EVERY: Duration = Duration::from_secs(10 * 60);
 /// Registri copiati in parallelo.
 const FETCH_PARALLEL: usize = 4;
-/// Offerte attese, in media, per una richiesta di un blocco di registro copiato.
-const COPY_ANSWERS: u64 = 4;
 /// Byte di blocchi al massimo per un registro (tetto contro lo spam).
 const MAX_FEED_BYTES: u64 = 32 * 1024 * 1024;
 /// Blocchi dopo i quali il nostro registro si riscrive in una fotografia.
@@ -415,13 +413,6 @@ impl App {
                 }
             }
         }
-        // Un blocco di un registro lo serve chi l'ha copiato, cioè quasi ogni nodo acceso:
-        // ognuno risponde con probabilità COPY_ANSWERS / nodi, e in media arrivano poche
-        // offerte invece di una per nodo. L'autore risponde sempre.
-        let alive = all.iter().filter(|h| h.online).count().max(1) as u64;
-        let ppm = (COPY_ANSWERS * crate::session::ANSWER_ALWAYS as u64 / alive)
-            .min(crate::session::ANSWER_ALWAYS as u64) as u32;
-        self.copy_answer.store(ppm, std::sync::atomic::Ordering::Relaxed);
         let me = self.identity.public();
         let own_missing = failed == 0 && !all.iter().any(|h| h.publisher == me);
         // Avviso di versione nuova: almeno metà dei nodi accesi (e almeno 2) ne ha una più
@@ -631,13 +622,12 @@ impl App {
             }
             // Chi ha copiato un blocco lo serve: il registro resta copiabile anche quando il
             // suo autore è spento.
-            self.provide_with(
+            self.provide(
                 Hash::from_bytes(b.hash()),
                 b.encode().len() as u64,
                 String::new(),
                 ContentKind::File,
                 false,
-                Some(self.copy_answer.clone()),
             );
         }
         Ok(())
