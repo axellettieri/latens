@@ -113,6 +113,7 @@ pub async fn serve(app: Arc<App>) -> Result<String> {
         .route("/review/name", post(review_name))
         .route("/review/ignore", post(review_ignore))
         .route("/config", get(get_config).post(set_config))
+        .route("/relays", get(relays_view))
         .route("/lists", get(lists_view))
         .route("/lists/toggle", post(lists_toggle))
         .route("/lists/issuer", post(lists_add_issuer))
@@ -295,6 +296,10 @@ struct StatusView {
     relay: crate::app::RelayState,
     relays_known: usize,
     relays_directory: usize,
+    /// Relay nuovi verificati che aspettano fuori dalla quota.
+    relays_waiting: usize,
+    /// Identità del relay integrato (per fissarlo come relay di avvio su altri nodi).
+    relay_id: Option<String>,
     veilid_port: u16,
     tokens: (usize, usize),
     issuers_known: usize,
@@ -401,6 +406,7 @@ async fn status(State(ctx): State<Ctx>) -> Json<StatusView> {
             warnings.push(crate::tr!("cli.web.warn_no_relay"));
         }
     }
+    warnings.extend(app.relays.alarms());
     if cfg.veilid_port == 0 {
         warnings.push(crate::tr!("cli.web.warn_random_port"));
     }
@@ -425,7 +431,9 @@ async fn status(State(ctx): State<Ctx>) -> Json<StatusView> {
         reach: app.reach.lock().unwrap().clone(),
         relay: app.relay.lock().unwrap().clone(),
         relays_known,
-        relays_directory: app.relays.directory_len(),
+        relays_directory: app.relays.verified_len(),
+        relays_waiting: app.relays.waiting(),
+        relay_id: app.relay_id.get().cloned(),
         veilid_port: app.config.lock().unwrap().veilid_port,
         tokens: app.wallet.count(),
         issuers_known: app.relays.verifier.known_issuers(),
@@ -818,6 +826,7 @@ async fn set_config(
         // Impostazioni dei server, che l'interfaccia non mostra.
         cfg.bootstrap_server = cur.bootstrap_server;
         cfg.bootstrap_records = cur.bootstrap_records.clone();
+        cfg.relay_seeds = cur.relay_seeds.clone();
         // Enti e liste si gestiscono dal riquadro delle liste.
         cfg.list_issuers = cur.list_issuers.clone();
         cfg.disabled_lists = cur.disabled_lists.clone();
@@ -830,6 +839,35 @@ async fn set_config(
     *ctx.app.config.lock().unwrap() = cfg.clone();
     ctx.app.apply_lists();
     Ok(Json(cfg))
+}
+
+/// La rubrica dei relay: lista di lavoro e conteggi (diagnostica e banco di prova).
+#[derive(Serialize)]
+struct RelaysView {
+    /// Relay usati ora nelle trattative.
+    working: Vec<String>,
+    /// Di cui anziani.
+    seniors: usize,
+    /// Relay nuovi verificati fuori dalla quota.
+    waiting: usize,
+    /// Relay in memoria che rispondono ora.
+    verified: usize,
+    /// Relay in memoria, compresi quelli che ora non rispondono.
+    remembered: usize,
+    /// Relay di avvio configurati.
+    seeds: usize,
+}
+
+async fn relays_view(State(ctx): State<Ctx>) -> Json<RelaysView> {
+    let r = &ctx.app.relays;
+    Json(RelaysView {
+        working: r.current(),
+        seniors: r.seniors(),
+        waiting: r.waiting(),
+        verified: r.verified_len(),
+        remembered: r.remembered_len(),
+        seeds: r.seeds_len(),
+    })
 }
 
 async fn lists_view(State(ctx): State<Ctx>) -> Json<Vec<crate::lists::IssuerView>> {

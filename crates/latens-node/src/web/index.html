@@ -487,7 +487,7 @@ async function refresh() {
       [T("gui.st.reach"), r.summary || T("gui.st.checking")], [T("gui.st.local_ipv4"), r.local_ipv4 || "—"],
       [T("gui.st.public_ipv4"), r.external_ipv4 || "—"], [T("gui.st.upnp"), r.upnp_mapped ? T("gui.yes") : T("gui.no")],
       [T("gui.st.ipv6"), r.ipv6 || "—"], [T("gui.st.relay"), st.relay.note + (st.relay.url ? " — " + st.relay.url : "")],
-      [T("gui.st.relays_known"), T("gui.st.relays_known_v", st.relays_known, st.relays_directory) + (st.relays_skipped ? T("gui.st.relays_skipped", st.relays_skipped) : "")],
+      [T("gui.st.relays_known"), T("gui.st.relays_known_v", st.relays_known, st.relays_directory) + (st.relays_waiting ? T("gui.st.relays_waiting", st.relays_waiting) : "") + (st.relays_skipped ? T("gui.st.relays_skipped", st.relays_skipped) : "")],
       [T("gui.st.reputation"), st.reputation[0] ? T("gui.st.reputation_v", st.reputation[0], st.reputation[1], st.reputation[2]) : T("gui.st.reputation_none")],
       [T("gui.st.traffic"), st.veilid_traffic ? traffico(st.veilid_traffic) : "—"],
       [T("gui.st.veilid_port"), st.veilid_port ? T("gui.st.veilid_port_v", st.veilid_port) : T("gui.st.random")],

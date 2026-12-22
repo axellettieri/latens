@@ -41,7 +41,25 @@ pub struct RelayLimits {
     /// Firma con l'identità del relay: con questa il relay risponde a `GET /latens-id?n=…`
     /// e chi lo verifica sa che all'indirizzo risponde proprio il relay annunciato.
     pub signer: Option<RelaySigner>,
+    /// Pagine servite dal relay stesso: il suo annuncio firmato e l'elenco dei pari.
+    pub pages: Option<Arc<RelayPages>>,
 }
+
+/// Pagine che un relay serve da sé, accanto alla prova d'identità. Il contenuto è già
+/// firmato da chi lo prepara (vedi `relays::RelayPublisher`): qui sono solo byte.
+#[derive(Default)]
+pub struct RelayPages {
+    /// `GET /latens-ann`: gli annunci firmati del relay (`RelayCard` codificata).
+    pub ann: Mutex<Vec<u8>>,
+    /// `GET /latens-peers`: l'elenco firmato dei relay che conosce (`PeerList` codificata).
+    pub peers: Mutex<Vec<u8>>,
+}
+
+/// Percorso dell'annuncio firmato del relay.
+pub const RELAY_ANN_PATH: &str = "/latens-ann";
+
+/// Percorso dell'elenco dei pari del relay.
+pub const RELAY_PEERS_PATH: &str = "/latens-peers";
 
 /// Firma con l'identità di un relay.
 pub type RelaySigner = Arc<dyn Fn(&[u8]) -> Vec<u8> + Send + Sync>;
@@ -51,6 +69,20 @@ pub const RELAY_ID_DOMAIN: &[u8] = b"latens v1 relay identity";
 
 /// Percorso della prova d'identità.
 pub const RELAY_ID_PATH: &str = "/latens-id?n=";
+
+/// Intestazione della risposta alla prova d'identità con l'impronta dell'annuncio che il
+/// relay serve in quel momento: chi lo prova ogni pochi minuti si accorge così, senza
+/// altre richieste, di quando l'annuncio è cambiato (relay riavviato, route nuova) e solo
+/// allora lo richiede. Non è firmata e non serve che lo sia: fa solo da campanello.
+pub const RELAY_ANN_TAG_HEADER: &str = "X-Latens-Ann";
+
+/// Impronta di un annuncio servito (i primi 8 byte di BLAKE3, in esadecimale).
+pub fn ann_tag(card: &[u8]) -> String {
+    blake3::hash(card).as_bytes()[..8]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
 
 /// Relay in esecuzione: il server iroh ed eventualmente il proxy che applica il tetto totale.
 pub struct RelayHandle {
@@ -100,9 +132,10 @@ pub async fn spawn_relay(
         }
         None => format!("http://{outer_addr}").parse()?,
     };
-    // Il proxy davanti al relay serve per il tetto totale e per la prova d'identità.
+    // Il proxy davanti al relay serve per il tetto totale, per la prova d'identità e per le
+    // pagine del relay.
     let bps = limits.total.unwrap_or(0);
-    let (listener, proxy) = if bps == 0 && limits.signer.is_none() {
+    let (listener, proxy) = if bps == 0 && limits.signer.is_none() && limits.pages.is_none() {
         (outer, None)
     } else {
         let inner = std::net::TcpListener::bind(("127.0.0.1", 0))
@@ -128,6 +161,7 @@ pub async fn spawn_relay(
                 bps,
                 load,
                 limits.signer.clone(),
+                limits.pages.clone(),
             ))),
         )
     };
@@ -247,6 +281,34 @@ impl Bucket {
 /// Connessioni contemporanee al massimo verso il relay integrato, in totale e per indirizzo.
 const MAX_PROXY_CONNECTIONS: usize = 2048;
 const MAX_PER_IP: usize = 32;
+/// Richieste al minuto, per indirizzo, a cui il proxy risponde da sé (prova d'identità,
+/// annuncio, elenco dei pari). Un nodo ne fa una decina all'ora; il tetto lascia spazio a
+/// molti nodi dietro lo stesso indirizzo e ferma chi vorrebbe farsi mandare l'elenco dei
+/// pari migliaia di volte per consumare la banda del relay.
+const LOCAL_REQUESTS_PER_MIN: u32 = 120;
+
+/// Richieste recenti per indirizzo alle pagine servite dal proxy.
+#[derive(Default)]
+struct LocalRate {
+    hits: Mutex<HashMap<std::net::IpAddr, (std::time::Instant, u32)>>,
+}
+
+impl LocalRate {
+    /// Conta una richiesta; falso se l'indirizzo ha superato il tetto in questo minuto.
+    fn allow(&self, ip: std::net::IpAddr) -> bool {
+        let mut hits = self.hits.lock().unwrap();
+        let now = std::time::Instant::now();
+        if hits.len() > 16_384 {
+            hits.retain(|_, (at, _)| now.duration_since(*at) < Duration::from_secs(60));
+        }
+        let e = hits.entry(ip).or_insert((now, 0));
+        if now.duration_since(e.0) >= Duration::from_secs(60) {
+            *e = (now, 0);
+        }
+        e.1 += 1;
+        e.1 <= LOCAL_REQUESTS_PER_MIN
+    }
+}
 /// Una connessione senza traffico in nessuna direzione per così tanto si chiude (il relay e
 /// i client si scambiano ping molto più spesso).
 const IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
@@ -293,6 +355,7 @@ async fn throttled_proxy(
     bps: u64,
     load: Option<Arc<crate::load::NetLoad>>,
     signer: Option<RelaySigner>,
+    pages: Option<Arc<RelayPages>>,
 ) {
     let (up, down) = if bps > 0 {
         (
@@ -305,6 +368,7 @@ async fn throttled_proxy(
     // Connessioni contemporanee al massimo: oltre, le nuove si chiudono subito.
     let slots = Arc::new(tokio::sync::Semaphore::new(MAX_PROXY_CONNECTIONS));
     let per_ip: Arc<Mutex<HashMap<std::net::IpAddr, usize>>> = Default::default();
+    let local_rate: Arc<LocalRate> = Arc::default();
     loop {
         let (mut client, peer) = match outer.accept().await {
             Ok(c) => c,
@@ -328,13 +392,22 @@ async fn throttled_proxy(
             }
         };
         let (up, down, load, signer) = (up.clone(), down.clone(), load.clone(), signer.clone());
+        let pages = pages.clone();
+        let local_rate = local_rate.clone();
         tokio::spawn(async move {
             let _permit = permit;
             let _ip = ip_guard;
-            if let Some(signer) = &signer {
-                if answer_identity(&mut client, signer).await {
-                    return;
-                }
+            if (signer.is_some() || pages.is_some())
+                && answer_local(
+                    &mut client,
+                    signer.as_ref(),
+                    pages.as_deref(),
+                    &local_rate,
+                    peer.ip(),
+                )
+                .await
+            {
+                return;
             }
             // Linea satura: niente connessioni nuove (le verifiche /ping passano sempre,
             // altrimenti un relay pieno verrebbe scambiato per irraggiungibile).
@@ -388,31 +461,81 @@ async fn throttled_proxy(
     }
 }
 
-/// Se la connessione chiede la prova d'identità, risponde con la firma del numero ricevuto
-/// e restituisce `true`. Le altre richieste passano al relay senza essere consumate.
-async fn answer_identity(client: &mut tokio::net::TcpStream, signer: &RelaySigner) -> bool {
+/// Inizio comune delle richieste a cui risponde il proxy stesso.
+const LOCAL_PREFIX: &[u8] = b"GET /latens-";
+
+/// Se la connessione chiede la prova d'identità o una pagina del relay, risponde e
+/// restituisce `true`. Le altre richieste passano al relay senza essere consumate.
+async fn answer_local(
+    client: &mut tokio::net::TcpStream,
+    signer: Option<&RelaySigner>,
+    pages: Option<&RelayPages>,
+    rate: &LocalRate,
+    peer: std::net::IpAddr,
+) -> bool {
     use tokio::io::AsyncWriteExt;
-    let want = format!("GET {RELAY_ID_PATH}");
-    let mut head = [0u8; 128];
+    let mut head = [0u8; 160];
     let mut n = 0;
     for _ in 0..20 {
         n = match tokio::time::timeout(Duration::from_secs(2), client.peek(&mut head)).await {
             Ok(Ok(n)) => n,
             _ => return false,
         };
-        // Basta capire se è la prova (prefisso) e, se lo è, avere tutto il numero.
-        let enough_to_decide = n >= want.len() || !want.as_bytes().starts_with(&head[..n]);
-        if n == 0
-            || (enough_to_decide
-                && (!head[..n].starts_with(want.as_bytes()) || n >= want.len() + 64))
-        {
+        if n == 0 {
+            return false;
+        }
+        let seen = &head[..n];
+        // Non è per noi: lo si capisce dai primi byte, senza aspettare altro.
+        let ours = if n >= LOCAL_PREFIX.len() {
+            seen.starts_with(LOCAL_PREFIX)
+        } else {
+            LOCAL_PREFIX.starts_with(seen)
+        };
+        if !ours {
+            return false;
+        }
+        // Per decidere serve la riga di richiesta intera.
+        if n >= LOCAL_PREFIX.len() && (seen.contains(&b'\n') || n == head.len()) {
             break;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    if !head[..n].starts_with(want.as_bytes()) || n < want.len() + 64 {
+    let seen = &head[..n];
+    if !seen.starts_with(LOCAL_PREFIX) || !seen.contains(&b'\n') {
         return false;
     }
+    let line = seen.split(|b| *b == b'\r' || *b == b'\n').next().unwrap_or(&[]);
+    let path = line[4..].split(|b| *b == b' ').next().unwrap_or(&[]);
+    let id_path = RELAY_ID_PATH.as_bytes();
+    enum Ask {
+        Identity([u8; 32]),
+        Page(Vec<u8>),
+        Missing,
+        Bad,
+        TooMany,
+    }
+    let ask = if let Some(hexn) = path.strip_prefix(id_path) {
+        match (signer, std::str::from_utf8(hexn).ok().and_then(unhex32)) {
+            (None, _) => return false,
+            (Some(_), Some(nonce)) => Ask::Identity(nonce),
+            (Some(_), None) => Ask::Bad,
+        }
+    } else if path == RELAY_ANN_PATH.as_bytes() || path == RELAY_PEERS_PATH.as_bytes() {
+        let Some(pages) = pages else { return false };
+        let body = if path == RELAY_ANN_PATH.as_bytes() {
+            pages.ann.lock().unwrap().clone()
+        } else {
+            pages.peers.lock().unwrap().clone()
+        };
+        if body.is_empty() {
+            Ask::Missing
+        } else {
+            Ask::Page(body)
+        }
+    } else {
+        return false;
+    };
+    let ask = if rate.allow(peer) { ask } else { Ask::TooMany };
     // Si consuma la richiesta prima di rispondere: chiudere con byte non letti nel buffer
     // farebbe arrivare un reset invece della risposta.
     {
@@ -429,23 +552,36 @@ async fn answer_identity(client: &mut tokio::net::TcpStream, signer: &RelaySigne
             }
         }
     }
-    let hexn = &head[want.len()..want.len() + 64];
-    let Some(nonce) = std::str::from_utf8(hexn).ok().and_then(unhex32) else {
-        let _ = client
-            .write_all(
-                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-            )
-            .await;
-        return true;
+    let mut extra = String::new();
+    let (status, kind, body): (&str, &str, Vec<u8>) = match ask {
+        Ask::Identity(nonce) => {
+            let mut msg = RELAY_ID_DOMAIN.to_vec();
+            msg.extend_from_slice(&nonce);
+            let signer = signer.expect("controllato sopra");
+            let sig: String = signer(&msg).iter().map(|b| format!("{b:02x}")).collect();
+            if let Some(p) = pages {
+                let card = p.ann.lock().unwrap();
+                if !card.is_empty() {
+                    extra = format!("{RELAY_ANN_TAG_HEADER}: {}\r\n", ann_tag(&card));
+                }
+            }
+            ("200 OK", "text/plain", sig.into_bytes())
+        }
+        Ask::Page(body) => ("200 OK", "application/octet-stream", body),
+        Ask::Missing => ("404 Not Found", "text/plain", Vec::new()),
+        Ask::Bad => ("400 Bad Request", "text/plain", Vec::new()),
+        Ask::TooMany => {
+            extra = "Retry-After: 60\r\n".into();
+            ("429 Too Many Requests", "text/plain", Vec::new())
+        }
     };
-    let mut msg = RELAY_ID_DOMAIN.to_vec();
-    msg.extend_from_slice(&nonce);
-    let sig: String = signer(&msg).iter().map(|b| format!("{b:02x}")).collect();
-    let resp = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sig}",
-        sig.len()
-    );
-    let _ = client.write_all(resp.as_bytes()).await;
+    let mut resp = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    resp.extend_from_slice(&body);
+    let _ = client.write_all(&resp).await;
     let _ = client.shutdown().await;
     true
 }
@@ -824,6 +960,70 @@ mod gate_tests {
         assert!(crate::relays::check_identity(addr, &other.public())
             .await
             .is_err());
+        relay.shutdown().await;
+    }
+
+    /// Le pagine che il relay serve di sé (annuncio, elenco dei pari), l'impronta dell'annuncio
+    /// nella prova d'identità, e il tetto di richieste per indirizzo.
+    #[tokio::test]
+    async fn pagine_del_relay() {
+        use crate::relays::{check_identity, check_relay, fetch_page};
+        let dir = tempfile::tempdir().unwrap();
+        let id = Arc::new(crate::relays::PowIdentity::load_or_create(dir.path(), "relay").unwrap());
+        let signer: RelaySigner = {
+            let id = id.clone();
+            Arc::new(move |m: &[u8]| id.sign(m))
+        };
+        let pages: Arc<RelayPages> = Arc::default();
+        let limits = RelayLimits {
+            signer: Some(signer),
+            pages: Some(pages.clone()),
+            ..Default::default()
+        };
+        let (relay, url) = spawn_relay("127.0.0.1:0".parse().unwrap(), vec![], limits)
+            .await
+            .unwrap();
+        let addr: SocketAddr = url
+            .as_str()
+            .trim_start_matches("http://")
+            .trim_end_matches('/')
+            .parse()
+            .unwrap();
+        // Niente da servire ancora: nessuna pagina e nessuna impronta.
+        assert!(fetch_page(addr, RELAY_ANN_PATH, 1000).await.is_err());
+        assert_eq!(check_identity(addr, &id.public()).await.unwrap(), None);
+        *pages.ann.lock().unwrap() = b"annuncio".to_vec();
+        *pages.peers.lock().unwrap() = vec![7u8; 20_000];
+        assert_eq!(
+            fetch_page(addr, RELAY_ANN_PATH, 1000).await.unwrap(),
+            b"annuncio"
+        );
+        assert_eq!(
+            fetch_page(addr, RELAY_PEERS_PATH, 32 * 1024).await.unwrap(),
+            vec![7u8; 20_000]
+        );
+        // Più lunga di quanto chi chiede è disposto a leggere.
+        assert!(fetch_page(addr, RELAY_PEERS_PATH, 1000).await.is_err());
+        // La prova d'identità dice quale annuncio il relay sta servendo.
+        assert_eq!(
+            check_identity(addr, &id.public()).await.unwrap(),
+            Some(ann_tag(b"annuncio"))
+        );
+        *pages.ann.lock().unwrap() = b"annuncio nuovo".to_vec();
+        assert_eq!(
+            check_identity(addr, &id.public()).await.unwrap(),
+            Some(ann_tag(b"annuncio nuovo"))
+        );
+        // Dietro il proxy il relay vero risponde come sempre.
+        check_relay(addr).await.unwrap();
+        // Oltre il tetto di richieste al minuto il proxy non serve più quell'indirizzo...
+        for _ in 0..LOCAL_REQUESTS_PER_MIN {
+            let _ = fetch_page(addr, RELAY_ANN_PATH, 1000).await;
+        }
+        assert!(fetch_page(addr, RELAY_ANN_PATH, 1000).await.is_err());
+        assert!(check_identity(addr, &id.public()).await.is_err());
+        // ...ma il relay resta raggiungibile: il /ping non passa di lì.
+        check_relay(addr).await.unwrap();
         relay.shutdown().await;
     }
 

@@ -19,6 +19,10 @@ pub struct Config {
     pub download_folder: PathBuf,
     /// Relay dati noti. Tutti i nodi devono usare la stessa lista (finché non arriva l'elenco nella rete).
     pub relays: Vec<String>,
+    /// Relay di avvio in più, oltre a quelli inclusi nell'app: `identità` o `identità@URL`
+    /// (identità = chiave pubblica del relay in esadecimale). Da loro un nodo senza storia
+    /// ricostruisce la rubrica anche se l'indice condiviso è stato sovrascritto.
+    pub relay_seeds: Vec<String>,
     /// Rete Veilid: vuota = la rete privata di Latens (chiave inclusa nell'app); "public" =
     /// rete Veilid pubblica (prove); altro = la chiave di un'altra rete privata.
     pub network_key: Option<String>,
@@ -100,6 +104,7 @@ impl Default for Config {
             published_folders: Vec::new(),
             download_folder: default_download_folder(),
             relays: Vec::new(),
+            relay_seeds: Vec::new(),
             network_key: None,
             bootstrap: Vec::new(),
             bootstrap_records: Vec::new(),

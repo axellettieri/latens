@@ -1,10 +1,17 @@
 //! Directory dei relay.
 //!
-//! Ogni nodo raggiungibile dall'esterno fa da relay e si annuncia in un record condiviso
-//! della DHT (stesso schema delle tabelle: proprietario derivato da un seme noto, 64 caselle).
-//! Un annuncio dice: a questo URL c'è un relay, con questo limite di banda, e questa è la
-//! private route a cui chiedere una verifica di raggiungibilità. È firmato dall'identità del
-//! nodo (con proof-of-work) e scade presto: chi ha l'IP dinamico si riannuncia a ogni cambio.
+//! Ogni nodo raggiungibile dall'esterno fa da relay e firma un annuncio ("biglietto"): a
+//! questo URL c'è un relay, con questo limite di banda, e questa è la private route a cui
+//! chiedere una verifica di raggiungibilità. L'annuncio è firmato dall'identità del relay
+//! (con proof-of-work) e viaggia su tre canali:
+//!
+//! - il relay stesso lo serve via HTTP (`/latens-ann`): canale normale, nessun costo in DHT;
+//! - un record della DHT **di proprietà del relay** (la chiave deriva dalla sua identità,
+//!   solo lui può scriverlo): la riserva autorevole per ritrovarne l'indirizzo;
+//! - l'indice condiviso (stesso schema delle tabelle: proprietario derivato da un seme noto,
+//!   quindi scrivibile da chiunque): solo un suggerimento per scoprire in fretta i relay
+//!   nuovi. Chi lo sovrascrive non toglie nessun relay dalla rubrica degli altri nodi, che
+//!   è un archivio locale (vedi `docs/progetto-rubrica-relay.md`).
 //!
 //! Gli indirizzi dei relay sono pubblici per natura; quello che resta nascosto è *chi
 //! trasferisce cosa*, perché il relay di ogni trasferimento lo estraggono le due parti.
@@ -13,7 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::proto::Bytes32;
 
-pub const DIRECTORY_VERSION: u8 = 3;
+pub const DIRECTORY_VERSION: u8 = 4;
 
 /// Caselle del record della directory.
 pub const DIRECTORY_SLOTS: u16 = 64;
@@ -21,11 +28,23 @@ pub const DIRECTORY_SLOTS: u16 = 64;
 /// Record al massimo della directory (catena di shard): fino a 1024 relay.
 pub const DIRECTORY_SHARDS: u16 = 16;
 
-/// Un annuncio più vecchio di così è scaduto.
-pub const ANNOUNCE_MAX_AGE_SECS: u64 = 30 * 60;
+/// Un annuncio più vecchio di così è scaduto. Non decide se un relay è vivo (lo dice la
+/// prova diretta): limita solo per quanto può circolare un annuncio superato.
+pub const ANNOUNCE_MAX_AGE_SECS: u64 = 3 * 86_400;
 
-/// Ogni quanto un relay ripubblica il proprio annuncio (e subito, se cambia indirizzo).
-pub const ANNOUNCE_EVERY_SECS: u64 = 10 * 60;
+/// Ogni quanto un relay rifirma e ripubblica il proprio annuncio (e subito, a ogni avvio o
+/// se cambia qualcosa: indirizzo, route delle verifiche, chiavi dei gettoni).
+pub const ANNOUNCE_EVERY_SECS: u64 = 12 * 3600;
+
+/// Caselle del record di proprietà di un relay: la 0 porta i suoi annunci, la 1 è riservata.
+/// Il numero entra nella chiave del record: non si può cambiare senza cambiare versione.
+pub const RELAY_RECORD_SLOTS: u16 = 2;
+
+/// Voci al massimo in un elenco dei pari.
+pub const MAX_PEERS: usize = 256;
+
+/// Versione dell'elenco dei pari.
+pub const PEERS_VERSION: u8 = 1;
 
 /// Relay al massimo in una lista scambiata durante la trattativa.
 pub const MAX_RELAYS: usize = 64;
@@ -41,7 +60,10 @@ pub struct RelayAnnounce {
     pub probe_route: Vec<u8>,
     /// Chiavi pubbliche con cui firma i gettoni di contributo: periodo corrente e precedente.
     pub issuer_keys: Vec<crate::credits::IssuerKey>,
-    /// Secondi Unix della pubblicazione.
+    /// Secondi Unix della firma. L'annuncio non dice da quanto tempo il relay è in
+    /// servizio: l'anzianità la stabilisce chi osserva (vedi la rubrica), e una data di
+    /// primo avvio pubblicata aiuterebbe a collegare il relay allo pseudonimo dello stesso
+    /// nodo, che ha cominciato a pubblicare nello stesso momento.
     pub created: u64,
     /// Chiave pubblica Ed25519 dell'identità del nodo.
     pub node: Bytes32,
@@ -63,13 +85,73 @@ impl RelayAnnounce {
             &self.node,
             self.id_pow,
         );
-        let mut out = b"latens v2 relay announce".to_vec();
+        let mut out = b"latens v3 relay announce".to_vec();
         out.extend(postcard::to_allocvec(&unsigned).expect("serializzazione in memoria"));
         out
     }
 }
 
-/// Chiavi del record della directory: uguali per tutti i nodi della rete.
+/// Annunci di un relay, come li serve lui stesso e come stanno nel suo record di proprietà:
+/// al massimo uno per famiglia di indirizzi (IPv4, IPv6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayCard {
+    pub announces: Vec<RelayAnnounce>,
+}
+
+/// Un relay conosciuto da chi pubblica l'elenco.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerEntry {
+    /// Identità del relay.
+    pub node: Bytes32,
+    /// Indirizzo a cui rispondeva. È solo un suggerimento: chi legge ci va a prendere
+    /// l'annuncio firmato e fa la prova d'identità.
+    pub addr: std::net::SocketAddr,
+    /// Chi pubblica lo vede in servizio, nella rete in cui si trova ora, da almeno il
+    /// tempo che fa di un relay un anziano. Conta solo negli elenchi dei relay di avvio,
+    /// di cui chi legge si fida: è così che un nodo senza storia distingue i relay vecchi
+    /// dai nuovi.
+    pub senior: bool,
+    /// Settimana (secondi Unix / 604800) in cui chi pubblica l'ha verificato la prima
+    /// volta in quella rete: decide chi ha la precedenza quando una rete ha più relay dei
+    /// posti ammessi. Solo la settimana, per lo stesso motivo per cui l'annuncio non
+    /// porta date di servizio.
+    pub week: u32,
+}
+
+/// Secondi in una settimana (vedi [`PeerEntry::week`]).
+pub const WEEK_SECS: u64 = 7 * 86_400;
+
+/// Elenco dei relay verificati da un relay, firmato dalla sua identità e servito via HTTP
+/// (`/latens-peers`). Chi lo legge ne ricava solo suggerimenti da verificare: è il modo in
+/// cui i relay si scoprono anche quando l'indice condiviso è stato sovrascritto.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerList {
+    pub version: u8,
+    /// Secondi Unix della firma.
+    pub created: u64,
+    /// Identità del relay che pubblica l'elenco.
+    pub node: Bytes32,
+    pub peers: Vec<PeerEntry>,
+    /// Firma Ed25519 di [`PeerList::signing_bytes`].
+    pub signature: Vec<u8>,
+}
+
+impl PeerList {
+    pub fn signing_bytes(&self) -> Vec<u8> {
+        let unsigned = (self.version, self.created, &self.node, &self.peers);
+        let mut out = b"latens v1 relay peers".to_vec();
+        out.extend(postcard::to_allocvec(&unsigned).expect("serializzazione in memoria"));
+        out
+    }
+}
+
+/// Chiave con cui è sigillato il record di proprietà di un relay (uguale per tutti: come
+/// per l'indice, serve solo a chi non conosce il protocollo).
+pub fn relay_record_seal() -> Bytes32 {
+    blake3::derive_key("latens v1 relay record seal", b"record")
+}
+
+/// Chiavi dell'indice condiviso dei relay: uguali per tutti i nodi della rete.
 pub struct DirectoryKeys {
     pub owner_seed: Bytes32,
     pub seal_key: Bytes32,
@@ -77,8 +159,8 @@ pub struct DirectoryKeys {
 
 pub fn directory_keys() -> DirectoryKeys {
     DirectoryKeys {
-        owner_seed: blake3::derive_key("latens v1 relay directory owner", b"directory"),
-        seal_key: blake3::derive_key("latens v1 relay directory seal", b"directory"),
+        owner_seed: blake3::derive_key("latens v2 relay directory owner", b"directory"),
+        seal_key: blake3::derive_key("latens v2 relay directory seal", b"directory"),
     }
 }
 
@@ -127,12 +209,7 @@ pub const RELAY_EPOCH_SECS: u64 = 6 * 3600;
 /// (ordine per hash di turno e URL): le liste restano compatibili tra fornitore e
 /// richiedente, e il carico ruota su tutti i relay invece di cadere sempre sui primi.
 pub fn normalize_relays(list: &[String]) -> Vec<String> {
-    let epoch = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-        / RELAY_EPOCH_SECS;
-    normalize_relays_at(list, epoch)
+    normalize_relays_at(list, current_epoch())
 }
 
 pub fn normalize_relays_at(list: &[String], epoch: u64) -> Vec<String> {
@@ -144,17 +221,28 @@ pub fn normalize_relays_at(list: &[String], epoch: u64) -> Vec<String> {
     v.sort_unstable();
     v.dedup();
     if v.len() > MAX_RELAYS {
-        let rank = |u: &String| {
-            let mut h = blake3::Hasher::new_derive_key("latens v1 relay epoch");
-            h.update(&epoch.to_le_bytes());
-            h.update(u.as_bytes());
-            *h.finalize().as_bytes()
-        };
-        v.sort_by_cached_key(rank);
+        v.sort_by_cached_key(|u| epoch_rank(u, epoch));
         v.truncate(MAX_RELAYS);
         v.sort_unstable();
     }
     v
+}
+
+/// Turno corrente della selezione dei relay.
+pub fn current_epoch() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+        / RELAY_EPOCH_SECS
+}
+
+/// Posto di un relay nell'ordine del turno: uguale per tutti i nodi, diverso a ogni turno.
+pub fn epoch_rank(url: &str, epoch: u64) -> [u8; 32] {
+    let mut h = blake3::Hasher::new_derive_key("latens v1 relay epoch");
+    h.update(&epoch.to_le_bytes());
+    h.update(url.as_bytes());
+    *h.finalize().as_bytes()
 }
 
 /// Relay in comune tra la propria lista e quella dell'altro, in forma canonica.

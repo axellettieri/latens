@@ -360,7 +360,11 @@ pub struct App {
     pub reach: Mutex<Option<Reachability>>,
     pub relay: Mutex<RelayState>,
     relay_server: Mutex<Option<(data::RelayHandle, String)>>,
-    /// Relay noti: configurazione più directory della rete.
+    /// Pagine servite dal relay integrato: annuncio firmato ed elenco dei pari.
+    relay_pages: Arc<data::RelayPages>,
+    /// Identità del relay integrato (esadecimale), quando è stata caricata.
+    pub relay_id: OnceCell<String>,
+    /// Rubrica dei relay: configurazione più quelli verificati, con memoria su disco.
     pub relays: Arc<RelayBook>,
     /// Gettoni di contributo ricevuti dalle verifiche.
     pub wallet: Arc<Wallet>,
@@ -410,7 +414,15 @@ impl App {
             tokio::task::spawn_blocking(move || Identity::load_or_create(&data_dir2)).await??,
         );
         let inbox = Arc::new(crate::inbox::Inbox::load_or_create(&data_dir)?);
-        let relays = RelayBook::new(config.relays.clone());
+        let relays = RelayBook::open(
+            config.relays.clone(),
+            crate::relay_book::effective_seeds(
+                crate::control::effective_network_key(config.network_key.as_deref()).as_deref()
+                    == Some(crate::control::LATENS_NETWORK_KEY),
+                &config.relay_seeds,
+            ),
+            &data_dir,
+        );
         let data_dir_for_private = data_dir.clone();
         let wallet = Wallet::load(&data_dir);
         let issuer = Issuer::new(&data_dir);
@@ -443,6 +455,8 @@ impl App {
                 ..Default::default()
             }),
             relay_server: Mutex::new(None),
+            relay_pages: Arc::default(),
+            relay_id: OnceCell::new(),
             relays,
             wallet,
             issuer,
@@ -586,9 +600,14 @@ impl App {
                     )
                 }
             };
-        let mut probe_route: Option<Vec<u8>> = None;
+        // Serve per fissare questo relay come relay di avvio (`relay_seeds`) su altri nodi.
+        let id_hex = hex(&relay_id.public());
+        println!("{}", crate::tr!("cli.app.relay_identity", id_hex));
+        let _ = self.relay_id.set(id_hex);
+        let publisher =
+            relays::RelayPublisher::new(relay_id.clone(), self.relay_pages.clone());
+        let mut probes: Option<relays::ProbeService> = None;
         let mut verified: Option<(String, std::time::Instant)> = None;
-        let mut announced: Option<(String, std::time::Instant)> = None;
         loop {
             let (port, limit, total, manual_url) = {
                 let c = self.config.lock().unwrap();
@@ -637,15 +656,37 @@ impl App {
                 continue;
             };
 
+            // Servizio di verifica per gli altri relay: si ricrea se la sua route è morta.
+            if probes.as_ref().is_none_or(|p| !p.alive()) {
+                probes = relays::serve_probes(
+                    &control,
+                    self.issuer.clone(),
+                    Some(self.relays.clone()),
+                )
+                .await
+                .ok();
+            }
+            // L'annuncio firmato è pronto (e servito dal relay stesso) già prima della
+            // verifica: chi ci verifica lo legge lì e ci presenta agli altri relay.
+            let keys = self.issuer.public_keys().await.unwrap_or_default();
+            let route = probes.as_ref().map(|p| p.route.clone()).unwrap_or_default();
+            let own = publisher.prepare(std::slice::from_ref(&url), limit, &route, &keys);
+            self.relays.note_own(&own);
+
             // Raggiungibile dall'esterno? Lo dicono altri relay, provando a collegarsi.
             let still_valid = verified
                 .as_ref()
                 .is_some_and(|(u, t)| *u == url && t.elapsed() < PROBE_VALID_FOR);
-            // L'elenco serve solo per una nuova verifica: non lo si legge a ogni giro.
             let reachable = if still_valid {
                 true
             } else {
-                let dir = relays::read_directory(&control).await.unwrap_or_default();
+                // Servono altri relay a cui chiederlo: la rubrica deve aver fatto un giro.
+                if self.relays.last_refresh().is_none() {
+                    self.set_relay(true, Some(url), crate::tr!("cli.app.relay_waiting_network"));
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    continue;
+                }
+                let dir = self.relays.announces();
                 let before = self.relay_connections();
                 let res = relays::probe_from_network(
                     &control,
@@ -679,41 +720,20 @@ impl App {
 
             if reachable {
                 verified = Some((url.clone(), std::time::Instant::now()));
-                if probe_route.is_none() {
-                    probe_route = relays::serve_probes(&control, self.issuer.clone())
-                        .await
-                        .ok();
+                if let Err(e) = publisher.publish(&control, &self.relays).await
+                {
+                    println!(
+                        "{}",
+                        crate::tr!("cli.app.annuncio_del_relay_fallito", format!("{e:#}"))
+                    );
                 }
-                let due = announced.as_ref().is_none_or(|(u, t)| {
-                    *u != url || t.elapsed().as_secs() >= latens::directory::ANNOUNCE_EVERY_SECS
-                });
-                if due {
-                    let keys = self.issuer.public_keys().await.unwrap_or_default();
-                    match relays::announce(
-                        &control,
-                        &relay_id,
-                        &url,
-                        limit,
-                        probe_route.clone().unwrap_or_default(),
-                        keys,
-                    )
-                    .await
-                    {
-                        Ok(()) => announced = Some((url.clone(), std::time::Instant::now())),
-                        Err(e) => println!(
-                            "{}",
-                            crate::tr!("cli.app.annuncio_del_relay_fallito", format!("{e:#}"))
-                        ),
-                    }
-                }
-                let note = match &announced {
-                    Some((u, _)) if *u == url && limit == 0 => {
-                        crate::tr!("cli.app.relay_announced_unlimited")
-                    }
-                    Some((u, _)) if *u == url => {
-                        crate::tr!("cli.app.relay_raggiungibile_e_annunciato_nella", limit)
-                    }
-                    _ => crate::tr!("cli.app.relay_reachable_not_announced"),
+                publisher.update_peers(&self.relays);
+                let note = if !publisher.announced() {
+                    crate::tr!("cli.app.relay_reachable_not_announced")
+                } else if limit == 0 {
+                    crate::tr!("cli.app.relay_announced_unlimited")
+                } else {
+                    crate::tr!("cli.app.relay_raggiungibile_e_annunciato_nella", limit)
                 };
                 self.set_relay(true, Some(url), note);
             } else {
@@ -774,6 +794,7 @@ impl App {
             total: total_mbit.map(|m| m as u64 * 1_000_000 / 8),
             load: None,
             signer: Some(signer),
+            pages: Some(self.relay_pages.clone()),
         };
         let (server, _) =
             data::spawn_relay(([0, 0, 0, 0], port).into(), vec![url.to_string()], limits).await?;

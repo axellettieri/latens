@@ -503,7 +503,7 @@ pub async fn tagged<F: std::future::Future>(tag: &'static str, f: F) -> F::Outpu
 /// Variabile d'ambiente diagnostica: letta solo nei binari compilati con la feature
 /// `diagnostica` (banco di prova). Nei binari di rilascio non esiste: nessuna variabile può
 /// togliere i percorsi di sicurezza o cambiare il consenso della DHT di un nodo normale.
-fn diag_env(name: &str) -> Result<String, std::env::VarError> {
+pub(crate) fn diag_env(name: &str) -> Result<String, std::env::VarError> {
     if cfg!(feature = "diagnostica") {
         std::env::var(name)
     } else {

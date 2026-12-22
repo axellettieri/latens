@@ -68,7 +68,10 @@ def node_ip6(i):
 
 
 def node_ip(i):
-    return f"{NET_PREFIX}{i // 62500}.{(i // 250) % 250}.{i % 250 + 2}"
+    # Ogni nodo in una rete /16 sua (dal 250° in poi: stessa /16 di un altro ma altra /24),
+    # come nodi veri sparsi per Internet. La lista di lavoro dei relay ammette al massimo 2
+    # relay per /24 e 4 per /16: con tutti i nodi nella stessa /24 ne resterebbero due.
+    return f"{NET_PREFIX}{i % 250}.{(i // 250) % 250}.{i // 62500 + 2}"
 
 
 def ns(i):
@@ -385,7 +388,15 @@ def plain_argv(mode, key, i, data, records):
     return ["bootstrap"] + common + recs
 
 
-def write_app_config(n, key, records, files):
+def relay_identity(binary, data):
+    """Identità del relay di un nodo (creata prima dell'avvio), per i relay di avvio."""
+    os.makedirs(data, exist_ok=True)
+    r = subprocess.run([binary, "relay-id", "--data", data], capture_output=True, text=True, timeout=120)
+    hexid = r.stdout.strip().splitlines()[-1] if r.stdout.strip() else ""
+    return hexid if re.fullmatch(r"[0-9a-f]{64}", hexid) else None
+
+
+def write_app_config(n, key, records, files, seeds=()):
     # Come sui server: l'URL pubblico del relay dà a Veilid l'indirizzo fisso del nodo. Senza,
     # in una rete appena nata nessuno può confermare l'indirizzo degli altri.
     cfg = {
@@ -403,6 +414,9 @@ def write_app_config(n, key, records, files):
         "shared_folders": [os.path.join(n.data, "condivisi")] if files else [],
         "sample_network": False,
         "max_uploads": 4,
+        # Relay di avvio: come quelli inclusi nell'app per la rete vera (le versioni che non
+        # li conoscono ignorano la voce).
+        "relay_seeds": list(seeds),
     }
     os.makedirs(n.data, exist_ok=True)
     with open(os.path.join(n.data, "config.json"), "w") as f:
@@ -440,7 +454,21 @@ def run(args):
     meta["bootstrap_records"] = records
     nodes = list(boots)
     weights = [l[0] for l in LINKS]
-    print(f"nodi: {args.nodes} in modo {args.mode}")
+    # Relay di avvio: i primi nodi app, sempre accesi (come i server della rete vera). Le
+    # loro identità servono nella configurazione di tutti, quindi si creano prima di partire.
+    seeds, seed_nodes = [], set()
+    if args.mode == "app":
+        for k in range(min(args.relay_seeds, args.nodes)):
+            i = args.bootstraps + k
+            hexid = relay_identity(args.bin, os.path.join(root, f"nodo{i:04d}"))
+            if not hexid:
+                print("  (questo binario non ha il comando relay-id: niente relay di avvio)")
+                seeds, seed_nodes = [], set()
+                break
+            seeds.append(f"{hexid}@http://{node_ip(i)}:3340")
+            seed_nodes.add(i)
+    meta["relay_seeds"] = seeds
+    print(f"nodi: {args.nodes} in modo {args.mode}, relay di avvio: {len(seeds)}")
     for k in range(args.nodes):
         i = args.bootstraps + k
         link = rng.choices(LINKS, weights)[0]
@@ -454,9 +482,9 @@ def run(args):
                 files = max(1, int(math.exp(math.log(args.files_median) + 1.0 * rng.gauss(0, 1))))
                 files = min(files, 400)
                 make_files(os.path.join(n.data, "condivisi"), files, rng)
-            write_app_config(n, key, records, files)
+            write_app_config(n, key, records, files, seeds)
             # Rete mista: una parte dei nodi gira la versione precedente (ruolo "<ruolo>-vecchio").
-            if args.bin_old and rng.random() < args.old_frac:
+            if args.bin_old and i not in seed_nodes and rng.random() < args.old_frac:
                 n.bin, n.role = args.bin_old, role + "-vecchio"
             n.start(n.bin, ["app", "--headless", "--data", n.data], env_for())
         else:
@@ -469,7 +497,8 @@ def run(args):
     traffic = open(os.path.join(root, "traffico.csv"), "a")
     traffic.write("t,nodo,ruolo,acceso,inviati,ricevuti,rss_kb,cpu_s\n")
     status = open(os.path.join(root, "stato.csv"), "a")
-    status.write("t,nodo,teste_viste,registri_copiati,release_disponibili,veilid_giu_bps,veilid_su_bps,pari\n")
+    status.write("t,nodo,teste_viste,registri_copiati,release_disponibili,veilid_giu_bps,veilid_su_bps,pari,"
+                 "relay_in_lista,relay_in_attesa\n")
     events = open(os.path.join(root, "eventi.csv"), "a")
     events.write("t,nodo,evento,dettaglio\n")
 
@@ -480,7 +509,8 @@ def run(args):
     churn = {}
     if args.churn:
         for n in nodes[args.bootstraps:]:
-            churn[n.i] = t0 + rng.weibullvariate(args.session_h * 3600, 0.55)
+            if n.i not in seed_nodes:
+                churn[n.i] = t0 + rng.weibullvariate(args.session_h * 3600, 0.55)
     stop = {"now": False}
     signal.signal(signal.SIGINT, lambda *_: stop.update(now=True))
     signal.signal(signal.SIGTERM, lambda *_: stop.update(now=True))
@@ -505,7 +535,8 @@ def run(args):
                     c = st.get("catalog", {}) or {}
                     v = st.get("veilid_traffic") or {}
                     status.write(f"{now - t0:.0f},{n.i},{c.get('heads_seen', '')},{c.get('feeds_copied_total', '')},"
-                                 f"{c.get('available_releases', '')},{v.get('bps_down', '')},{v.get('bps_up', '')},{v.get('peers', '')}\n")
+                                 f"{c.get('available_releases', '')},{v.get('bps_down', '')},{v.get('bps_up', '')},{v.get('peers', '')},"
+                                 f"{st.get('relays_known', '')},{st.get('relays_waiting', '')}\n")
                 status.flush()
                 next_status = now + args.status_every
             # Ricerche e download: ogni nodo acceso, in media downloads_per_hour all'ora.
@@ -524,7 +555,7 @@ def run(args):
             # Andirivieni.
             if args.churn:
                 for n in nodes[args.bootstraps:]:
-                    if now >= churn[n.i]:
+                    if n.i in churn and now >= churn[n.i]:
                         if n.alive():
                             n.stop()
                             churn[n.i] = now + rng.lognormvariate(math.log(args.offline_h * 3600), 1.0)
@@ -548,6 +579,18 @@ def run(args):
                         states[st] = states.get(st, 0) + 1
             meta["download"] = states
             print("download per stato:", states)
+            # Rubriche dei relay a fine prova: servono a misurare quanto le liste di lavoro dei
+            # nodi coincidono (una trattativa accetta la lista comune solo se copre metà della
+            # propria).
+            books = {}
+            for n in nodes[args.bootstraps:]:
+                if n.alive():
+                    b = n.api("/relays")
+                    if isinstance(b, dict) and "working" in b:
+                        b["acceso_da"] = round(time.time() - (n.started or time.time()))
+                        books[n.i] = b
+            with open(os.path.join(root, "relay.json"), "w") as f:
+                json.dump(books, f)
         print("fermo i nodi")
         for n in nodes:
             n.stop(timeout=5)
@@ -614,9 +657,60 @@ def summarize(root):
             "inviati_mb_giorno_mediana": sorted(v[0] for v in vals)[len(vals) // 2] / 1e6,
             "rss_mb_max": max(v[2] for v in vals) / 1024,
         }
+    relay = relay_summary(root)
+    if relay:
+        out["relay"] = relay
     with open(os.path.join(root, "riassunto.json"), "w") as f:
         json.dump(out, f, indent=1)
     print(json.dumps(out, indent=1))
+
+
+def relay_summary(root, warm=900):
+    """Liste di lavoro dei relay a fine prova: dimensioni e quanto coincidono tra i nodi.
+    Due nodi sono compatibili se i relay in comune sono almeno 3 (o tutti, se uno ne ha
+    meno) e almeno metà della lista di ciascuno: è la regola con cui una trattativa accetta
+    la lista comune. I nodi accesi da meno di 15 minuti si contano a parte."""
+    try:
+        books = json.load(open(os.path.join(root, "relay.json")))
+    except (OSError, ValueError):
+        return None
+    if not books:
+        return None
+    med = lambda v: sorted(v)[len(v) // 2] if v else None
+    ready = {i: b for i, b in books.items() if b.get("acceso_da", warm) >= warm}
+    lists = {i: set(b["working"]) for i, b in ready.items()}
+    sizes = [len(l) for l in lists.values()]
+    pairs = ok = 0
+    cover = []
+    ids = sorted(lists)
+    for x, a in enumerate(ids):
+        for b in ids[x + 1:]:
+            la, lb = lists[a], lists[b]
+            common = len(la & lb)
+            pairs += 1
+            good = True
+            for own in (la, lb):
+                if own:
+                    cover.append(common / len(own))
+                good = good and common > 0 and common >= min(3, len(own)) and 2 * common >= len(own)
+            ok += good
+    return {
+        "nodi": len(books),
+        "nodi_accesi_da_poco": len(books) - len(ready),
+        "relay_di_avvio": med([b.get("seeds", 0) for b in books.values()]),
+        "lista_mediana": med(sizes),
+        "lista_min": min(sizes) if sizes else None,
+        "lista_max": max(sizes) if sizes else None,
+        "liste_vuote": sum(1 for s in sizes if s == 0),
+        "anziani_mediana": med([b.get("seniors", 0) for b in ready.values()]),
+        "in_attesa_max": max([b.get("waiting", 0) for b in ready.values()], default=None),
+        "verificati_mediana": med([b.get("verified", 0) for b in ready.values()]),
+        "in_memoria_mediana": med([b.get("remembered", 0) for b in ready.values()]),
+        "coppie": pairs,
+        "coppie_compatibili_pct": round(100 * ok / pairs, 1) if pairs else None,
+        "copertura_mediana_pct": round(100 * med(cover), 1) if cover else None,
+        "copertura_min_pct": round(100 * min(cover), 1) if cover else None,
+    }
 
 
 def check():
@@ -687,6 +781,8 @@ def main():
         p.add_argument("--bin-old", help="secondo binario (versione precedente) per una rete mista")
         p.add_argument("--old-frac", type=float, default=0.0, help="frazione dei nodi app con --bin-old")
         p.add_argument("--bootstraps", type=int, default=3)
+        p.add_argument("--relay-seeds", type=int, default=3,
+                       help="relay di avvio: i primi nodi app, sempre accesi (0 = nessuno)")
         p.add_argument("--hours", type=float, default=2.0)
         p.add_argument("--share-frac", type=float, default=0.3)
         p.add_argument("--files-median", type=float, default=20)

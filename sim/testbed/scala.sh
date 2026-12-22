@@ -9,6 +9,9 @@
 # --misto F: rete mista, la frazione F dei nodi app gira la release --vecchia (predefinita
 #   v0.2.3, scaricata da GitHub); nei riassunti hanno il ruolo "<ruolo>-vecchio".
 # --churn: i nodi si spengono e si riaccendono come nel modello.
+# --semi N: relay di avvio (i primi N nodi app, sempre accesi; predefinito 3, 0 = nessuno).
+# Anzianità dei relay: 30 minuti invece di 3 giorni (LATENS_RELAY_PROBATION_SECS), altrimenti
+# in una prova di poche ore nessun relay diventerebbe anziano.
 # --arene N: MALLOC_ARENA_MAX=N per i nodi (prova della frammentazione della memoria di glibc).
 # La password di sudo la chiede una volta sola, all'inizio. Poi si può lasciare andare.
 set -u
@@ -39,11 +42,13 @@ while [ $# -gt 0 ]; do
     --misto) MISTO=$2; shift ;;   # frazione dei nodi con la release 0.2.3 (rete mista)
     --vecchia) VECCHIA=$2; shift ;;  # versione per --misto (predefinita v0.2.3)
     --churn) EXTRA="$EXTRA --churn" ;;
+    --semi) EXTRA="$EXTRA --relay-seeds $2"; shift ;;
     --solo-analisi) SOLO_ANALISI=1 ;;  # rifà solo i passi 4-6 sui risultati dell'ultima prova
     --commit) COMMIT=$2; shift ;;      # con --solo-analisi: versione di testbed.py per i riassunti
   esac
   shift
 done
+export LATENS_RELAY_PROBATION_SECS=${LATENS_RELAY_PROBATION_SECS:-1800}
 cd "$TB" || exit 1
 come_utente() { sudo -u "$U" -H bash -c "$1"; }
 
@@ -137,6 +142,14 @@ for d in sorted(glob.glob(os.path.join(root, "*_[0-9]*")) + glob.glob(os.path.jo
             print(f"        ricerche: {rj.get('ricerche')}  download a fine prova: {rj.get('download')}")
         for role, v in rj.get("per_ruolo", {}).items():
             print(f"        {role}: {v['nodi']} nodi, mediana {v['mb_giorno_mediana']:.0f} MB/giorno (p95 {v['mb_giorno_p95']:.0f})")
+        rl = rj.get("relay")
+        if rl:
+            print(f"        relay: lista di lavoro mediana {rl['lista_mediana']} (min {rl['lista_min']}, max {rl['lista_max']}, vuote {rl['liste_vuote']}), "
+                  f"anziani {rl['anziani_mediana']}, in attesa al massimo {rl['in_attesa_max']}, verificati {rl['verificati_mediana']}, "
+                  f"in memoria {rl['in_memoria_mediana']}, relay di avvio {rl['relay_di_avvio']}")
+            print(f"        liste compatibili: {rl['coppie_compatibili_pct']}% di {rl['coppie']} coppie di nodi; "
+                  f"copertura mediana {rl['copertura_mediana_pct']}%, minima {rl['copertura_min_pct']}% "
+                  f"({rl['nodi_accesi_da_poco']} nodi accesi da meno di 15 minuti non contati)")
 PY
 echo "=== 5. memoria per ruolo e contenuto di Veilid ==="
 for d in $(find "$OUT" -mindepth 1 -maxdepth 2 -type d -name '*_[0-9]*' | sort); do

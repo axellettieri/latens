@@ -319,6 +319,12 @@ enum Cmd {
         #[command(flatten)]
         net: NetOpts,
     },
+    /// Stampa l'identità del relay di questo nodo (la crea se manca). Serve per indicarlo come relay di avvio ad altri nodi: "relay_seeds": ["IDENTITÀ@http://IP:PORTA"] nel loro config.json
+    RelayId {
+        /// Cartella dei dati del nodo
+        #[arg(long, default_value = "./latens-data")]
+        data: PathBuf,
+    },
     /// Per gli enti: crea una chiave per firmare liste di hash (file privato da custodire) e
     /// stampa la chiave pubblica da far aggiungere ai nodi
     ListKey {
@@ -511,6 +517,8 @@ async fn main() -> Result<()> {
                 let id = id.clone();
                 Arc::new(move |m: &[u8]| id.sign(m))
             };
+            // Pagine servite dal relay stesso: annuncio firmato ed elenco dei pari.
+            let pages: Arc<data::RelayPages> = Arc::default();
             let limits = data::RelayLimits {
                 per_client: limit_mbit.map(|m| {
                     m.max(latens_node::config::MIN_RELAY_MBIT)
@@ -520,9 +528,18 @@ async fn main() -> Result<()> {
                     .map(|m| m.max(latens_node::config::MIN_RELAY_MBIT) as u64 * 1_000_000 / 8),
                 load: None,
                 signer: Some(signer),
+                pages: Some(pages.clone()),
             };
             let (_server, url) = data::spawn_relay(bind, public_url.clone(), limits).await?;
             println!("{}", latens_node::tr!("cli.main.relay_attivo", url));
+            // Serve per fissare questo relay come relay di avvio (`relay_seeds`) su altri nodi.
+            println!(
+                "{}",
+                latens_node::tr!(
+                    "cli.app.relay_identity",
+                    latens_node::session::hex(&id.public())
+                )
+            );
             if !announce {
                 tokio::signal::ctrl_c().await?;
                 return Ok(());
@@ -552,29 +569,43 @@ async fn main() -> Result<()> {
             let control =
                 start_control_on(&net, veilid_port, bootstrap_server, host, false).await?;
             let issuer = latens_node::credits::Issuer::new(&net.data);
-            let every = std::time::Duration::from_secs(latens::directory::ANNOUNCE_EVERY_SECS);
-            let mut route: Option<Vec<u8>> = None;
+            // Rubrica: serve per l'elenco dei pari da pubblicare e per presentare agli
+            // altri i relay che verifichiamo.
+            let seeds = latens_node::relay_book::effective_seeds(
+                net_key.as_deref() == Some(latens_node::control::LATENS_NETWORK_KEY),
+                &[],
+            );
+            let book = RelayBook::open(net.relays.clone(), seeds, &net.data);
+            book.spawn_refresh(control.clone(), std::time::Duration::from_secs(300));
+            let publisher = relays::RelayPublisher::new(id.clone(), pages);
+            let every = std::time::Duration::from_secs(300);
+            let mut probes: Option<relays::ProbeService> = None;
             loop {
                 // Il primo nodo di una rete nuova non può creare route finché non arriva qualcun
-                // altro: si annuncia senza verifiche e riprova al giro dopo.
-                if route.is_none() {
-                    match relays::serve_probes(&control, issuer.clone()).await {
-                        Ok(r) => {
+                // altro: si annuncia senza verifiche e riprova al giro dopo. Una route morta
+                // si sostituisce (e l'annuncio si rifirma con quella nuova).
+                if probes.as_ref().is_none_or(|p| !p.alive()) {
+                    match relays::serve_probes(&control, issuer.clone(), Some(book.clone())).await
+                    {
+                        Ok(p) => {
                             println!(
                                 "{}",
                                 latens_node::tr!(
                                     "cli.main.verifiche_di_raggiungibilita_attive_per"
                                 )
                             );
-                            route = Some(r);
+                            probes = Some(p);
                         }
-                        Err(e) => println!(
-                            "{}",
-                            latens_node::tr!(
-                                "cli.main.verifiche_non_ancora_disponibili",
-                                format!("{e:#}")
+                        Err(e) => {
+                            probes = None;
+                            println!(
+                                "{}",
+                                latens_node::tr!(
+                                    "cli.main.verifiche_non_ancora_disponibili",
+                                    format!("{e:#}")
+                                )
                             )
-                        ),
+                        }
                     }
                 }
                 if let Some(t) = control.traffic().filter(|t| t.seconds > 0) {
@@ -604,44 +635,39 @@ async fn main() -> Result<()> {
                         )
                     );
                 }
-                // Un annuncio per URL (IPv4 e IPv6): stessa identità, caselle distinte.
-                let mut failed = None;
-                for public in &public_url {
-                    if let Err(e) = relays::announce(
-                        &control,
-                        &id,
-                        public,
-                        limit_mbit.unwrap_or(0),
-                        route.clone().unwrap_or_default(),
-                        issuer.public_keys().await.unwrap_or_default(),
-                    )
-                    .await
-                    {
-                        failed = Some(latens_node::tr!("cli.main.msg", public, format!("{e:#}")));
-                    }
-                }
-                let wait = match failed {
-                    None => {
-                        match relays::read_directory(&control).await {
-                            Ok(d) => println!(
-                                "{}",
-                                latens_node::tr!(
-                                    "cli.main.annunciato_relay_nella_directory",
-                                    d.len()
-                                )
-                            ),
-                            Err(_) => println!("{}", latens_node::tr!("cli.main.annunciato")),
-                        }
-                        if route.is_some() {
+                // Un annuncio per URL (IPv4 e IPv6), stessa identità: sulla pagina del relay,
+                // nel suo record di proprietà e nell'indice condiviso.
+                let route = probes.as_ref().map(|p| p.route.clone()).unwrap_or_default();
+                let own = publisher.prepare(
+                    &public_url,
+                    limit_mbit.unwrap_or(0),
+                    &route,
+                    &issuer.public_keys().await.unwrap_or_default(),
+                );
+                book.note_own(&own);
+                let wait = match publisher.publish(&control, &book).await {
+                    Ok(()) => {
+                        publisher.update_peers(&book);
+                        println!(
+                            "{}",
+                            latens_node::tr!(
+                                "cli.main.annunciato_relay_nella_directory",
+                                book.directory_len()
+                            )
+                        );
+                        if probes.is_some() {
                             every
                         } else {
                             std::time::Duration::from_secs(30)
                         }
                     }
-                    Some(e) => {
+                    Err(e) => {
                         println!(
                             "{}",
-                            latens_node::tr!("cli.main.annuncio_fallito_riprovo_tra_s", e)
+                            latens_node::tr!(
+                                "cli.main.annuncio_fallito_riprovo_tra_s",
+                                format!("{e:#}")
+                            )
                         );
                         std::time::Duration::from_secs(30)
                     }
@@ -876,6 +902,13 @@ async fn main() -> Result<()> {
                     }
                 }
             }
+        }
+        Cmd::RelayId { data } => {
+            // Solo la chiave pubblica: il file relay.key resta dov'è.
+            let id =
+                tokio::task::spawn_blocking(move || PowIdentity::load_or_create(&data, "relay"))
+                    .await??;
+            println!("{}", latens_node::session::hex(&id.public()));
         }
         Cmd::ListKey { out } => {
             anyhow::ensure!(
@@ -1320,6 +1353,7 @@ async fn demo(
                 total: Some(10_000_000 / 8),
                 load: Some(load),
                 signer: None,
+                pages: None,
             }
         } else {
             data::RelayLimits {
@@ -1327,6 +1361,7 @@ async fn demo(
                 total: relay_total_mbit.map(|m| m as u64 * 1_000_000 / 8),
                 load: None,
                 signer: None,
+                pages: None,
             }
         };
         let (s, url) = data::spawn_relay(([127, 0, 0, 1], 0).into(), vec![], limits).await?;
@@ -1496,6 +1531,7 @@ async fn demo_content(
                 total: Some(10_000_000 / 8),
                 load: Some(load),
                 signer: None,
+                pages: None,
             }
         } else {
             data::RelayLimits::default()
