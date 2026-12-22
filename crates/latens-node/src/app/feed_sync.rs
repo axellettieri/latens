@@ -344,15 +344,20 @@ impl App {
             .unwrap()
             .kept_blocks()
             .unwrap_or_default();
-        for h in own.into_iter().chain(kept) {
+        // I blocchi propri si servono anche dalla tabella; quelli copiati da altri solo dalla
+        // casella postale, come quando li si copia (altrimenti a ogni riavvio si tornerebbe a
+        // osservare una tabella per ogni blocco copiato).
+        let own_set: std::collections::HashSet<_> = own.iter().copied().collect();
+        for h in own.into_iter().chain(kept.into_iter().filter(|h| !own_set.contains(h))) {
             let hash = Hash::from_bytes(h);
             if let Ok(bytes) = self.store.blobs().get_bytes(hash).await {
-                self.provide(
+                self.provide_with(
                     hash,
                     bytes.len() as u64,
                     String::new(),
                     ContentKind::File,
                     false,
+                    own_set.contains(&h),
                 );
             }
         }
