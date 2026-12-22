@@ -1,5 +1,13 @@
 Latens è sperimentale: la rete è appena nata. / Latens is experimental: the network has just been born.
 
+**0.2.4 — not compatible with 0.2.3 and earlier: update every node.** Security and network release, after two internal reviews.
+
+- **Relays can no longer be captured.** Until 0.2.3 anyone could overwrite the shared list of relays and remain the only relays of the network. Each node now keeps its own memory of the relays it has verified; the shared list is only a hint. New relays take at most a third of the list for their first 3 days, at most 4 relays per /16 network are used, and the Status tab warns about sudden changes (`docs/progetto-rubrica-relay.md`).
+- **Nobody owns Latens: entry servers are yours to choose.** Settings has a new "Entry servers" field with the nodes used to join the network for the first time. The default list is a convenience and can be replaced entirely; a node that can be an entry server shows the lines to share. A new node asks a few entry relays at random, even from very long lists, and believes only what more than half of them agree on.
+- **More private and stricter:** private routes on the Latens network use two hops, requests can reach a source directly without passing through the shared table, signatures are checked in strict mode, keys are written atomically with private permissions and never silently regenerated.
+- **Network:** request tables split into 4096 groups, copied catalogue blocks served only on direct request, far fewer repeated reads. Large networks (100–150 nodes in our test bench) no longer lose their catalogue.
+- New command `latens relay-id`.
+
 **0.2.3 — update recommended.** About 75% less background traffic. DHT answers on the Latens network carry at most 5 node records instead of 20, and watched request tables use the value that comes with each change notification instead of reading it again; the periodic safety check of a watched table now runs every 2 minutes instead of every few seconds, and a watch that lapses is renewed. In a 50-node test a node went from about 140 GB to about 35–47 GB a day, with the same catalogue, heads and download success.
 
 **0.2.2 — update recommended.** Much lower and stable memory use on busy networks: the system memory allocator fragmented memory under heavy traffic (in a 50-node test a node grew past 500 MB within an hour); Latens now uses mimalloc and stays around 250 MB. Veilid's in-memory DHT caches are capped at 32 MB each (Veilid sized them at 1/32 of the RAM). Diagnostics: `LATENS_VEILID_STATS=<seconds>` periodically logs what Veilid holds in memory and how many operations Latens asks of it.

@@ -106,15 +106,17 @@ network (`--bootstrap udp://IP:5150,tcp://IP:5150` to give its bootstrap nodes).
 
 ## Relay directory and dynamic IPs (Phase 5)
 
-Every reachable node is a relay and announces itself in a shared DHT record: URL
-(`http://public-IP:port`, never a name or a private address), bandwidth limit and a private route
-for reachability checks. Announcements are signed by a dedicated relay identity (separate from the
-catalog pseudonym, so a relay's IP is not linked to what that node shares), carry an identity
-proof-of-work, expire after 30 minutes and are renewed every 10 minutes — and immediately when the
-public address changes, so dynamic IPs are fine. Before announcing, a node asks up to three other
-relays to connect back (`GET /ping`); only relays that answer are announced and used.
+Every reachable node is a relay. It signs an announcement (URL, bandwidth limit, private route
+for reachability checks) with a dedicated relay identity, separate from the catalog pseudonym so
+a relay's IP is not linked to what that node shares, and carrying an identity proof of work. The
+announcement is served by the relay itself, stored in a DHT record only that relay can write, and
+hinted in a shared index. New relays ask others to connect back before they are used.
 
-Each node's relay list is its configured relays plus the live directory entries. In the
+Each node keeps its own persistent book of the relays it has verified; overwriting the shared
+index removes nothing from it. Relays seen for less than 3 days take at most a third of the
+working list, with limits per network. A node without history starts from the entry servers in
+its settings: the default list can be replaced entirely, and a relay is considered long-standing
+only if most of the entry relays consulted say so. Details in `docs/progetto-rubrica-relay.md`. In the
 negotiation (protocol v3) the provider sends its list, the requester answers with the relays both
 know, and the relay is drawn among those. A party rejects a common list that does not cover at
 least half of its own: neither side can narrow the draw to relays it controls (at most it doubles

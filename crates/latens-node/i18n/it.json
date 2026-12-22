@@ -167,7 +167,7 @@
  "cli.relays.indirizzo_non_pubblico": "indirizzo non pubblico",
  "cli.relays.lettura_della_directory_dei_relay": "lettura della directory dei relay fallita: {0}",
  "cli.relays.nessuna_risposta_entro_s": "nessuna risposta entro 5 s",
- "cli.relays.no_seeds": "Nessun relay di avvio configurato: un nodo nuovo scopre i relay solo dall'indice condiviso, che chiunque può sovrascrivere. In una rete privata indicane almeno uno in relay_seeds (config.json).",
+ "cli.relays.no_seeds": "Nessun relay di avvio configurato: un nodo nuovo scopre i relay solo dall'indice condiviso, che chiunque può sovrascrivere. In una rete privata indicane almeno uno in \"Server di ingresso\".",
  "cli.relays.probe_negative": "non raggiungibile da lì",
  "cli.relays.recent_issue": " (emissione recente per la stessa rete o periodo diverso)",
  "cli.relays.ricevuti_gettoni_di_contributo_da": "ricevuti {0} gettoni di contributo da {1}",

@@ -15,7 +15,11 @@ use crate::control::{bootstrap_entries_from_records, LATENS_BOOTSTRAP_RECORDS, L
 use crate::relay_book::{parse_seed, LATENS_RELAY_SEEDS};
 
 /// Voci al massimo in un elenco.
-pub const MAX_SERVERS: usize = 256;
+pub const MAX_SERVERS: usize = 20_000;
+
+/// Nodi di bootstrap contattati a ogni avvio, a caso tra quelli dell'elenco: ne basta uno, e
+/// con elenchi lunghi il carico si divide. (Dei relay di avvio il campione lo fa la rubrica.)
+pub const BOOTSTRAP_PER_START: usize = 16;
 
 /// Un elenco diviso per tipo.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -40,8 +44,9 @@ fn is_bootstrap(line: &str) -> bool {
 /// Righe utili di un elenco, senza commenti né doppioni. `Err` = la prima riga non valida.
 pub fn clean(lines: &[String]) -> Result<Vec<String>, String> {
     let mut out: Vec<String> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for l in lines.iter().map(|l| l.trim()) {
-        if l.is_empty() || l.starts_with('#') || out.iter().any(|o| o == l) {
+        if l.is_empty() || l.starts_with('#') || !seen.insert(l) {
             continue;
         }
         if !(is_bootstrap(l) || parse_seed(l).is_some()) || out.len() >= MAX_SERVERS {

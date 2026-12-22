@@ -167,7 +167,7 @@
  "cli.relays.indirizzo_non_pubblico": "keine öffentliche Adresse",
  "cli.relays.lettura_della_directory_dei_relay": "Lesen des Relay-Verzeichnisses fehlgeschlagen: {0}",
  "cli.relays.nessuna_risposta_entro_s": "keine Antwort innerhalb von 5 s",
- "cli.relays.no_seeds": "Kein Start-Relay konfiguriert: Ein neuer Knoten findet Relays nur über den gemeinsamen Index, den jeder überschreiben kann. In einem privaten Netz mindestens eines in relay_seeds (config.json) angeben.",
+ "cli.relays.no_seeds": "Kein Start-Relay konfiguriert: Ein neuer Knoten findet Relays nur über den gemeinsamen Index, den jeder überschreiben kann. In einem privaten Netz mindestens eines in \"Einstiegsserver\" angeben.",
  "cli.relays.probe_negative": "von dort nicht erreichbar",
  "cli.relays.recent_issue": " (kürzliche Ausgabe für dasselbe Netz oder anderer Zeitraum)",
  "cli.relays.ricevuti_gettoni_di_contributo_da": "{0} Beitrags-Token von {1} erhalten",

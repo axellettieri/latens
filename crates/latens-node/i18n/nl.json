@@ -167,7 +167,7 @@
  "cli.relays.indirizzo_non_pubblico": "geen openbaar adres",
  "cli.relays.lettura_della_directory_dei_relay": "lezen van de relaygids mislukt: {0}",
  "cli.relays.nessuna_risposta_entro_s": "geen antwoord binnen 5 s",
- "cli.relays.no_seeds": "Geen startrelay ingesteld: een nieuw knooppunt vindt relays alleen via de gedeelde index, die iedereen kan overschrijven. Geef in een privénetwerk er minstens één op in relay_seeds (config.json).",
+ "cli.relays.no_seeds": "Geen startrelay ingesteld: een nieuw knooppunt vindt relays alleen via de gedeelde index, die iedereen kan overschrijven. Geef in een privénetwerk er minstens één op in \"Toegangsservers\".",
  "cli.relays.probe_negative": "vanaf daar niet bereikbaar",
  "cli.relays.recent_issue": " (recente uitgifte voor hetzelfde netwerk, of andere periode)",
  "cli.relays.ricevuti_gettoni_di_contributo_da": "{0} bijdragetokens ontvangen van {1}",

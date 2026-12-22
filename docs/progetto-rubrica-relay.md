@@ -95,6 +95,10 @@ che arriva dalle altre.
    lista firmata da qualcuno. L'utente può sostituirlo per intero dalle impostazioni («Server
    di ingresso», `servers` nella configurazione) insieme ai nodi di bootstrap, e chi gestisce
    un server trova lì le righe da pubblicare.
+   L'elenco può contenere migliaia di server. Ogni nodo ne consulta al più **9**, scelti a caso,
+   al più uno per rete /16, e sempre gli stessi finché rispondono (chi non risponde viene
+   sostituito con un altro dell'elenco). Dei nodi di bootstrap ne contatta 16 a caso a ogni
+   avvio.
 3. **Indice condiviso**: come prima, ma solo come suggerimento.
 4. **Elenchi dei pari**: ogni relay pubblica via HTTP (`GET /latens-peers`) l'elenco firmato
    dei relay che ha verificato e che stanno dentro i tetti per rete (identità e indirizzo; al
@@ -137,7 +141,13 @@ visto qualcuno di cui si fida:
   sua parola vale solo per i relay che il nodo incontra mentre *si mette in pari*: nelle
   prime 6 ore di vita della rubrica, o nelle 6 ore dopo un'assenza di più di un'ora (nodo
   spento o senza linea). Gli altri relay il nodo li ha visti comparire di persona, e vale ciò
-  che ha visto. I relay di avvio stessi sono anziani per definizione.
+  che ha visto. I relay di avvio che il nodo consulta sono anziani per definizione; gli altri
+  dell'elenco valgono come relay qualunque.
+
+  Decide la **maggioranza**: serve più della metà dei relay di avvio consultati che hanno dato
+  un elenco con almeno un anziano (chi non ne vede nessuno è lui stesso appena arrivato e non
+  vota). Lo stesso vale per la settimana del primo incontro. Con nove consultati ne servono
+  cinque; con uno solo decide lui.
 
 Senza relay di avvio (reti private che non ne configurano) un nodo ha solo ciò che ha visto:
 nei suoi primi 3 giorni non ha anziani, tratta la rete come appena nata e usa tutti i relay.
@@ -220,7 +230,8 @@ turno e la caduta della propria linea non sono allarmi.
 | Interroga `/latens-id` e `/latens-ann` di un relay per sapere quando riparte | Può: l'impronta e la data di firma del biglietto cambiano a ogni riavvio. Lo vedeva già provando il relay ogni minuto; resta un segnale in più per chi correla orari, da trattare con A3 |
 | Nodi della DHT malevoli vicino alla chiave di un record di proprietà | Possono nascondere o servire vecchio quel record, non falsificarlo. Indice, HTTP ed elenchi dei pari restano |
 | Controlla la linea tra un nodo nuovo e i relay di avvio | Non può falsificare biglietti ed elenchi (sono firmati e le identità dei seed sono nell'app), ma può bloccarli |
-| Compromette un relay di avvio | Può far passare per anziani i relay che vuole agli occhi dei nodi nuovi o appena tornati; per chi era in rete vale ciò che ha visto. È la stessa fiducia già data ai nodi di bootstrap |
+| Compromette un relay di avvio | Da solo non basta: serve la maggioranza di quelli che il nodo consulta. Con la maggioranza può far passare per anziani i relay che vuole agli occhi dei nodi nuovi o appena tornati; per chi era in rete vale ciò che ha visto |
+| Mette molti suoi server in un elenco pubblico | Conta la quota, non il numero: ogni nodo ne estrae 9 in reti diverse. Con un quinto dell'elenco ha la maggioranza nel campione in circa il 2% dei nodi; con metà dell'elenco, in un nodo su due. L'elenco va preso da chi si conosce |
 
 **Rischi residui principali.**
 
@@ -267,6 +278,7 @@ vedono i relay gli uni degli altri. I nodi vanno aggiornati tutti insieme.
 | Attesa massima tra le prove di un relay già verificato che non risponde | 2 ore |
 | Dimenticato dopo | 7 giorni senza risposta (1 giorno se non ha mai risposto) |
 | Anzianità | 3 giorni nella stessa rete /16 (o /32) |
+| Relay di avvio consultati | 9 a caso, uno per /16; decide più della metà |
 | Parola dei relay di avvio | per i relay incontrati nelle prime 6 ore della rubrica o dopo più di un'ora di assenza |
 | Rinnovo dell'annuncio nell'indice | quando ha più di un giorno, o manca, o l'indirizzo è cambiato |
 | Quota dei nuovi | un terzo della lista, almeno 2, con almeno 3 anziani |

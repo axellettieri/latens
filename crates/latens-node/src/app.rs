@@ -535,6 +535,8 @@ impl App {
             let key = crate::control::effective_network_key(c.network_key.as_deref());
             let mut records =
                 crate::servers::effective(key.as_deref(), c.servers.as_deref()).bootstrap_records;
+            crate::relays::shuffle(&mut records);
+            records.truncate(crate::servers::BOOTSTRAP_PER_START);
             for r in &c.bootstrap_records {
                 if !records.contains(r) {
                     records.push(r.clone());

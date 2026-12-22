@@ -70,6 +70,11 @@ pub const PROBATION_SECS: u64 = 3 * 86_400;
 /// può far passare per anziani dei relay appena nati agli occhi dei nodi che erano in rete.
 const CATCH_UP_SECS: u64 = 6 * 3600;
 const AWAY_SECS: u64 = 3600;
+/// Relay di avvio consultati da un nodo. L'elenco può averne migliaia: ogni nodo ne usa
+/// pochi, scelti a caso, in reti diverse e sempre gli stessi finché rispondono. Così il
+/// costo non cresce con l'elenco, e chi ne controlla una minoranza difficilmente ha la
+/// maggioranza nel campione di un nodo.
+pub const ACTIVE_SEEDS: usize = 9;
 /// Con meno anziani di così la rete è appena nata: si usano tutti i relay.
 const YOUNG_NETWORK: usize = 3;
 /// Posti minimi per i relay nuovi quando gli anziani bastano.
@@ -185,13 +190,14 @@ pub fn parse_seed(s: &str) -> Option<Seed> {
 pub fn effective_seeds(latens_network: bool, extra: &[String]) -> Vec<Seed> {
     let builtin = if latens_network { LATENS_RELAY_SEEDS } else { &[] };
     let mut out: Vec<Seed> = Vec::new();
+    let mut seen = HashSet::new();
     for s in builtin
         .iter()
         .map(|s| s.to_string())
         .chain(extra.iter().cloned())
     {
         if let Some(seed) = parse_seed(&s) {
-            if !out.iter().any(|o| o.node == seed.node) {
+            if seen.insert(seed.node) {
                 out.push(seed);
             }
         }
@@ -247,7 +253,7 @@ struct Known {
     /// parola dei relay di avvio.
     caught_up: bool,
     /// Cosa ne dicono i relay di avvio, in questa rete larga.
-    vouched: Option<Vouch>,
+    vouched: Votes,
     /// Ultima prova diretta riuscita (0 = mai).
     last_ok: u64,
     /// Quando ne abbiamo sentito parlare la prima volta.
@@ -280,18 +286,64 @@ struct Vouch {
     week: u32,
 }
 
-impl Vouch {
-    /// Unisce le parole di più relay di avvio (o di due letture): basta che uno lo dica
-    /// anziano, e vale la settimana più vecchia.
-    fn merge(old: Option<Vouch>, new: Vouch) -> Vouch {
-        match old {
-            None => new,
-            Some(o) => Vouch {
-                senior: o.senior || new.senior,
-                week: o.week.min(new.week),
-            },
+/// Le parole di più relay di avvio sullo stesso relay: l'ultima di ciascuno.
+type Votes = Vec<(Bytes32, Vouch)>;
+
+fn add_vote(votes: &mut Votes, seed: Bytes32, v: Vouch) -> bool {
+    match votes.iter_mut().find(|(s, _)| *s == seed) {
+        Some((_, old)) if *old == v => false,
+        Some((_, old)) => {
+            *old = v;
+            true
+        }
+        None => {
+            votes.push((seed, v));
+            true
         }
     }
+}
+
+/// Esito del voto: `voters` sono i relay di avvio consultati che hanno risposto con un elenco
+/// utile. Serve più della metà di loro, sia per l'anzianità sia per la settimana (vale la più
+/// vecchia su cui concorda la maggioranza): nessuno, da solo, decide per gli altri.
+fn verdict(votes: &Votes, voters: &HashSet<Bytes32>) -> Option<Vouch> {
+    let need = voters.len() / 2 + 1;
+    let v: Vec<Vouch> = votes
+        .iter()
+        .filter(|(s, _)| voters.contains(s))
+        .map(|(_, v)| *v)
+        .collect();
+    let mut weeks: Vec<u32> = v.iter().map(|v| v.week).collect();
+    weeks.sort_unstable();
+    Some(Vouch {
+        senior: v.iter().filter(|v| v.senior).count() >= need,
+        week: *weeks.get(need - 1)?,
+    })
+}
+
+/// Sceglie i relay di avvio da consultare: prima quelli di `keep` ancora in elenco, poi altri
+/// a caso, al più uno per rete larga, mai quelli di `avoid`.
+fn choose_seeds(seeds: &[Seed], keep: &[Bytes32], avoid: &HashSet<Bytes32>) -> Vec<Seed> {
+    let mut rest: Vec<&Seed> = seeds.iter().filter(|s| !keep.contains(&s.node)).collect();
+    shuffle(&mut rest);
+    let kept: Vec<&Seed> = keep
+        .iter()
+        .filter_map(|n| seeds.iter().find(|s| s.node == *n))
+        .collect();
+    let mut nets = HashSet::new();
+    let mut out: Vec<Seed> = Vec::new();
+    for s in kept.into_iter().chain(rest) {
+        if out.len() >= ACTIVE_SEEDS {
+            break;
+        }
+        let new_net = s
+            .addr
+            .is_none_or(|a| simulation() || nets.insert(wide_prefix(a.ip())));
+        if new_net && !avoid.contains(&s.node) {
+            out.push(s.clone());
+        }
+    }
+    out
 }
 
 /// Identità e indirizzo da verificare, arrivati da un elenco dei pari, da una presentazione
@@ -304,8 +356,8 @@ struct Hint {
     /// Viene da un relay di avvio (è lui, o sta nel suo elenco): si prova per primo e non
     /// esce dalla coda per far posto ad altri.
     trusted: bool,
-    /// Cosa dice del relay il relay di avvio che l'ha suggerito a questo indirizzo.
-    vouched: Option<Vouch>,
+    /// Cosa dicono del relay i relay di avvio che l'hanno suggerito a questo indirizzo.
+    vouched: Votes,
 }
 
 #[derive(Default)]
@@ -334,6 +386,12 @@ struct BookState {
     /// Giri di fila in cui tutte le prove sono fallite insieme.
     offline_rounds: u32,
     seeds_at: Option<Instant>,
+    /// Relay di avvio che questo nodo consulta (vedi [`ACTIVE_SEEDS`]), quelli che hanno dato
+    /// un elenco con almeno un anziano (gli altri non hanno ancora visto abbastanza per
+    /// votare), e i tentativi falliti di raggiungerli.
+    active: Vec<Seed>,
+    voters: HashSet<Bytes32>,
+    seed_fails: HashMap<Bytes32, u32>,
     seed_record_at: HashMap<Bytes32, Instant>,
     /// Quando la rubrica ha conosciuto i primi relay (0 = non ancora).
     born: u64,
@@ -360,6 +418,9 @@ struct Saved {
     alive_at: u64,
     #[serde(default)]
     catch_up_from: u64,
+    /// Relay di avvio consultati: identità, e se hanno già votato.
+    #[serde(default)]
+    seeds: Vec<(String, bool)>,
     relays: Vec<SavedRelay>,
 }
 
@@ -372,9 +433,9 @@ struct SavedRelay {
     last_ok: u64,
     #[serde(default)]
     caught_up: bool,
-    /// Parola dei relay di avvio: anziano, e settimana (`None` = non ne hanno parlato).
+    /// Parole dei relay di avvio: chi, anziano, settimana.
     #[serde(default)]
-    vouched: Option<(bool, u32)>,
+    votes: Vec<(String, bool, u32)>,
 }
 
 /// Relay noti al nodo: quelli in configurazione più quelli verificati.
@@ -414,6 +475,7 @@ impl RelayBook {
     pub fn open(configured: Vec<String>, seeds: Vec<Seed>, data_dir: &std::path::Path) -> Arc<Self> {
         let path = data_dir.join(BOOK_FILE);
         let mut state = BookState::default();
+        let mut keep: Vec<Bytes32> = Vec::new();
         if let Some(saved) = std::fs::read(&path)
             .ok()
             .and_then(|b| serde_json::from_slice::<Saved>(&b).ok())
@@ -423,6 +485,14 @@ impl RelayBook {
             state.born = saved.born.min(t);
             state.alive_at = saved.alive_at.min(t);
             state.catch_up_from = saved.catch_up_from.min(t);
+            for (id, voted) in &saved.seeds {
+                if let Some(s) = parse_seed(id) {
+                    keep.push(s.node);
+                    if *voted {
+                        state.voters.insert(s.node);
+                    }
+                }
+            }
             for r in saved.relays.into_iter().take(MAX_KNOWN) {
                 let Some(seed) = parse_seed(&r.node) else {
                     continue;
@@ -441,7 +511,18 @@ impl RelayBook {
                         created: r.created,
                         first_seen: r.first.min(t),
                         caught_up: r.caught_up,
-                        vouched: r.vouched.map(|(senior, week)| Vouch { senior, week }),
+                        vouched: r
+                            .votes
+                            .iter()
+                            .take(ACTIVE_SEEDS)
+                            .filter_map(|(id, senior, week)| {
+                                let v = Vouch {
+                                    senior: *senior,
+                                    week: *week,
+                                };
+                                Some((parse_seed(id)?.node, v))
+                            })
+                            .collect(),
                         last_ok: r.last_ok.min(t),
                         heard: r.first.min(t),
                         check: None,
@@ -454,6 +535,7 @@ impl RelayBook {
                 );
             }
         }
+        state.active = choose_seeds(&seeds, &keep, &HashSet::new());
         Arc::new(Self {
             configured: Mutex::new(normalize_relays(&configured)),
             seeds: Mutex::new(seeds),
@@ -471,8 +553,14 @@ impl RelayBook {
 
     /// Sostituisce i relay di avvio.
     pub fn set_seeds(&self, seeds: Vec<Seed>) {
+        let mut st = self.state.lock().unwrap();
+        let keep: Vec<Bytes32> = st.active.iter().map(|s| s.node).collect();
+        st.active = choose_seeds(&seeds, &keep, &HashSet::new());
+        st.seed_fails.clear();
+        st.seeds_at = None;
+        st.dirty = true;
+        drop(st);
         *self.seeds.lock().unwrap() = seeds;
-        self.state.lock().unwrap().seeds_at = None;
     }
 
     /// Lista canonica da usare ora nelle trattative. I relay che negli ultimi 30 minuti non
@@ -764,14 +852,55 @@ impl RelayBook {
         let seeds = self.seeds.lock().unwrap().clone();
         let mut st = self.state.lock().unwrap();
         let mut out: Vec<Bytes32> = Vec::new();
-        let seeds_due = st.seeds_at.is_none_or(|t| t.elapsed() >= SEED_EVERY);
+        let verified = |st: &BookState, node: &Bytes32| {
+            [false, true]
+                .iter()
+                .any(|v6| st.known.get(&(*node, *v6)).is_some_and(|k| k.ok()))
+        };
+        // Finché nessuno risponde e in elenco ce ne sono altri si insiste a ogni giro.
+        let hurry = seeds.len() > st.active.len() && !st.active.iter().any(|s| verified(&st, &s.node));
+        let seeds_due = hurry || st.seeds_at.is_none_or(|t| t.elapsed() >= SEED_EVERY);
         if seeds_due {
             st.seeds_at = Some(Instant::now());
-            for s in &seeds {
-                let verified = [false, true]
+            for s in st.active.clone() {
+                if verified(&st, &s.node) {
+                    st.seed_fails.remove(&s.node);
+                } else {
+                    let n = st.seed_fails.get(&s.node).map_or(0, |n| n + 1);
+                    st.seed_fails.insert(s.node, n);
+                }
+            }
+            // Chi non risponde da più tentativi si sostituisce con un altro dell'elenco, ma
+            // solo se la linea funziona: altrimenti sembrerebbero spenti tutti.
+            let online = st.known.values().any(|k| k.ok()) || st.known.values().all(|k| k.last_ok == 0);
+            let gone: HashSet<Bytes32> = st
+                .seed_fails
+                .iter()
+                .filter(|(_, n)| **n >= 2)
+                .map(|(s, _)| *s)
+                .collect();
+            if online && st.active.iter().any(|s| gone.contains(&s.node)) {
+                let old = st.active.clone();
+                let keep: Vec<Bytes32> = old
                     .iter()
-                    .any(|v6| st.known.get(&(s.node, *v6)).is_some_and(|k| k.ok()));
-                if verified {
+                    .map(|s| s.node)
+                    .filter(|n| !gone.contains(n))
+                    .collect();
+                let mut next = choose_seeds(&seeds, &keep, &gone);
+                if next.len() <= keep.len() {
+                    // Provati tutti: si ricomincia da capo.
+                    st.seed_fails.clear();
+                }
+                for s in old {
+                    if next.len() < ACTIVE_SEEDS && !next.contains(&s) {
+                        next.push(s);
+                    }
+                }
+                st.active = next;
+                st.dirty = true;
+            }
+            for s in st.active.clone() {
+                if verified(&st, &s.node) {
                     continue;
                 }
                 if let Some(addr) = s.addr {
@@ -902,20 +1031,22 @@ impl RelayBook {
             // L'elenco di un relay di avvio si rilegge anche a ogni cambio di turno: in testa
             // porta la lista di lavoro del turno, che con molti relay cambia ogni volta.
             let epoch = current_epoch();
+            let active: HashSet<Bytes32> = st.active.iter().map(|s| s.node).collect();
             let mut v: Vec<((Bytes32, bool), String)> = st
                 .known
                 .iter()
                 .filter(|(key, k)| {
                     k.ok()
                         && (k.peers_at.is_none_or(|p| p.elapsed() >= PEERS_EVERY)
-                            || (k.peers_epoch != epoch && self.is_seed(&key.0)))
+                            || (k.peers_epoch != epoch && active.contains(&key.0)))
                 })
                 .map(|(key, k)| (*key, k.url.clone()))
                 .collect();
             shuffle(&mut v);
-            // Prima gli elenchi dei relay di avvio.
-            v.sort_by_key(|(key, _)| !self.is_seed(&key.0));
-            v.truncate(n);
+            // Prima gli elenchi dei relay di avvio consultati, e tutti: il voto si fa insieme.
+            v.sort_by_key(|(key, _)| !active.contains(&key.0));
+            let votes = v.iter().filter(|(key, _)| active.contains(&key.0)).count();
+            v.truncate(n.max(votes));
             v
         };
         let mut reads = tokio::task::JoinSet::new();
@@ -930,9 +1061,9 @@ impl RelayBook {
         }
         while let Some(r) = reads.join_next().await {
             let Ok((key, list)) = r else { continue };
-            let trusted = self.is_seed(&key.0);
             let mut guard = self.state.lock().unwrap();
             let st = &mut *guard;
+            let trusted = st.active.iter().any(|s| s.node == key.0);
             if let Some(k) = st.known.get_mut(&key) {
                 k.peers_at = Some(Instant::now());
                 k.peers_epoch = current_epoch();
@@ -941,15 +1072,18 @@ impl RelayBook {
             crate::control::count("relay_peer_list", list.peers.len());
             let mut peers = list.peers;
             if trusted {
+                if peers.iter().any(|p| p.senior) {
+                    st.voters.insert(key.0);
+                } else {
+                    st.voters.remove(&key.0);
+                }
                 // La parola di un relay di avvio sui relay che conosciamo già, nella stessa
                 // rete larga in cui li conosce lui.
                 for p in &peers {
                     if let Some(k) = st.known.get_mut(&(p.node, p.addr.is_ipv6())) {
                         let same_net = relay_socket(&k.url)
                             .is_ok_and(|a| wide_prefix(a.ip()) == wide_prefix(p.addr.ip()));
-                        let v = Vouch::merge(k.vouched, vouch_of(p));
-                        if same_net && k.vouched != Some(v) {
-                            k.vouched = Some(v);
+                        if same_net && add_vote(&mut k.vouched, key.0, vouch_of(p)) {
                             st.dirty = true;
                         }
                     }
@@ -965,7 +1099,7 @@ impl RelayBook {
                 if taken >= cap {
                     break;
                 }
-                let vouched = trusted.then(|| vouch_of(&p));
+                let vouched = trusted.then(|| (key.0, vouch_of(&p)));
                 if st.add_hint(p.node, p.addr, trusted, vouched) {
                     taken += 1;
                 }
@@ -989,8 +1123,8 @@ impl RelayBook {
                 if !(k.ok() && k.url == format!("http://{}", h.addr)) {
                     return true;
                 }
-                if let Some(v) = h.vouched {
-                    k.vouched = Some(Vouch::merge(k.vouched, v));
+                for (s, v) in &h.vouched {
+                    add_vote(&mut k.vouched, *s, *v);
                 }
                 false
             });
@@ -1056,7 +1190,8 @@ impl RelayBook {
                         .hints
                         .iter()
                         .find(|h| h.node == node && h.addr == addr)
-                        .and_then(|h| h.vouched);
+                        .map(|h| h.vouched.clone())
+                        .unwrap_or_default();
                     st.hints.retain(|h| !(h.node == node && h.addr == addr));
                     st.target_fail.remove(&url);
                     for a in card {
@@ -1074,8 +1209,8 @@ impl RelayBook {
                             }
                             k.card_at = Some(Instant::now());
                             k.card_tag = tag;
-                            if let Some(v) = vouched {
-                                k.vouched = Some(Vouch::merge(k.vouched, v));
+                            for (s, v) in vouched {
+                                add_vote(&mut k.vouched, s, v);
                             }
                             st.dirty = true;
                         }
@@ -1114,9 +1249,15 @@ impl RelayBook {
     /// Ricalcola la lista di lavoro dai relay verificati.
     fn rebuild(&self, t: u64, offline: bool) {
         let epoch = current_epoch();
-        let seeds: HashSet<Bytes32> = self.seeds.lock().unwrap().iter().map(|s| s.node).collect();
         let mut guard = self.state.lock().unwrap();
         let st = &mut *guard;
+        // Contano solo i relay di avvio che il nodo consulta: gli altri dell'elenco, che
+        // possono essere migliaia, valgono come relay qualunque.
+        let seeds: HashSet<Bytes32> = st.active.iter().map(|s| s.node).collect();
+        st.voters.retain(|s| seeds.contains(s));
+        for k in st.known.values_mut() {
+            k.vouched.retain(|(s, _)| seeds.contains(s));
+        }
         // Chi non risponde da troppo viene dimenticato.
         let before = st.known.len();
         st.known.retain(|_, k| {
@@ -1148,7 +1289,7 @@ impl RelayBook {
             .map(|k| {
                 // La parola dei relay di avvio vale finché ce ne sono di configurati, e
                 // solo per i relay incontrati mentre il nodo si metteva in pari.
-                let vouched = k.vouched.filter(|_| k.caught_up && !seeds.is_empty());
+                let vouched = verdict(&k.vouched, &st.voters).filter(|_| k.caught_up);
                 standing(
                     k.url.clone(),
                     k.first_seen,
@@ -1245,6 +1386,11 @@ impl RelayBook {
                 born: st.born,
                 alive_at: st.alive_at,
                 catch_up_from: st.catch_up_from,
+                seeds: st
+                    .active
+                    .iter()
+                    .map(|s| (crate::session::hex(&s.node), st.voters.contains(&s.node)))
+                    .collect(),
                 relays: st
                     .known
                     .values()
@@ -1256,7 +1402,11 @@ impl RelayBook {
                         created: k.created,
                         last_ok: k.last_ok,
                         caught_up: k.caught_up,
-                        vouched: k.vouched.map(|v| (v.senior, v.week)),
+                        votes: k
+                            .vouched
+                            .iter()
+                            .map(|(s, v)| (crate::session::hex(s), v.senior, v.week))
+                            .collect(),
                     })
                     .collect(),
             }
@@ -1447,7 +1597,7 @@ impl BookState {
                     if k.net != net {
                         k.first_seen = 0;
                         k.caught_up = false;
-                        k.vouched = None;
+                        k.vouched.clear();
                         k.net = net;
                     }
                     k.url = url;
@@ -1493,7 +1643,7 @@ impl BookState {
                         created: a.created,
                         first_seen: 0,
                         caught_up: false,
-                        vouched: None,
+                        vouched: Vec::new(),
                         last_ok: 0,
                         heard: t,
                         check: None,
@@ -1516,7 +1666,7 @@ impl BookState {
         node: Bytes32,
         addr: SocketAddr,
         trusted: bool,
-        vouched: Option<Vouch>,
+        vouched: Option<(Bytes32, Vouch)>,
     ) -> bool {
         let url = format!("http://{addr}");
         if relay_socket(&url).is_err() {
@@ -1536,8 +1686,8 @@ impl BookState {
             // Già in coda: la parola di un relay di avvio si aggiunge.
             if trusted {
                 h.trusted = true;
-                if let Some(v) = vouched {
-                    h.vouched = Some(Vouch::merge(h.vouched, v));
+                if let Some((s, v)) = vouched {
+                    add_vote(&mut h.vouched, s, v);
                 }
             }
             return false;
@@ -1566,7 +1716,7 @@ impl BookState {
             tries: 0,
             next: Instant::now(),
             trusted,
-            vouched,
+            vouched: vouched.into_iter().collect(),
         });
         true
     }
@@ -1725,7 +1875,7 @@ fn vouch_of(p: &PeerEntry) -> Vouch {
 ///
 /// Nessuna data la dichiara il relay. Conta la prima volta in cui l'ha visto, nella rete
 /// in cui si trova, qualcuno di cui il nodo si fida: il nodo stesso (`first_seen`), o un
-/// relay di avvio (`vouched`), che è il modo in cui un nodo senza storia distingue subito i
+/// relay di avvio a maggioranza (`vouched`, vedi [`verdict`]), che è il modo in cui un nodo senza storia distingue subito i
 /// relay vecchi dai nuovi. Un relay di avvio è anziano per definizione.
 ///
 /// La precedenza nei tetti per rete va a settimane (quella più vecchia tra le due fonti) e
@@ -2105,11 +2255,6 @@ mod tests {
         // Un relay di avvio è anziano per definizione, e passa per primo.
         let c = standing(u(), T - 60, None, true, T, PROBATION_SECS);
         assert!(c.senior && c.week == 0);
-        // Più relay di avvio: basta che uno lo dica anziano, vale la settimana più vecchia.
-        let a = Vouch { senior: false, week: 50 };
-        let b = Vouch { senior: true, week: 70 };
-        assert_eq!(Vouch::merge(Some(a), b), Vouch { senior: true, week: 50 });
-        assert_eq!(Vouch::merge(None, b), b);
     }
 
     #[test]
@@ -2161,7 +2306,7 @@ mod tests {
                 first_seen,
                 // Come un nodo appena installato: vale la parola dei relay di avvio.
                 caught_up: true,
-                vouched,
+                vouched: vouched.map(|v| (id(200), v)).into_iter().collect(),
                 last_ok: now(),
                 heard: first_seen,
                 check: Some(Check::new(true, 0, true)),
@@ -2224,6 +2369,7 @@ mod tests {
         {
             // Il nodo ha verificato tutti un minuto fa, per la prima volta.
             let mut st = book.state.lock().unwrap();
+            st.voters.insert(id(200));
             let first = t - 60;
             known(&mut st, 200, "http://40.0.0.1:3340", first, None);
             // Cinque relay che il relay di avvio conosce da dieci giorni.
@@ -2276,6 +2422,7 @@ mod tests {
             }]);
             {
                 let mut st = book.state.lock().unwrap();
+                st.voters.insert(id(200));
                 // Il nodo conosce da un mese il relay di avvio e altri cinque relay.
                 for i in 0..5u16 {
                     known(&mut st, i, &format!("http://41.{i}.0.1:3340"), t - 30 * DAY, None);
@@ -2395,13 +2542,14 @@ mod tests {
         }
         let fresh = RelayBook::new(vec![]);
         fresh.set_seeds(vec![Seed {
-            node: id(9999),
+            node: id(200),
             addr: None,
         }]);
         {
             // Il nodo nuovo ha appena verificato i relay dell'elenco: per lui sono anziani
             // perché lo dice il relay di avvio.
             let mut st = fresh.state.lock().unwrap();
+            st.voters.insert(id(200));
             for (i, p) in list.iter().enumerate() {
                 let url = format!("http://{}", p.addr);
                 known(&mut st, i as u16, &url, t - 30, Some(vouch_of(p)));
@@ -2520,7 +2668,7 @@ mod tests {
             // Verificato dieci giorni fa, attestato da un relay di avvio.
             k.first_seen = t - 10 * DAY;
             k.last_ok = t;
-            k.vouched = Some(vouch);
+            k.vouched = vec![([9; 32], vouch)];
             k.check = Some(Check::new(true, 0, true));
         }
         // Nuovo indirizzo nella stessa /16: va riprovato, ma l'anzianità resta.
@@ -2528,7 +2676,7 @@ mod tests {
         let k = &st.known[&key];
         assert_eq!(k.url, "http://50.60.200.7:3340");
         assert!(k.check.is_none());
-        assert_eq!((k.first_seen, k.vouched), (t - 10 * DAY, Some(vouch)));
+        assert_eq!((k.first_seen, k.vouched.clone()), (t - 10 * DAY, vec![([9; 32], vouch)]));
         // Un annuncio più vecchio (replica) non riporta indietro l'indirizzo.
         st.absorb(signed("http://50.60.1.1:3340", t - 300), t, false);
         assert_eq!(st.known[&key].url, "http://50.60.200.7:3340");
@@ -2536,7 +2684,7 @@ mod tests {
         st.absorb(signed("http://50.61.1.1:3340", t - 100), t, false);
         let k = &st.known[&key];
         assert_eq!(k.url, "http://50.61.1.1:3340");
-        assert_eq!((k.first_seen, k.vouched), (0, None));
+        assert_eq!((k.first_seen, k.vouched.clone()), (0, vec![]));
         assert_eq!(st.known.len(), 1);
     }
 
@@ -2587,12 +2735,86 @@ mod tests {
     }
 
     #[test]
+    fn serve_la_maggioranza_dei_relay_di_avvio() {
+        let v = |senior, week| Vouch { senior, week };
+        let voters: HashSet<Bytes32> = (1..=3).map(id).collect();
+        // Uno su tre mente: né l'anzianità né la settimana passano.
+        let one: Votes = vec![(id(1), v(true, 1))];
+        assert_eq!(verdict(&one, &voters), None);
+        let one: Votes = vec![(id(1), v(true, 1)), (id(2), v(false, 90)), (id(3), v(false, 91))];
+        assert_eq!(verdict(&one, &voters), Some(v(false, 90)));
+        // Due su tre concordano.
+        let two: Votes = vec![(id(1), v(true, 50)), (id(2), v(true, 60))];
+        assert_eq!(verdict(&two, &voters), Some(v(true, 60)));
+        // Chi non è tra quelli consultati non vota, e due su quattro non bastano.
+        let alien: Votes = vec![(id(1), v(true, 1)), (id(9), v(true, 1))];
+        assert_eq!(verdict(&alien, &voters), None);
+        let four: HashSet<Bytes32> = (1..=4).map(id).collect();
+        assert_eq!(verdict(&two, &four), None);
+        // Con un solo relay di avvio decide lui; con nessuno, nessuno.
+        assert_eq!(verdict(&one, &HashSet::from([id(1)])), Some(v(true, 1)));
+        assert_eq!(verdict(&one, &HashSet::new()), None);
+        // La parola nuova di un relay di avvio sostituisce la sua vecchia.
+        let mut votes = two.clone();
+        assert!(add_vote(&mut votes, id(2), v(false, 60)));
+        assert!(!add_vote(&mut votes, id(2), v(false, 60)));
+        assert_eq!(votes.len(), 2);
+    }
+
+    #[test]
+    fn con_migliaia_di_relay_di_avvio_se_ne_consultano_pochi() {
+        let seeds: Vec<Seed> = (0..5000u16)
+            .map(|i| Seed {
+                node: id(i),
+                addr: format!("{}.{}.{}.1:3340", 60 + i % 5, i / 5 % 200, i / 1000).parse().ok(),
+            })
+            .collect();
+        let none = HashSet::new();
+        let a = choose_seeds(&seeds, &[], &none);
+        assert_eq!(a.len(), ACTIVE_SEEDS);
+        let nets: HashSet<String> = a.iter().map(|s| wide_prefix(s.addr.unwrap().ip())).collect();
+        assert_eq!(nets.len(), ACTIVE_SEEDS);
+        // Sempre gli stessi finché ci sono; un altro nodo ne sceglie altri.
+        let keep: Vec<Bytes32> = a.iter().map(|s| s.node).collect();
+        assert_eq!(choose_seeds(&seeds, &keep, &none), a);
+        assert_ne!(choose_seeds(&seeds, &[], &none), a);
+        // Mille voci in una sola rete larga valgono per una.
+        let same: Vec<Seed> = (0..1000u16)
+            .map(|i| Seed {
+                node: id(i),
+                addr: format!("60.1.{}.{}:3340", i / 250, i % 250 + 1).parse().ok(),
+            })
+            .collect();
+        assert_eq!(choose_seeds(&same, &[], &none).len(), 1);
+
+        // Chi non risponde viene sostituito, chi risponde resta.
+        let book = RelayBook::new(vec![]);
+        book.set_seeds(seeds);
+        let good = {
+            let mut st = book.state.lock().unwrap();
+            let s = st.active[0].clone();
+            let n = u16::from_le_bytes([s.node[0], s.node[1]]);
+            known(&mut st, n, &format!("http://{}", s.addr.unwrap()), now(), None);
+            s
+        };
+        let before = book.state.lock().unwrap().active.clone();
+        for _ in 0..3 {
+            book.state.lock().unwrap().seeds_at = None;
+            book.plan_lookups();
+        }
+        let after = book.state.lock().unwrap().active.clone();
+        assert_eq!(after.len(), ACTIVE_SEEDS);
+        assert!(after.contains(&good));
+        assert_eq!(after.iter().filter(|s| before.contains(s)).count(), 1);
+    }
+
+    #[test]
     fn coda_dei_suggerimenti_piena() {
         let mut st = BookState::default();
         let addr = |i: usize| -> SocketAddr {
             format!("60.{}.{}.1:3340", i / 250, i % 250).parse().unwrap()
         };
-        let v = |week| Vouch { senior: true, week };
+        let v = |week| ([8; 32], Vouch { senior: true, week });
         for i in 0..MAX_HINTS {
             assert!(st.add_hint([1; 32], addr(i), false, None));
         }
@@ -2606,10 +2828,10 @@ mod tests {
         let failed = st.hints[7].addr;
         assert!(st.add_hint([2; 32], addr(MAX_HINTS), false, None));
         assert!(st.hints.iter().all(|h| h.addr != failed));
-        assert!(st.hints.iter().any(|h| h.trusted && h.vouched == Some(v(5))));
+        assert!(st.hints.iter().any(|h| h.trusted && h.vouched == vec![v(5)]));
         // Lo stesso suggerimento ripetuto da un relay di avvio diventa fidato.
         assert!(!st.add_hint([2; 32], addr(MAX_HINTS), true, Some(v(9))));
         let h = st.hints.iter().find(|h| h.node == [2; 32]).unwrap();
-        assert!(h.trusted && h.vouched == Some(v(9)));
+        assert!(h.trusted && h.vouched == vec![v(9)]);
     }
 }

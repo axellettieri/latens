@@ -167,7 +167,7 @@
  "cli.relays.indirizzo_non_pubblico": "adres niepubliczny",
  "cli.relays.lettura_della_directory_dei_relay": "odczyt katalogu przekaźników nie powiódł się: {0}",
  "cli.relays.nessuna_risposta_entro_s": "brak odpowiedzi w ciągu 5 s",
- "cli.relays.no_seeds": "Nie skonfigurowano przekaźnika startowego: nowy węzeł poznaje przekaźniki tylko ze wspólnego indeksu, który każdy może nadpisać. W sieci prywatnej podaj co najmniej jeden w relay_seeds (config.json).",
+ "cli.relays.no_seeds": "Nie skonfigurowano przekaźnika startowego: nowy węzeł poznaje przekaźniki tylko ze wspólnego indeksu, który każdy może nadpisać. W sieci prywatnej podaj co najmniej jeden w \"Serwery wejściowe\".",
  "cli.relays.probe_negative": "nieosiągalny stamtąd",
  "cli.relays.recent_issue": " (niedawne wydanie dla tej samej sieci lub inny okres)",
  "cli.relays.ricevuti_gettoni_di_contributo_da": "otrzymano {0} żetonów wkładu od {1}",
