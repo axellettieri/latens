@@ -86,13 +86,26 @@ pub async fn check_and_map(port: u16) -> Reachability {
 
     // La ricerca è un solo pacchetto UDP multicast: può perdersi, e con più schede di rete
     // (VPN, macchine virtuali) Windows può mandarlo su quella sbagliata. Si prova dalla
-    // scheda che porta a Internet, poi da quella scelta dal sistema.
+    // scheda che porta a Internet, poi da quella scelta dal sistema, infine chiedendo
+    // direttamente all'indirizzo abituale del router (.1): una risposta a una richiesta
+    // diretta passa anche dove il firewall blocca quelle al multicast.
+    let router = r
+        .local_ipv4
+        .filter(|ip| ip.is_private())
+        .map(|ip| Ipv4Addr::new(ip.octets()[0], ip.octets()[1], ip.octets()[2], 1));
     let mut found = None;
-    for bind in [r.local_ipv4, r.local_ipv4, None] {
+    for (bind, direct) in [
+        (r.local_ipv4, None),
+        (r.local_ipv4, router),
+        (None, None),
+    ] {
         let mut opts = SearchOptions::default();
         opts.timeout = Some(Duration::from_secs(4));
         if let Some(ip) = bind {
             opts.bind_addr = SocketAddr::new(IpAddr::V4(ip), 0);
+        }
+        if let Some(ip) = direct {
+            opts.broadcast_address = SocketAddr::new(IpAddr::V4(ip), 1900);
         }
         if let Ok(gw) = search_gateway(opts).await {
             found = Some(gw);
