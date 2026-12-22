@@ -174,7 +174,7 @@ for f in glob.glob(os.path.join(d, "nodo*", "nodo.log")):
     rates = groups.setdefault(g, {})
     for k in b:
         a0 = a.get(k, (0, 0))
-        rates.setdefault(k, []).append(((b[k][0] - a0[0]) / mins, (b[k][1] - a0[1]) / mins))
+        rates.setdefault(k, []).append(((b[k][0] - a0[0]) / mins, (b[k][1] - a0[1]) / mins, i))
 for g, rates in sorted(groups.items()):
     if len(groups) > 1:
         print(f"--- {g} ---")
@@ -182,7 +182,8 @@ for g, rates in sorted(groups.items()):
     for k, v in sorted(rates.items()):
         n = [x[0] for x in v]; kb = [x[1] / 1024 for x in v]
         if max(n) > 0:
-            print(f"{k:>26} {st.median(n):>10.1f} {max(n):>10.1f} {st.median(kb):>11.1f}")
+            top = max(v, key=lambda x: x[0])[2]
+            print(f"{k:>26} {st.median(n):>10.1f} {max(n):>10.1f} {st.median(kb):>11.1f}   max: nodo{top:04d} {roles.get(top, '')}")
 PY
 done
 tar czf "$TB/scala.tgz" -C "$TB" scala scala.log 2>/dev/null

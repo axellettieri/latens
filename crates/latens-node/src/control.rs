@@ -1336,6 +1336,30 @@ impl VeilidControl {
                     next.remove(0);
                 }
             }
+            // Una notifica può elencare molte caselle (anche già lette o svuotate): con più di
+            // due si chiede prima a Veilid quali sono davvero nuove (un'operazione sola).
+            if next.len() > 2 && next.len() < all.len() {
+                ops::add("dht_inspect_notify", 0);
+                if let Ok(report) = self
+                    .rc
+                    .inspect_dht_record(key.clone(), None, DHTReportScope::UpdateGet)
+                    .await
+                {
+                    let newer = report.newer_online_subkeys();
+                    let mut keep = Vec::new();
+                    for (sk, nseq) in report.subkeys().iter().zip(report.network_seqs()) {
+                        let Some(n) = nseq.to_option() else { continue };
+                        if next.contains(&sk)
+                            && newer.contains(sk)
+                            && !handled.get(&sk).is_some_and(|h| *h >= n)
+                        {
+                            handled.insert(sk, n);
+                            keep.push(sk);
+                        }
+                    }
+                    next = keep;
+                }
+            }
             // Legge le altre caselle indicate in parallelo: un giro di rete per tutte.
             let mut reads = tokio::task::JoinSet::new();
             for subkey in next.drain(..) {
