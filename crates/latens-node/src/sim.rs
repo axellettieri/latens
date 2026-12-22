@@ -181,6 +181,7 @@ pub async fn simulate(cfg: SimConfig) -> Result<()> {
                 size,
                 slots: UploadSlots::new(4),
                 table: true,
+                inbox: true,
             });
             provider_tasks.push((f, tokio::spawn(p.serve()).abort_handle()));
             stores.push(mem);

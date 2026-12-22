@@ -71,6 +71,7 @@ async fn announce_in_feed(
         size: bytes.len() as u64,
         slots: UploadSlots::new(4),
         table: true,
+        inbox: true,
     });
     tokio::spawn(provider.serve());
     let fh = Arc::new(FeedHead {
@@ -700,6 +701,7 @@ async fn main() -> Result<()> {
                 size,
                 slots: UploadSlots::new(8),
                 table: true,
+                inbox: true,
             });
             tokio::select! {
                 r = provider.serve() => r?,
@@ -756,6 +758,7 @@ async fn main() -> Result<()> {
                 size: built.size,
                 slots: UploadSlots::new(8),
                 table: true,
+                inbox: true,
             });
             tokio::select! {
                 r = provider.serve() => r?,
@@ -796,6 +799,7 @@ async fn main() -> Result<()> {
                 size: share.size,
                 slots: UploadSlots::new(8),
                 table: true,
+                inbox: true,
             });
             tokio::select! {
                 r = provider.serve() => r?,
@@ -1377,6 +1381,7 @@ async fn demo(
             size: size_mb << 20,
             slots: UploadSlots::new(8),
             table: true,
+            inbox: true,
         });
         tokio::spawn(provider.serve());
     }
@@ -1542,6 +1547,7 @@ async fn demo_content(
             size: built.size,
             slots: UploadSlots::new(8),
             table: true,
+            inbox: true,
         });
         tokio::spawn(provider.serve());
         tags.push((built.tag, store));
@@ -1642,6 +1648,7 @@ async fn demo_content(
         size: share.size,
         slots: UploadSlots::new(8),
         table: true,
+        inbox: true,
     });
     tokio::spawn(provider.serve());
     let private_hits = catalog::search(&control, "spiaggia").await?;
@@ -1734,6 +1741,7 @@ async fn demo_credits() -> Result<()> {
         size: buf.len() as u64,
         slots: slots.clone(),
         table: true,
+        inbox: true,
     });
     tokio::spawn(provider.serve());
 

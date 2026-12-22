@@ -10,7 +10,7 @@ use std::{
 };
 
 use anyhow::{anyhow, bail, Context, Result};
-use ed25519_dalek::{Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 use latens::{
     directory::{
         canonical, directory_keys, normalize_relays, ProbeCall, ProbeReply, RelayAnnounce,
@@ -64,7 +64,7 @@ impl PowIdentity {
                 .map_err(|_| anyhow!(crate::tr!("cli.relays.danneggiato", path.display())))?,
             Err(_) => {
                 let seed = crate::data::random32();
-                std::fs::write(&path, seed)
+                crate::secret::write_secret(&path, &seed)
                     .with_context(|| crate::tr!("cli.config.scrittura", path.display()))?;
                 seed
             }
@@ -97,14 +97,20 @@ impl PowIdentity {
     }
 }
 
+/// Verifica Ed25519 "strict": rifiuta chiavi deboli (di ordine piccolo, con cui esistono
+/// firme valide per qualunque messaggio) e firme non canoniche (più firme valide per lo
+/// stesso oggetto).
 pub fn verify(public: &Bytes32, msg: &[u8], signature: &[u8]) -> bool {
     let Ok(vk) = VerifyingKey::from_bytes(public) else {
         return false;
     };
+    if vk.is_weak() {
+        return false;
+    }
     let Ok(sig) = ed25519_dalek::Signature::from_slice(signature) else {
         return false;
     };
-    vk.verify(msg, &sig).is_ok()
+    vk.verify_strict(msg, &sig).is_ok()
 }
 
 // ---------------------------------------------------------------------------

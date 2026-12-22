@@ -43,7 +43,7 @@ jobs:
           pip install ziglang
           cargo install cargo-zigbuild --locked
       - name: Build (static, musl)
-        run: cargo zigbuild --release -p latens-node --bin latens --bin latens-app --target ${{ matrix.target }}
+        run: cargo zigbuild --release --locked -p latens-node --bin latens --bin latens-app --target ${{ matrix.target }}
       - name: nfpm
         run: |
           echo 'deb [trusted=yes] https://repo.goreleaser.com/apt/ /' | sudo tee /etc/apt/sources.list.d/goreleaser.list
@@ -92,8 +92,8 @@ jobs:
           echo "LATENS_VERSION=$V" >> "$GITHUB_ENV"
       - name: Build (Apple Silicon and Intel)
         run: |
-          cargo build --release -p latens-node --bin latens --bin latens-app --target aarch64-apple-darwin
-          cargo build --release -p latens-node --bin latens --bin latens-app --target x86_64-apple-darwin
+          cargo build --release --locked -p latens-node --bin latens --bin latens-app --target aarch64-apple-darwin
+          cargo build --release --locked -p latens-node --bin latens --bin latens-app --target x86_64-apple-darwin
       - name: Latens.app (universal, ad-hoc signature)
         run: |
           set -e
@@ -127,7 +127,7 @@ jobs:
           V=$(grep -m1 '^version' crates/latens-node/Cargo.toml | cut -d'"' -f2)
           echo "LATENS_VERSION=$V" >> "$GITHUB_ENV"
       - name: Build
-        run: cargo build --release -p latens-node --bin latens --bin latens-app
+        run: cargo build --release --locked -p latens-node --bin latens --bin latens-app
       - name: Installer (Inno Setup) and zip
         shell: pwsh
         run: |

@@ -73,7 +73,7 @@ impl Issuer {
             let kp = KeyPair::generate(&mut DefaultRng, 2048)
                 .map_err(|e| anyhow!(crate::tr!("cli.credits.generazione_chiave", e)))?;
             let der = kp.sk.to_der().map_err(|e| anyhow!("{e}"))?;
-            std::fs::write(&path, der)?;
+            crate::secret::write_secret(&path, &der)?;
             Ok(kp.sk)
         })
         .await??;
@@ -280,7 +280,7 @@ impl Wallet {
 
     fn save(&self, tokens: &[Stored]) {
         if let Ok(json) = serde_json::to_vec(tokens) {
-            let _ = std::fs::write(&self.path, json);
+            let _ = crate::secret::write_secret(&self.path, &json);
         }
     }
 

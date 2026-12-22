@@ -167,22 +167,30 @@ pub fn intersect(mine: &[String], theirs: &[String]) -> Vec<String> {
 }
 
 /// Regola di accettazione di una lista comune proposta dall'altra parte: dev'essere
-/// contenuta nella nostra e coprirne almeno metà. Così nessuno dei due può restringere
-/// la scelta a pochi relay suoi: al massimo raddoppia le proprie probabilità.
+/// contenuta nella nostra, avere almeno 3 relay (o tutti i nostri, se ne abbiamo meno) e
+/// coprire almeno metà dei nostri relay in totale. Così nessuno dei due può restringere la
+/// scelta a pochi relay suoi: al massimo raddoppia le proprie probabilità.
+///
+/// L'unica eccezione è per chi non ha IPv6 (caso frequente): se la lista comune non ha
+/// relay IPv6, basta che copra metà dei nostri relay IPv4. Non vale il contrario (solo
+/// IPv6): con poche decine di relay IPv6 in rete, chi ne controllasse metà potrebbe
+/// proporre una lista fatta solo dei suoi.
 pub fn acceptable(mine: &[String], common: &[String]) -> bool {
     let mine = normalize_relays(mine);
     let common = normalize_relays(common);
     if common.is_empty() || !common.iter().all(|r| mine.binary_search(r).is_ok()) {
         return false;
     }
-    // L'altro nodo può non avere IPv6 (o IPv4): la copertura si misura per famiglia.
-    // Basta che, in almeno una famiglia, la lista comune copra metà dei miei relay:
-    // nessuno può ridurre la scelta ai pochi relay suoi.
-    [false, true].into_iter().any(|v6| {
-        let m = mine.iter().filter(|u| is_v6_url(u) == v6).count();
-        let c = common.iter().filter(|u| is_v6_url(u) == v6).count();
-        m > 0 && c * 2 >= m
-    })
+    if common.len() < mine.len().min(3) {
+        return false;
+    }
+    if common.len() * 2 >= mine.len() {
+        return true;
+    }
+    let m4 = mine.iter().filter(|u| !is_v6_url(u)).count();
+    let c4 = common.iter().filter(|u| !is_v6_url(u)).count();
+    let c6 = common.len() - c4;
+    c6 == 0 && m4 > 0 && c4 * 2 >= m4
 }
 
 /// URL con un indirizzo IPv6 letterale (`http://[2001:db8::1]:3340`).
@@ -210,7 +218,9 @@ mod tests {
     #[test]
     fn lista_comune_troppo_ristretta_rifiutata() {
         let mine = l(&["http://a:1", "http://b:1", "http://c:1", "http://d:1"]);
-        assert!(acceptable(&mine, &l(&["http://a:1", "http://b:1"])));
+        // Meno di 3 relay in comune: no, anche se sono metà dei miei.
+        assert!(!acceptable(&mine, &l(&["http://a:1", "http://b:1"])));
+        assert!(acceptable(&mine, &l(&["http://a:1", "http://b:1", "http://c:1"])));
         assert!(!acceptable(&mine, &l(&["http://a:1"])));
         assert!(!acceptable(&mine, &l(&["http://a:1", "http://x:1"])));
         assert!(!acceptable(&mine, &[]));
@@ -277,15 +287,19 @@ mod family_tests {
         assert!(acceptable(&mine, &v4));
         // Solo 1 relay IPv6 su 6: no.
         assert!(!acceptable(&mine, &v6[..1]));
-        // 3 IPv6 su 6: sì.
-        assert!(acceptable(&mine, &v6[..3]));
+        // Solo IPv6, anche metà: no (chi controlla metà dei relay IPv6 sceglierebbe lui).
+        assert!(!acceptable(&mine, &v6[..3]));
+        // Metà del totale, misto: sì.
+        let half: Vec<String> = v4[..2].iter().chain(&v6[..3]).cloned().collect();
+        assert!(acceptable(&mine, &half));
         // Un relay che non conosco: no.
         assert!(!acceptable(
             &mine,
             &["http://198.51.100.99:3340".to_string()]
         ));
-        // Come prima con soli IPv4: metà basta.
-        assert!(acceptable(&v4[..2], &v4[..1]));
+        // Con pochi relay serve averli tutti in comune.
+        assert!(acceptable(&v4[..2], &v4[..2]));
+        assert!(!acceptable(&v4[..2], &v4[..1]));
         assert!(!acceptable(&v4, &v4[..1]));
         assert!(is_v6_url("http://[2a02:2479:6f:d00::1]:3340/"));
     }

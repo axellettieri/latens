@@ -252,12 +252,15 @@ impl App {
             let bytes = b.encode();
             let tag = self.store.add_bytes(bytes.clone()).await?;
             anyhow::ensure!(*tag.hash.as_bytes() == b.hash(), "hash del blocco diverso");
-            self.provide(
+            // Blocco del proprio registro: pubblico, si serve da tabella e casella.
+            self.provide_with(
                 tag.hash,
                 bytes.len() as u64,
                 String::new(),
                 ContentKind::File,
                 false,
+                true,
+                true,
             );
             feed.blocks.push(b.hash());
             if b.snapshot {
@@ -363,6 +366,7 @@ impl App {
                     ContentKind::File,
                     false,
                     own_set.contains(&h),
+                    true,
                 );
             }
         }
@@ -654,6 +658,7 @@ impl App {
                 ContentKind::File,
                 false,
                 false,
+                true,
             );
         }
         Ok(())

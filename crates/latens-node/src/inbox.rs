@@ -72,18 +72,17 @@ impl Inbox {
     pub fn load_or_create(data_dir: &Path) -> Result<Self> {
         let path = data_dir.join("casella.key");
         let seed: Bytes32 = match std::fs::read(&path) {
-            Ok(b) if b.len() == 32 => b.try_into().expect("32 byte"),
-            _ => {
+            Ok(b) => b.try_into().map_err(|_| {
+                anyhow::anyhow!(crate::tr!("cli.relays.danneggiato", path.display()))
+            })?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 let mut s = [0u8; 32];
                 getrandom::fill(&mut s).expect("generatore casuale del sistema");
-                std::fs::write(&path, s).with_context(|| path.display().to_string())?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-                }
+                crate::secret::write_secret(&path, &s)
+                    .with_context(|| path.display().to_string())?;
                 s
             }
+            Err(e) => return Err(e).with_context(|| path.display().to_string()),
         };
         let public = ed25519_dalek::SigningKey::from_bytes(&seed)
             .verifying_key()
@@ -166,6 +165,8 @@ fn handle(control: &Control, msg: &[u8], rate: &Mutex<(Instant, u32)>) -> InboxR
     if sealed.len() > MAX_SEALED || bucket >= latens::proto::REQUEST_BUCKETS {
         return InboxReply::Unknown;
     }
+    // Il tetto conta solo le richieste consegnate (cioè decifrabili con un file servito):
+    // messaggi qualsiasi, che non costano nulla a chi li manda, non saturano la casella.
     {
         let mut r = rate.lock().unwrap();
         if r.0.elapsed() >= Duration::from_secs(60) {
@@ -174,9 +175,11 @@ fn handle(control: &Control, msg: &[u8], rate: &Mutex<(Instant, u32)>) -> InboxR
         if r.1 >= MAX_PER_MINUTE {
             return InboxReply::Busy;
         }
-        r.1 += 1;
     }
     let delivered = control.inject_request(bucket, sealed);
+    if delivered {
+        rate.lock().unwrap().1 += 1;
+    }
     crate::control::count(if delivered { "inbox_in_ok" } else { "inbox_in_unknown" }, 0);
     if delivered {
         InboxReply::Accepted

@@ -87,10 +87,17 @@ impl Control {
     }
 
     /// Flusso delle richieste (cifrate) pubblicate per un file, senza duplicati.
-    pub async fn watch_requests(&self, file_hash: &Bytes32) -> Result<mpsc::Receiver<Vec<u8>>> {
+    /// `inbox`: riceve anche le richieste dalla casella postale. Falso per ciò che il nodo
+    /// non annuncia (condivisioni private, file scaricati e non condivisi): altrimenti la
+    /// casella direbbe a chiunque conosca l'hash che questo pseudonimo lo serve.
+    pub async fn watch_requests(
+        &self,
+        file_hash: &Bytes32,
+        inbox: bool,
+    ) -> Result<mpsc::Receiver<Vec<u8>>> {
         match self {
             Control::Mem(c) => Ok(c.watch(file_hash)),
-            Control::Veilid(c) => tagged("richieste", c.watch_requests(file_hash)).await,
+            Control::Veilid(c) => tagged("richieste", c.watch_requests(file_hash, inbox)).await,
         }
     }
 
@@ -493,11 +500,22 @@ pub async fn tagged<F: std::future::Future>(tag: &'static str, f: F) -> F::Outpu
     ops::PURPOSE.scope(tag, f).await
 }
 
+/// Variabile d'ambiente diagnostica: letta solo nei binari compilati con la feature
+/// `diagnostica` (banco di prova). Nei binari di rilascio non esiste: nessuna variabile può
+/// togliere i percorsi di sicurezza o cambiare il consenso della DHT di un nodo normale.
+fn diag_env(name: &str) -> Result<String, std::env::VarError> {
+    if cfg!(feature = "diagnostica") {
+        std::env::var(name)
+    } else {
+        Err(std::env::VarError::NotPresent)
+    }
+}
+
 /// Diagnostica: con LATENS_VEILID_STATS=<secondi> scrive periodicamente su stderr quanto
 /// tiene Veilid in memoria (nodi conosciuti, percorsi anonimi, record della DHT), come righe
 /// "veilid stats". Spento se la variabile manca.
 fn spawn_veilid_stats(api: VeilidAPI) {
-    let Some(every) = std::env::var("LATENS_VEILID_STATS")
+    let Some(every) = diag_env("LATENS_VEILID_STATS")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
         .filter(|v| *v > 0)
@@ -538,7 +556,7 @@ fn spawn_veilid_stats(api: VeilidAPI) {
 /// Diagnostica (solo prove): LATENS_VEILID_TUNE="chiave=valore,..." cambia alcuni parametri
 /// interni della DHT di Veilid, per misurarne l'effetto sul traffico.
 fn apply_veilid_tune(config: &mut VeilidConfig) {
-    let Ok(spec) = std::env::var("LATENS_VEILID_TUNE") else {
+    let Ok(spec) = diag_env("LATENS_VEILID_TUNE") else {
         return;
     };
     let mut internal = config.internal.clone().unwrap_or_default();
@@ -661,11 +679,14 @@ struct VeilidState {
 /// di Veilid che la rete conservi ancora il record (per misurarne il costo sul banco di prova).
 fn open_options() -> Option<veilid_core::OpenDHTRecordOptions> {
     static OFF: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var("LATENS_REHYDRATE").is_ok_and(|v| v == "0"));
+        std::sync::LazyLock::new(|| diag_env("LATENS_REHYDRATE").is_ok_and(|v| v == "0"));
     OFF.then(|| veilid_core::OpenDHTRecordOptions {
         rehydrate: Some(false),
     })
 }
+
+/// Salti delle route private e di sicurezza nella rete privata di Latens.
+const ROUTE_HOPS: u8 = 2;
 
 /// Per quanto si riusa una route remota importata.
 const IMPORTED_ROUTE_TTL: Duration = Duration::from_secs(10 * 60);
@@ -703,15 +724,19 @@ impl std::error::Error for NotReady {}
 
 /// Seme dell'identità del nodo di bootstrap, creato una volta e tenuto su file.
 fn bootstrap_seed(path: &Path) -> Result<[u8; 32]> {
-    if let Ok(b) = std::fs::read(path) {
-        if let Ok(seed) = <[u8; 32]>::try_from(b.as_slice()) {
-            return Ok(seed);
+    match std::fs::read(path) {
+        // Un file che c'è ma non è valido non si sostituisce in silenzio: cambierebbe
+        // l'identità del nodo di bootstrap (e il record di bootstrap da distribuire).
+        Ok(b) => <[u8; 32]>::try_from(b.as_slice())
+            .map_err(|_| anyhow!(crate::tr!("cli.relays.danneggiato", path.display()))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let mut seed = [0u8; 32];
+            getrandom::fill(&mut seed).map_err(|e| anyhow!("{e}"))?;
+            crate::secret::write_secret(path, &seed)?;
+            Ok(seed)
         }
+        Err(e) => Err(e.into()),
     }
-    let mut seed = [0u8; 32];
-    getrandom::fill(&mut seed).map_err(|e| anyhow!("{e}"))?;
-    std::fs::write(path, seed)?;
-    Ok(seed)
 }
 
 /// Cartella dello stato Veilid per una rete: ogni chiave di rete ha la sua, così i nodi
@@ -764,6 +789,15 @@ impl VeilidControl {
             // teste e catalogo.
             internal.network.dht.max_find_node_count = PRIVATE_MAX_FIND_NODE_COUNT;
             config.internal = Some(internal);
+        }
+        if private {
+            // Due salti per route private e di sicurezza: con uno solo il nodo intermedio di
+            // una route sa a quale nodo consegna (e la casella postale pubblica una route
+            // legata allo pseudonimo). Diagnostica: LATENS_ROUTE_HOPS cambia il valore.
+            config.network.rpc.default_route_hop_count = diag_env("LATENS_ROUTE_HOPS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(ROUTE_HOPS);
         }
         apply_veilid_tune(&mut config);
         if !settings.bootstrap.is_empty() {
@@ -909,7 +943,7 @@ impl VeilidControl {
         // Diagnostica (solo prove): LATENS_UNSAFE_ROUTING=1 manda le operazioni senza percorsi
         // di sicurezza, per misurare quanto traffico aggiungono. Mai in uso normale.
         let unsafe_routing = !settings.bootstrap_only
-            && std::env::var("LATENS_UNSAFE_ROUTING").is_ok_and(|v| v == "1");
+            && diag_env("LATENS_UNSAFE_ROUTING").is_ok_and(|v| v == "1");
         let rc = api
             .routing_context()
             .and_then(|rc| {
@@ -1374,18 +1408,24 @@ impl VeilidControl {
         Ok(v.map(|v| v.data().to_vec()))
     }
 
-    async fn watch_requests(&self, file_hash: &Bytes32) -> Result<mpsc::Receiver<Vec<u8>>> {
+    async fn watch_requests(
+        &self,
+        file_hash: &Bytes32,
+        inbox: bool,
+    ) -> Result<mpsc::Receiver<Vec<u8>>> {
         let key = self.open_table(file_hash).await?;
         let id = format!("{:?}", key.opaque());
         let (out_tx, out_rx) = mpsc::channel(64);
         let first = {
             let mut st = self.state.lock().unwrap();
-            let local = st
-                .local_subs
-                .entry(latens::proto::request_bucket(file_hash))
-                .or_default();
-            local.retain(|(_, s)| !s.is_closed());
-            local.push((*file_hash, out_tx.clone()));
+            if inbox {
+                let local = st
+                    .local_subs
+                    .entry(latens::proto::request_bucket(file_hash))
+                    .or_default();
+                local.retain(|(_, s)| !s.is_closed());
+                local.push((*file_hash, out_tx.clone()));
+            }
             let subs = st.request_subs.entry(id.clone()).or_default();
             subs.push(out_tx);
             subs.len() == 1

@@ -111,6 +111,9 @@ pub struct Provider {
     /// Falso: si risponde solo alle richieste dalla casella postale, senza osservare la
     /// tabella in rete (i blocchi dei registri copiati, che ha quasi ogni nodo).
     pub table: bool,
+    /// Vero: risponde anche alle richieste dalla casella postale. Solo per ciò che il nodo
+    /// annuncia pubblicamente (registro e suoi blocchi): la casella non deve rivelare il resto.
+    pub inbox: bool,
 }
 
 impl Provider {
@@ -123,7 +126,7 @@ impl Provider {
         let allowed =
             Arc::new(crate::data::allowed_hashes(&self.store, self.hash, self.kind).await);
         let mut requests = if self.table {
-            self.control.watch_requests(&file_hash).await?
+            self.control.watch_requests(&file_hash, self.inbox).await?
         } else {
             self.control.listen_local(&file_hash)
         };

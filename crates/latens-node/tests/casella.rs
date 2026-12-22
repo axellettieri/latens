@@ -49,6 +49,7 @@ async fn caso(table: bool) {
         size,
         slots: UploadSlots::new(4),
         table,
+        inbox: true,
     });
     let serve = tokio::spawn(p.serve());
     // Il fornitore si mette in ascolto dopo aver preparato l'elenco di ciò che serve.

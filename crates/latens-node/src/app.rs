@@ -1391,7 +1391,7 @@ impl App {
         kind: ContentKind,
         announce: bool,
     ) {
-        self.provide_with(hash, size, name, kind, announce, true)
+        self.provide_with(hash, size, name, kind, announce, true, announce)
     }
 
     /// Come `provide`; con `table` falso si risponde solo alle richieste dalla casella
@@ -1404,6 +1404,7 @@ impl App {
         kind: ContentKind,
         announce: bool,
         table: bool,
+        inbox: bool,
     ) {
         // Contenuto vietato da una lista attiva: non si serve né si annuncia (si ricorda,
         // per riprenderlo se la lista viene spenta).
@@ -1441,6 +1442,7 @@ impl App {
                 size,
                 slots: me.slots.clone(),
                 table,
+                inbox: inbox || !table,
             });
             let serve = tokio::spawn(provider.serve());
             *slot.lock().unwrap() = Some(serve.abort_handle());

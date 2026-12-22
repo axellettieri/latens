@@ -158,9 +158,10 @@ pub fn load_private(data_dir: &Path) -> Vec<PrivateShare> {
 }
 
 pub fn save_private(data_dir: &Path, list: &[PrivateShare]) -> Result<()> {
-    std::fs::write(
-        data_dir.join("privati.json"),
-        serde_json::to_vec_pretty(list)?,
+    // Contiene le chiavi delle condivisioni private.
+    crate::secret::write_secret(
+        &data_dir.join("privati.json"),
+        &serde_json::to_vec_pretty(list)?,
     )?;
     Ok(())
 }

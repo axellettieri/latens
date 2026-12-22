@@ -27,6 +27,7 @@ pub mod load;
 pub mod protect;
 pub mod relays;
 pub mod reputation;
+pub mod secret;
 pub mod session;
 pub mod shards;
 pub mod sim;

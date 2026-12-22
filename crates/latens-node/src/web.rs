@@ -266,8 +266,14 @@ async fn require_token(
     req: Request,
     next: Next,
 ) -> Response {
-    let ok = headers.get("x-latens-token").and_then(|v| v.to_str().ok())
-        == Some(ctx.token.read().unwrap().as_str());
+    // Confronto a tempo costante (sugli hash, così conta anche la lunghezza).
+    let ok = headers
+        .get("x-latens-token")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|got| {
+            let want = ctx.token.read().unwrap();
+            blake3::hash(got.as_bytes()) == blake3::hash(want.as_bytes())
+        });
     if ok {
         next.run(req).await
     } else {
