@@ -522,6 +522,15 @@ fn spawn_veilid_stats(api: VeilidAPI) {
                     Err(e) => eprintln!("veilid stats {cmd}: {e}"),
                 }
             }
+            // Statistiche interne di Veilid (RPC per tipo, archivio): una riga per voce,
+            // per confrontare i campioni e capire dove va il traffico che Latens non chiede.
+            if let Ok(out) = api.debug("stats".to_string()).await {
+                let t = started.elapsed().as_secs();
+                let line = serde_json::from_str::<serde_json::Value>(&out)
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|_| out.split_whitespace().collect::<Vec<_>>().join(" "));
+                eprintln!("veilid rpc t={t} {line}");
+            }
         }
     });
 }
@@ -634,8 +643,34 @@ struct VeilidState {
     /// richieste arrivate alla casella postale. Ci sono anche i fornitori che non osservano la
     /// tabella in rete (i blocchi dei registri copiati).
     local_subs: HashMap<u16, Vec<(Bytes32, mpsc::Sender<Vec<u8>>)>>,
+    /// Route remote importate, per hash del blob: si riusano fra una chiamata e l'altra
+    /// (importare e rilasciare a ogni chiamata fa perdere lo stato che Veilid tiene sulla
+    /// route, e con chiamate concorrenti verso la stessa casella la prima che finisce
+    /// rilascerebbe la route usata dalle altre).
+    imported: HashMap<Bytes32, (RouteId, std::time::Instant)>,
+    /// Id della route remota -> hash del blob, per i cambi di route segnalati da Veilid.
+    imported_ids: HashMap<String, Bytes32>,
+    /// Record condivisi già aperti (seme del proprietario, caselle): non si riaprono a ogni
+    /// lettura. Ogni apertura di un record già noto fa partire in Veilid un controllo che la
+    /// rete lo conservi ancora (al massimo ogni 5 minuti per record), con il suo traffico.
+    opened: HashMap<(Bytes32, u16), RecordKey>,
     traffic: VeilidTraffic,
 }
+
+/// Opzioni di apertura dei record. Diagnostica: LATENS_REHYDRATE=0 apre senza il controllo
+/// di Veilid che la rete conservi ancora il record (per misurarne il costo sul banco di prova).
+fn open_options() -> Option<veilid_core::OpenDHTRecordOptions> {
+    static OFF: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("LATENS_REHYDRATE").is_ok_and(|v| v == "0"));
+    OFF.then(|| veilid_core::OpenDHTRecordOptions {
+        rehydrate: Some(false),
+    })
+}
+
+/// Per quanto si riusa una route remota importata.
+const IMPORTED_ROUTE_TTL: Duration = Duration::from_secs(10 * 60);
+/// Route remote tenute importate al massimo.
+const MAX_IMPORTED_ROUTES: usize = 256;
 
 /// Traffico della rete dei messaggi misurato da Veilid stesso.
 #[derive(Debug, Clone, Copy, Default, serde::Serialize)]
@@ -955,6 +990,26 @@ impl VeilidControl {
                         t.bps_up = up;
                         t.peers = n.peers.len();
                     }
+                    // Route morte: le nostre si chiudono (chi ascolta se ne accorge e ne crea
+                    // una nuova, la casella la ripubblica subito); quelle remote si dimenticano
+                    // e la casella non le riusa.
+                    VeilidUpdate::RouteChange(rc) => {
+                        let mut st = state2.lock().unwrap();
+                        for id in &rc.dead_routes {
+                            let k = id.to_string();
+                            if st.routes.remove(&k).is_some() {
+                                ops::add("route_dead_own", 0);
+                            }
+                            st.route_ids.remove(&k);
+                        }
+                        for id in &rc.dead_remote_routes {
+                            if let Some(h) = st.imported_ids.remove(&id.to_string()) {
+                                ops::add("route_dead_remote", 0);
+                                st.imported.remove(&h);
+                                crate::inbox::mark_dead_hash(&h);
+                            }
+                        }
+                    }
                     VeilidUpdate::Attachment(a) => {
                         state2.lock().unwrap().traffic.network_size =
                             a.estimated_network_size.as_u64();
@@ -1003,18 +1058,58 @@ impl VeilidControl {
     }
 
     async fn call(&self, route: &[u8], msg: Vec<u8>) -> Result<Vec<u8>> {
-        ops::add("route_import", route.len());
         ops::add("app_call", msg.len());
-        let route_id: RouteId = self
-            .api
-            .import_remote_private_route(route.to_vec())
-            .map_err(|e| anyhow!(crate::tr!("cli.control.route_non_valida", e)))?;
+        let h = *blake3::hash(route).as_bytes();
+        let cached = {
+            let st = self.state.lock().unwrap();
+            st.imported
+                .get(&h)
+                .filter(|(_, t)| t.elapsed() < IMPORTED_ROUTE_TTL)
+                .map(|(id, _)| id.clone())
+        };
+        let route_id: RouteId = match cached {
+            Some(id) => id,
+            None => {
+                ops::add("route_import", route.len());
+                let id = self
+                    .api
+                    .import_remote_private_route(route.to_vec())
+                    .map_err(|e| anyhow!(crate::tr!("cli.control.route_non_valida", e)))?;
+                let mut st = self.state.lock().unwrap();
+                // Scadute o troppe: si rilasciano le più vecchie.
+                if st.imported.len() >= MAX_IMPORTED_ROUTES {
+                    let mut old: Vec<(Bytes32, std::time::Instant)> =
+                        st.imported.iter().map(|(k, (_, t))| (*k, *t)).collect();
+                    old.sort_by_key(|(_, t)| *t);
+                    for (k, _) in old.into_iter().take(MAX_IMPORTED_ROUTES / 4) {
+                        if let Some((rid, _)) = st.imported.remove(&k) {
+                            st.imported_ids.remove(&rid.to_string());
+                            let _ = self.api.release_private_route(rid);
+                        }
+                    }
+                }
+                if let Some((old, _)) = st.imported.insert(h, (id.clone(), std::time::Instant::now())) {
+                    st.imported_ids.remove(&old.to_string());
+                }
+                st.imported_ids.insert(id.to_string(), h);
+                id
+            }
+        };
         let res = tokio::time::timeout(
             CALL_TIMEOUT,
             self.rc.app_call(Target::RouteId(route_id.clone()), msg),
         )
         .await;
-        let _ = self.api.release_private_route(route_id);
+        // Chiamata fallita: la route non si riusa (la prossima volta si reimporta).
+        if !matches!(res, Ok(Ok(_))) {
+            let mut st = self.state.lock().unwrap();
+            if st.imported.get(&h).is_some_and(|(id, _)| *id == route_id) {
+                st.imported.remove(&h);
+                st.imported_ids.remove(&route_id.to_string());
+                drop(st);
+                let _ = self.api.release_private_route(route_id);
+            }
+        }
         let reply = res
             .map_err(|_| {
                 anyhow!(crate::tr!(
@@ -1042,6 +1137,19 @@ impl VeilidControl {
     /// Apre (o crea) un record condiviso il cui proprietario è derivato da un seme noto
     /// a chi deve usarlo. Il contenuto lo cifriamo noi, quindi niente cifratura Veilid.
     async fn open_shared(&self, owner_seed: &Bytes32, slots: u16) -> Result<RecordKey> {
+        if let Some(k) = self.state.lock().unwrap().opened.get(&(*owner_seed, slots)) {
+            return Ok(k.clone());
+        }
+        let key = self.open_shared_net(owner_seed, slots).await?;
+        self.state
+            .lock()
+            .unwrap()
+            .opened
+            .insert((*owner_seed, slots), key.clone());
+        Ok(key)
+    }
+
+    async fn open_shared_net(&self, owner_seed: &Bytes32, slots: u16) -> Result<RecordKey> {
         let signing = ed25519_dalek::SigningKey::from_bytes(owner_seed);
         let public = signing.verifying_key().to_bytes();
         let owner = KeyPair::new(
@@ -1063,7 +1171,7 @@ impl VeilidControl {
             ops::add("dht_open", 0);
             match self
                 .rc
-                .open_dht_record(key.clone(), Some(owner.clone()), None)
+                .open_dht_record(key.clone(), Some(owner.clone()), open_options())
                 .await
             {
                 Ok(_) => return Ok(key),
@@ -1114,7 +1222,12 @@ impl VeilidControl {
                     Some((i as u32, !fresh))
                 })
                 .collect(),
-            Err(_) => (0..slots as u32).map(|i| (i, true)).collect(),
+            // Confronto fallito (rete lenta o sovraccarica): si usa la copia locale, senza 64
+            // letture dalla rete che peggiorerebbero il sovraccarico. Al giro dopo si riprova.
+            Err(_) => {
+                ops::add("dht_inspect_failed", 0);
+                (0..slots as u32).map(|i| (i, false)).collect()
+            }
         };
         let mut reads = tokio::task::JoinSet::new();
         for (subkey, refresh) in present {
@@ -1246,7 +1359,7 @@ impl VeilidControl {
             .await
             .map_err(|e| anyhow!(crate::tr!("cli.control.chiave_record", e)))?;
         ops::add("dht_open", 0);
-        match self.rc.open_dht_record(key.clone(), None, None).await {
+        match self.rc.open_dht_record(key.clone(), None, open_options()).await {
             Ok(_) => {}
             Err(VeilidAPIError::KeyNotFound { .. }) => return Ok(None),
             Err(e) => bail!("{}", crate::tr!("cli.control.apertura_record", e)),
@@ -1299,12 +1412,12 @@ impl VeilidControl {
         let mut watching = self.start_watch(&key).await;
         let mut seen: HashSet<Bytes32> = HashSet::new();
         let all: Vec<u32> = (0..REQUEST_SLOTS as u32).collect();
-        let mut next: Vec<u32> = all.clone();
-        let mut last_full = tokio::time::Instant::now();
         // Versione in rete già gestita per casella: una casella svuotata dal richiedente
         // resta "più nuova" della copia locale per sempre (la lettura non dà valore), e senza
         // questo la si rileggerebbe a ogni confronto.
         let mut handled: HashMap<u32, u32> = HashMap::new();
+        // Al primo giro si leggono solo le caselle che esistono in rete, non tutte e 64.
+        let mut next: Vec<u32> = self.newer_subkeys(&key, &mut handled).await;
         let mut given: Option<Vec<u8>> = None;
         loop {
             // Nessuno serve più file di questo gruppo: si smette di osservare.
@@ -1414,12 +1527,7 @@ impl VeilidControl {
                     Some(_) => {
                         ops::add("dht_watch_lost", 0);
                         watching = self.start_watch(&key).await;
-                        if last_full.elapsed() >= Duration::from_secs(WATCH_FALLBACK_SECS) {
-                            last_full = tokio::time::Instant::now();
-                            next = all.clone();
-                        } else {
-                            next = Vec::new();
-                        }
+                        next = self.newer_subkeys(&key, &mut handled).await;
                     }
                     None => next = Vec::new(),
                 },
@@ -1427,29 +1535,37 @@ impl VeilidControl {
                     if !watching {
                         watching = self.start_watch(&key).await;
                     }
-                    ops::add("dht_inspect_watch", 0);
-                    next = match self.rc.inspect_dht_record(key.clone(), None, DHTReportScope::UpdateGet).await {
-                        Ok(report) => {
-                            let newer = report.newer_online_subkeys();
-                            let mut out = Vec::new();
-                            for (sk, nseq) in report.subkeys().iter().zip(report.network_seqs()) {
-                                let Some(n) = nseq.to_option() else { continue };
-                                if !newer.contains(sk) || handled.get(&sk).is_some_and(|h| *h >= n) {
-                                    continue;
-                                }
-                                handled.insert(sk, n);
-                                out.push(sk);
-                            }
-                            out
-                        }
-                        // Senza il confronto non si rilegge tutta la tabella (64 letture):
-                        // si riprova al giro dopo.
-                        Err(_) => {
-                            ops::add("dht_inspect_watch_failed", 0);
-                            Vec::new()
-                        }
-                    };
+                    next = self.newer_subkeys(&key, &mut handled).await;
                 }
+            }
+        }
+    }
+
+    /// Caselle di una tabella delle richieste con una versione in rete più nuova della copia
+    /// locale e non ancora gestita (`handled`). Un'operazione sola; vuoto se fallisce.
+    async fn newer_subkeys(&self, key: &RecordKey, handled: &mut HashMap<u32, u32>) -> Vec<u32> {
+        ops::add("dht_inspect_watch", 0);
+        match self
+            .rc
+            .inspect_dht_record(key.clone(), None, DHTReportScope::UpdateGet)
+            .await
+        {
+            Ok(report) => {
+                let newer = report.newer_online_subkeys();
+                let mut out = Vec::new();
+                for (sk, nseq) in report.subkeys().iter().zip(report.network_seqs()) {
+                    let Some(n) = nseq.to_option() else { continue };
+                    if !newer.contains(sk) || handled.get(&sk).is_some_and(|h| *h >= n) {
+                        continue;
+                    }
+                    handled.insert(sk, n);
+                    out.push(sk);
+                }
+                out
+            }
+            Err(_) => {
+                ops::add("dht_inspect_watch_failed", 0);
+                Vec::new()
             }
         }
     }

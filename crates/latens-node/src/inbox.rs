@@ -115,10 +115,20 @@ impl Inbox {
                         eprintln!("{}", crate::tr!("cli.inbox.write_failed", format!("{e:#}")));
                     }
                     let until = Instant::now() + REFRESH + OVERLAP;
-                    tokio::spawn(serve(control.clone(), listener, until, rate.clone()));
+                    let mut served =
+                        tokio::spawn(serve(control.clone(), listener, until, rate.clone()));
                     // Scrittura fallita: si riprova presto, non fra mezz'ora.
                     let wait = if written.is_ok() { REFRESH } else { Duration::from_secs(60) };
-                    tokio::time::sleep(wait).await;
+                    // Se la route muore prima (Veilid la chiude), se ne pubblica subito un'altra.
+                    tokio::select! {
+                        _ = tokio::time::sleep(wait) => {}
+                        r = &mut served => {
+                            if matches!(r, Ok(true)) {
+                                crate::control::count("inbox_route_died", 0);
+                                tokio::time::sleep(Duration::from_secs(5)).await;
+                            }
+                        }
+                    }
                 }
                 Err(e) => {
                     eprintln!("{}", crate::tr!("cli.inbox.write_failed", format!("{e:#}")));
@@ -129,21 +139,22 @@ impl Inbox {
     }
 }
 
+/// Vero se la route è morta prima della scadenza.
 async fn serve(
     control: Control,
     mut listener: Listener,
     until: Instant,
     rate: Arc<Mutex<(Instant, u32)>>,
-) {
+) -> bool {
     let deadline = tokio::time::Instant::from_std(until);
     loop {
         tokio::select! {
             call = listener.calls.recv() => {
-                let Some(IncomingCall { msg, reply }) = call else { return };
+                let Some(IncomingCall { msg, reply }) = call else { return true };
                 let answer = handle(&control, &msg, &rate);
                 let _ = reply.send(encode(&answer));
             }
-            _ = tokio::time::sleep_until(deadline) => return,
+            _ = tokio::time::sleep_until(deadline) => return false,
         }
     }
 }
@@ -221,12 +232,17 @@ static DEAD: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<[u8;
     std::sync::LazyLock::new(Default::default);
 
 fn mark_dead(route: &[u8]) {
+    mark_dead_hash(blake3::hash(route).as_bytes());
+}
+
+/// Come `mark_dead`, con l'hash del blob della route (cambi di route segnalati da Veilid).
+pub fn mark_dead_hash(h: &[u8; 32]) {
     let now = crate::app::now_secs();
     let mut m = DEAD.lock().unwrap();
     if m.len() > 4096 {
         m.retain(|_, t| now.saturating_sub(*t) < 3600);
     }
-    m.insert(*blake3::hash(route).as_bytes(), now);
+    m.insert(*h, now);
 }
 
 /// Vero se la route non ha risposto dopo `since` (secondi Unix).

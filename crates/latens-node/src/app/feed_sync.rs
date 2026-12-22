@@ -208,6 +208,11 @@ impl App {
         if ops.is_empty() && feed.seq > 0 && !old_format {
             return Ok(());
         }
+        // Niente da pubblicare e nessun registro: non si crea un blocco vuoto che tutti
+        // dovrebbero poi copiare (la testa resta senza ultimo blocco).
+        if wanted.is_empty() && feed.seq == 0 {
+            return Ok(());
+        }
         // Troppe voci tolte o troppi blocchi: si riparte da una fotografia completa.
         let snapshot = feed.seq == 0
             || old_format
@@ -613,7 +618,9 @@ impl App {
         // Se l'autore è spento rispondono gli altri nodi che l'hanno copiato.
         let direct = match self.control.get() {
             Some(c) => {
-                let boxes = self.feed_boxes(&head.publisher, heads::inbox_in(&head.ext));
+                // La casella dell'autore solo se la sua testa lo dice acceso.
+                let author_box = heads::inbox_in(&head.ext).filter(|_| head.online);
+                let boxes = self.feed_boxes(&head.publisher, author_box);
                 self.inbox_routes_of(c, boxes).await
             }
             None => Vec::new(),

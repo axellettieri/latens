@@ -641,11 +641,11 @@ impl App {
             let still_valid = verified
                 .as_ref()
                 .is_some_and(|(u, t)| *u == url && t.elapsed() < PROBE_VALID_FOR);
-            let dir_now = relays::read_directory(&control).await.unwrap_or_default();
+            // L'elenco serve solo per una nuova verifica: non lo si legge a ogni giro.
             let reachable = if still_valid {
                 true
             } else {
-                let dir = dir_now;
+                let dir = relays::read_directory(&control).await.unwrap_or_default();
                 let before = self.relay_connections();
                 let res = relays::probe_from_network(
                     &control,

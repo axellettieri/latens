@@ -28,6 +28,7 @@ MISTO=
 VECCHIA=v0.2.3
 EXTRA=
 SOLO_ANALISI=
+COMMIT=fase-12
 while [ $# -gt 0 ]; do
   case "$1" in
     --dimensioni) DIM=$2; shift ;;
@@ -39,12 +40,18 @@ while [ $# -gt 0 ]; do
     --vecchia) VECCHIA=$2; shift ;;  # versione per --misto (predefinita v0.2.3)
     --churn) EXTRA="$EXTRA --churn" ;;
     --solo-analisi) SOLO_ANALISI=1 ;;  # rifà solo i passi 4-6 sui risultati dell'ultima prova
+    --commit) COMMIT=$2; shift ;;      # con --solo-analisi: versione di testbed.py per i riassunti
   esac
   shift
 done
 cd "$TB" || exit 1
 come_utente() { sudo -u "$U" -H bash -c "$1"; }
 
+if [ -n "$SOLO_ANALISI" ]; then
+  # Riassunti ricalcolati con il testbed.py indicato (correzioni del conto dei MB/giorno).
+  curl -fsSL "https://raw.githubusercontent.com/axellettieri/latens/$COMMIT/sim/testbed/testbed.py" -o testbed.py \
+    && for d in $(find "$OUT" -name traffico.csv -printf '%h\n'); do python3 testbed.py summary "$d" >/dev/null 2>&1; done
+fi
 if [ -z "$SOLO_ANALISI" ]; then
 echo "=== 1. compilazione di fase-12 ==="
 come_utente "git -C $SRC fetch -q origin fase-12 && git -C $SRC checkout -q -B fase-12 origin/fase-12"
@@ -158,7 +165,7 @@ if os.path.exists(tp):
 groups = {}
 for f in glob.glob(os.path.join(d, "nodo*", "nodo.log")):
     i = int(re.search(r"nodo(\d+)", f).group(1))
-    g = "versione vecchia" if roles.get(i, "").endswith("-vecchio") else "versione nuova"
+    g = roles.get(i, "?")  # per ruolo (nella rete mista anche per versione)
     def parse(l):
         m = re.search(r"t=(\d+)", l)
         if not m:
@@ -176,9 +183,9 @@ for f in glob.glob(os.path.join(d, "nodo*", "nodo.log")):
         segs.append(cur)
     tot, mins = {}, 0.0
     for sg in segs:
-        if len(sg) < 3:
-            continue
-        (t0, a), (t1, b) = sg[1], sg[-1]
+        # I contatori partono da zero all'avvio: si conta dall'avvio (t=0), avvio compreso,
+        # così il costo dei riavvii non si perde.
+        (t0, a), (t1, b) = (0, {}), sg[-1]
         mins += (t1 - t0) / 60
         for k in b:
             a0 = a.get(k, (0, 0))
@@ -192,12 +199,69 @@ for f in glob.glob(os.path.join(d, "nodo*", "nodo.log")):
 for g, rates in sorted(groups.items()):
     if len(groups) > 1:
         print(f"--- {g} ---")
-    print(f"{'operazione':>26} {'n/min med':>10} {'n/min max':>10} {'KB/min med':>11}")
+    print(f"{'operazione':>26} {'n/min med':>10} {'n/min media':>11} {'n/min max':>10} {'KB/min med':>11}")
     for k, v in sorted(rates.items()):
         n = [x[0] for x in v]; kb = [x[1] / 1024 for x in v]
         if max(n) > 0:
             top = max(v, key=lambda x: x[0])[2]
-            print(f"{k:>26} {st.median(n):>10.1f} {max(n):>10.1f} {st.median(kb):>11.1f}   max: nodo{top:04d} {roles.get(top, '')}")
+            print(f"{k:>26} {st.median(n):>10.1f} {st.mean(n):>11.1f} {max(n):>10.1f} {st.median(kb):>11.1f}   max: nodo{top:04d}")
+PY
+done
+echo "=== 7. statistiche interne di Veilid (al minuto per nodo, per ruolo: le 30 voci maggiori) ==="
+for d in $(find "$OUT" -mindepth 1 -maxdepth 2 -type d -name '*_[0-9]*' | sort); do
+  echo "######## ${d#$OUT/} ########"
+  python3 - "$d" <<'PY'
+import csv, glob, json, os, re, statistics as st, sys
+d = sys.argv[1]
+roles = {}
+tp = os.path.join(d, "traffico.csv")
+if os.path.exists(tp):
+    roles = {int(r["nodo"]): r["ruolo"] for r in csv.DictReader(open(tp))}
+def flat(v, pre=""):
+    if isinstance(v, dict):
+        for k, x in v.items():
+            yield from flat(x, f"{pre}.{k}" if pre else k)
+    elif isinstance(v, list):
+        for i, x in enumerate(v):
+            yield from flat(x, f"{pre}[{i}]")
+    elif isinstance(v, (int, float)) and not isinstance(v, bool):
+        yield pre, float(v)
+groups = {}
+for f in glob.glob(os.path.join(d, "nodo*", "nodo.log")):
+    i = int(re.search(r"nodo(\d+)", f).group(1))
+    segs, cur = [], []
+    for l in open(f, errors="replace"):
+        m = re.match(r"veilid rpc t=(\d+) (\{.*\})\s*$", l)
+        if not m:
+            continue
+        try:
+            vals = {k: x for k, x in flat(json.loads(m.group(2))) if "ts" not in k.split(".")[-1]}
+        except ValueError:
+            continue
+        t = int(m.group(1))
+        if cur and t < cur[-1][0]:
+            segs.append(cur); cur = []
+        cur.append((t, vals))
+    if cur:
+        segs.append(cur)
+    tot, mins = {}, 0.0
+    for sg in segs:
+        (t1, b) = sg[-1]
+        mins += t1 / 60
+        for k, x in b.items():
+            tot[k] = tot.get(k, 0.0) + x
+    if mins <= 0:
+        continue
+    g = groups.setdefault(roles.get(i, "bootstrap"), {})
+    for k, x in tot.items():
+        g.setdefault(k, []).append(x / mins)
+if not groups:
+    print("  (nessuna statistica: binario senza la voce stats di Veilid)")
+for g, rates in sorted(groups.items()):
+    print(f"--- {g} ({len(next(iter(rates.values())))} nodi) ---")
+    top = sorted(rates.items(), key=lambda kv: -st.median(kv[1]))[:30]
+    for k, v in top:
+        print(f"  {st.median(v):>12.1f} {max(v):>12.1f}  {k}")
 PY
 done
 tar czf "$TB/scala.tgz" -C "$TB" scala scala.log 2>/dev/null

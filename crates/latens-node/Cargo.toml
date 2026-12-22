@@ -30,7 +30,7 @@ iroh-relay = { version = "1.7", features = ["server"] }
 iroh-blobs = "0.105"
 # footgun-config: senza, Veilid 0.6 ignora le impostazioni interne (consenso DHT a 3/2 nodi
 # della rete privata) e usa 5/3, troppi per una rete piccola.
-veilid-core = { version = "0.6.0", features = ["footgun-config"] }
+veilid-core = { version = "0.6.0", features = ["footgun-config", "stats"] }
 tokio = { version = "1", features = ["full"] }
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }

@@ -575,14 +575,21 @@ def summarize(root):
         return
     warm = 900
     by = {}
-    for t, i, role, on, s, r, rss, cpu in rows:
+    # Contatori dell'interfaccia del namespace: restano accesi anche a nodo spento. Si
+    # sommano solo gli intervalli fra due campioni con il nodo acceso, e si divide per il
+    # tempo da acceso (prima il tempo da spento diluiva il traffico dei nodi col churn).
+    last = {}
+    for t, i, role, on, s, r, rss, cpu in sorted(rows):
+        prev = last.get(i)
+        last[i] = (t, on, s, r)
         if t < warm or not on:
-            continue  # spento: i contatori ripartono da zero e falserebbero il conto
-        d = by.setdefault(i, {"ruolo": role, "t": [], "s": [], "r": [], "rss": []})
-        d["t"].append(t)
-        d["s"].append(s)
-        d["r"].append(r)
+            continue
+        d = by.setdefault(i, {"ruolo": role, "on": 0.0, "s": 0, "r": 0, "rss": []})
         d["rss"].append(rss)
+        if prev and prev[1] and prev[0] >= warm and s >= prev[2] and r >= prev[3]:
+            d["on"] += t - prev[0]
+            d["s"] += s - prev[2]
+            d["r"] += r - prev[3]
     out = {"per_ruolo": {}, "nodi": len(by)}
     try:
         out["download"] = json.load(open(os.path.join(root, "meta.json"))).get("download", {})
@@ -592,13 +599,10 @@ def summarize(root):
         pass
     roles = {}
     for i, d in by.items():
-        if len(d["t"]) < 2 or d["t"][-1] - d["t"][0] < 600:
+        if d["on"] < 600:
             continue
-        dt = d["t"][-1] - d["t"][0]
-        day = 86400 / dt
-        roles.setdefault(d["ruolo"], []).append(((d["s"][-1] - d["s"][0]) * day,
-                                                 (d["r"][-1] - d["r"][0]) * day,
-                                                 max(d["rss"])))
+        day = 86400 / d["on"]
+        roles.setdefault(d["ruolo"], []).append((d["s"] * day, d["r"] * day, max(d["rss"])))
     for role, vals in roles.items():
         vals.sort(key=lambda v: v[0] + v[1])
         tot = [v[0] + v[1] for v in vals]
