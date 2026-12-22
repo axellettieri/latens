@@ -175,7 +175,7 @@ impl Control {
     /// Consegna una richiesta arrivata alla casella postale come se fosse stata letta dalla
     /// tabella del suo gruppo: la ricevono i fornitori di quel gruppo, che tengono solo ciò
     /// che sanno decifrare.
-    pub fn inject_request(&self, bucket: u8, sealed: Vec<u8>) -> bool {
+    pub fn inject_request(&self, bucket: u16, sealed: Vec<u8>) -> bool {
         match self {
             Control::Mem(c) => c.inject(bucket, sealed),
             Control::Veilid(c) => c.inject_request(bucket, sealed),
@@ -236,7 +236,7 @@ struct MemState {
     /// Chiave pubblica del proprietario -> seme, per leggere un record conoscendo solo la prima.
     by_public: HashMap<Bytes32, Bytes32>,
     /// Fornitori senza tabella (solo casella postale), per gruppo.
-    local: HashMap<u8, Vec<(Bytes32, mpsc::Sender<Vec<u8>>)>>,
+    local: HashMap<u16, Vec<(Bytes32, mpsc::Sender<Vec<u8>>)>>,
 }
 
 /// Consegna una richiesta della casella ai fornitori del gruppo che sanno decifrarla, cioè
@@ -341,7 +341,7 @@ impl MemControl {
         st.shared.get(seed)?.get(idx as usize)?.clone()
     }
 
-    fn inject(&self, bucket: u8, sealed: Vec<u8>) -> bool {
+    fn inject(&self, bucket: u16, sealed: Vec<u8>) -> bool {
         let mut st = self.inner.lock().unwrap();
         let mut any = false;
         for (fh, ws) in st.watchers.iter_mut() {
@@ -633,7 +633,7 @@ struct VeilidState {
     /// Gruppo delle richieste -> chi serve file di quel gruppo (con l'hash del file), per le
     /// richieste arrivate alla casella postale. Ci sono anche i fornitori che non osservano la
     /// tabella in rete (i blocchi dei registri copiati).
-    local_subs: HashMap<u8, Vec<(Bytes32, mpsc::Sender<Vec<u8>>)>>,
+    local_subs: HashMap<u16, Vec<(Bytes32, mpsc::Sender<Vec<u8>>)>>,
     traffic: VeilidTraffic,
 }
 
@@ -1211,7 +1211,7 @@ impl VeilidControl {
         Ok(())
     }
 
-    fn inject_request(&self, bucket: u8, sealed: Vec<u8>) -> bool {
+    fn inject_request(&self, bucket: u16, sealed: Vec<u8>) -> bool {
         let mut st = self.state.lock().unwrap();
         deliver_local(st.local_subs.entry(bucket).or_default(), &sealed)
     }

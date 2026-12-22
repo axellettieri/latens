@@ -33,13 +33,14 @@ pub const SWITCH_CODE: u32 = 0x5357;
 pub const REQUEST_SLOTS: u16 = 64;
 
 /// Le richieste non hanno una tabella per file ma una per gruppo: il gruppo di un file è dato
-/// dai primi 6 bit del suo hash. Chi serve migliaia di file osserva al massimo 64 tabelle, e chi
-/// guarda la rete vede solo il gruppo, non il file.
-pub const REQUEST_BUCKETS: u16 = 64;
+/// dai primi 12 bit del suo hash. Chi guarda la rete vede solo il gruppo, non il file; chi
+/// serve pochi file osserva poche tabelle su 4096, e ogni richiesta raggiunge solo i fornitori
+/// del suo gruppo (con 64 gruppi un fornitore con decine di file le vedeva quasi tutte).
+pub const REQUEST_BUCKETS: u16 = 4096;
 
 /// Gruppo delle richieste di un file (0..[`REQUEST_BUCKETS`]).
-pub fn request_bucket(file_hash: &Bytes32) -> u8 {
-    file_hash[0] >> 2
+pub fn request_bucket(file_hash: &Bytes32) -> u16 {
+    ((file_hash[0] as u16) << 4) | (file_hash[1] >> 4) as u16
 }
 
 pub type Bytes32 = [u8; 32];
@@ -187,8 +188,8 @@ pub fn table_keys(file_hash: &Bytes32) -> TableKeys {
     TableKeys {
         // Tabella del gruppo; la cifratura resta legata al file: solo chi conosce l'hash legge.
         owner_seed: blake3::derive_key(
-            "latens v2 request bucket owner",
-            &[request_bucket(file_hash)],
+            "latens v3 request bucket owner",
+            &request_bucket(file_hash).to_le_bytes(),
         ),
         seal_key: blake3::derive_key("latens v1 request table seal", file_hash),
     }

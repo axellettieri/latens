@@ -42,7 +42,7 @@ struct Entry {
 #[derive(Serialize, Deserialize)]
 pub enum InboxMsg {
     /// Richiesta per un file del gruppo `bucket`, cifrata come quelle delle tabelle.
-    Request { bucket: u8, sealed: Vec<u8> },
+    Request { bucket: u16, sealed: Vec<u8> },
 }
 
 #[derive(Serialize, Deserialize, PartialEq, Eq, Debug)]
@@ -152,7 +152,7 @@ fn handle(control: &Control, msg: &[u8], rate: &Mutex<(Instant, u32)>) -> InboxR
     let Some(InboxMsg::Request { bucket, sealed }) = decode::<InboxMsg>(msg) else {
         return InboxReply::Unknown;
     };
-    if sealed.len() > MAX_SEALED || bucket as u16 >= latens::proto::REQUEST_BUCKETS {
+    if sealed.len() > MAX_SEALED || bucket >= latens::proto::REQUEST_BUCKETS {
         return InboxReply::Unknown;
     }
     {
@@ -201,7 +201,7 @@ pub async fn lookup(control: &Control, inbox_public: &Bytes32) -> Option<Vec<u8>
 }
 
 /// Manda una richiesta a una casella; `true` se il fornitore l'ha presa in carico.
-pub async fn send(control: &Control, route: &[u8], bucket: u8, sealed: Vec<u8>) -> bool {
+pub async fn send(control: &Control, route: &[u8], bucket: u16, sealed: Vec<u8>) -> bool {
     let msg = encode(&InboxMsg::Request { bucket, sealed });
     let (ok, name) = match control.call(route, msg).await {
         Ok(raw) if decode::<InboxReply>(&raw) == Some(InboxReply::Accepted) => (true, "inbox_send_ok"),
