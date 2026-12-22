@@ -827,6 +827,7 @@ impl RelayBook {
                 })
                 .map(|(key, k)| Due {
                     proven: k.last_ok > 0,
+                    was_ok: k.ok(),
                     key: *key,
                     url: k.url.clone(),
                     want_card: k.announce.is_none()
@@ -846,9 +847,14 @@ impl RelayBook {
         let outage = {
             let mut guard = self.state.lock().unwrap();
             let st = &mut *guard;
-            // Contano solo loro: gli indirizzi annunciati da chiunque e mai verificati
-            // falliscono anche quando la linea funziona.
-            let outage = results.len() >= 3 && results.iter().all(|r| !r.ok);
+            // La linea è caduta se smettono di rispondere insieme i relay che fino a un
+            // momento fa rispondevano (almeno tre) e nessun altro risponde. Non contano gli
+            // indirizzi mai verificati, che falliscono anche quando la linea funziona, e
+            // non bastano i relay già dati per spenti. Una volta caduta, resta tale finché
+            // non risponde qualcuno.
+            let all_failed = results.len() >= 3 && results.iter().all(|r| !r.ok);
+            let outage = all_failed
+                && (st.offline_rounds > 0 || results.iter().filter(|r| r.was_ok).count() >= 3);
             if outage {
                 st.offline_rounds += 1;
                 // Un giro o due così non contano. Se dura, la lista si svuota (non c'è niente
@@ -857,7 +863,7 @@ impl RelayBook {
                 if st.offline_rounds < 3 {
                     return true;
                 }
-            } else if !results.is_empty() {
+            } else if results.iter().any(|r| r.ok) {
                 st.offline_rounds = 0;
             }
             st.apply_checks(results, t, outage);
@@ -1571,6 +1577,8 @@ fn wide_of(url: &str) -> Option<String> {
 struct Due {
     /// Il relay ha già risposto almeno una volta in passato.
     proven: bool,
+    /// Alla prova precedente rispondeva.
+    was_ok: bool,
     key: (Bytes32, bool),
     url: String,
     /// Richiedere comunque l'annuncio firmato.
@@ -1583,6 +1591,7 @@ struct Due {
 struct Probed {
     key: (Bytes32, bool),
     url: String,
+    was_ok: bool,
     ok: bool,
     card: Option<Vec<RelayAnnounce>>,
     tag: Option<String>,
@@ -1610,6 +1619,7 @@ async fn run_probes(due: Vec<Due>, budget: Option<Duration>) -> Vec<Probed> {
             Probed {
                 key: d.key,
                 url: d.url,
+                was_ok: d.was_ok,
                 ok,
                 card,
                 tag,

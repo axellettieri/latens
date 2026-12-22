@@ -74,9 +74,11 @@ da zero:
   fallimenti lo si cerca nel suo record di proprietà, nel caso abbia cambiato indirizzo; dopo
   7 giorni senza risposta viene dimenticato;
 - per ogni relay si ricorda quando lo si è verificato la prima volta: serve all'anzianità (3.4);
-- se tutti i relay già verificati smettono di rispondere insieme, il guasto è quasi certamente
-  nostro (linea caduta): due giri così non contano; se dura, la lista si svuota ma senza
-  allungare le attese, e al primo giro con la linea tornata è di nuovo quella di prima.
+- se smettono di rispondere insieme i relay che fino a un momento prima rispondevano (almeno
+  tre) e nessun altro risponde, il guasto è quasi certamente nostro (linea caduta): due giri
+  così non contano; se dura, la lista si svuota ma senza allungare le attese, e al primo giro
+  con la linea tornata è di nuovo quella di prima. I relay già dati per spenti che continuano
+  a non rispondere non contano come linea caduta.
 
 ### 3.3 La scoperta: un'unione di fonti
 
@@ -290,7 +292,7 @@ Automatiche, con relay veri su 127.0.0.1 e rete dei messaggi in memoria (`tests/
 - un relay nuovo presentato da chi lo verifica entra senza passare dall'indice; chi chiede la
   verifica per l'indirizzo di un altro non la ottiene;
 - un elenco dei pari con voci false non fa entrare nessuno;
-- linea caduta e tornata.
+- linea caduta e tornata; relay già spenti che non vengono scambiati per una linea caduta.
 
 Della selezione (`relay_book.rs`): rete appena nata, ondata al massimo a un terzo e liste che
 restano compatibili (anche con più di 64 relay e relay nuovi diversi da nodo a nodo), tetti

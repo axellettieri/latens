@@ -604,3 +604,35 @@ async fn linea_caduta_e_tornata() {
     let _ = book.refresh(&control).await;
     assert_eq!(sorted(book.current()), before);
 }
+
+/// Relay già dati per spenti che continuano a non rispondere non sono una caduta della linea:
+/// quando si spegne anche l'ultimo acceso, la lista lo perde subito.
+#[tokio::test(flavor = "multi_thread")]
+async fn relay_gia_spenti_non_sono_una_linea_caduta() {
+    relays::allow_loopback_relays_for_simulation();
+    let control = Control::Mem(MemControl::default());
+    let mut all = Vec::new();
+    for i in 0..4 {
+        let r = Relay::start(identity(i).await).await;
+        r.publish(&control).await;
+        all.push(r);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let book = RelayBook::open(vec![], vec![], dir.path());
+    book.refresh(&control).await.unwrap();
+    assert_eq!(book.current().len(), 4);
+    // Tre si spengono, uno risponde ancora: la linea funziona, i tre escono dalla lista.
+    let last = all.pop().unwrap();
+    for r in &mut all {
+        r.stop().await;
+    }
+    round(&book, &control).await;
+    assert_eq!(book.current(), vec![last.url.clone()]);
+    // Si spegne anche l'ultimo. Falliscono tutti e quattro, ma solo uno rispondeva: non è
+    // il segno di una linea caduta, e la lista si aggiorna subito.
+    let mut last = last;
+    last.stop().await;
+    round(&book, &control).await;
+    assert!(book.current().is_empty());
+    assert_eq!(book.remembered_len(), 4);
+}
