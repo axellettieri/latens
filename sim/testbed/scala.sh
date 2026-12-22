@@ -165,16 +165,30 @@ for f in glob.glob(os.path.join(d, "nodo*", "nodo.log")):
             return None
         return int(m.group(1)), {m[0]: (int(m[1]), int(m[2])) for m in re.findall(r"([\w@]+)=(\d+)/(\d+)B", l)}
     lines = [p for p in (parse(l) for l in open(f, errors="replace") if l.startswith("latens ops")) if p]
-    if len(lines) < 3:
-        continue
-    (t0, a), (t1, b) = lines[1], lines[-1]
-    mins = (t1 - t0) / 60
+    # Con il churn il nodo.log contiene più avvii: t e contatori ripartono da zero. Si somma
+    # ogni avvio per conto suo (saltando la prima riga, che contiene l'avvio stesso).
+    segs, cur = [], []
+    for p in lines:
+        if cur and p[0] < cur[-1][0]:
+            segs.append(cur); cur = []
+        cur.append(p)
+    if cur:
+        segs.append(cur)
+    tot, mins = {}, 0.0
+    for sg in segs:
+        if len(sg) < 3:
+            continue
+        (t0, a), (t1, b) = sg[1], sg[-1]
+        mins += (t1 - t0) / 60
+        for k in b:
+            a0 = a.get(k, (0, 0))
+            c = tot.setdefault(k, [0, 0])
+            c[0] += b[k][0] - a0[0]; c[1] += b[k][1] - a0[1]
     if mins <= 0:
         continue
     rates = groups.setdefault(g, {})
-    for k in b:
-        a0 = a.get(k, (0, 0))
-        rates.setdefault(k, []).append(((b[k][0] - a0[0]) / mins, (b[k][1] - a0[1]) / mins, i))
+    for k, (n_, b_) in tot.items():
+        rates.setdefault(k, []).append((n_ / mins, b_ / mins, i))
 for g, rates in sorted(groups.items()):
     if len(groups) > 1:
         print(f"--- {g} ---")
