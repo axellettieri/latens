@@ -19,7 +19,11 @@ pub struct Config {
     pub download_folder: PathBuf,
     /// Relay dati noti. Tutti i nodi devono usare la stessa lista (finché non arriva l'elenco nella rete).
     pub relays: Vec<String>,
-    /// Relay di avvio in più, oltre a quelli inclusi nell'app: `identità` o `identità@URL`
+    /// Server di ingresso (nodi di bootstrap e relay di avvio), una riga per voce: vedi
+    /// [`crate::servers`]. `None` = l'elenco predefinito dell'app; altrimenti questo elenco
+    /// lo **sostituisce**.
+    pub servers: Option<Vec<String>>,
+    /// Relay di avvio in più, oltre a quelli di `servers`: `identità` o `identità@URL`
     /// (identità = chiave pubblica del relay in esadecimale). Da loro un nodo senza storia
     /// ricostruisce la rubrica anche se l'indice condiviso è stato sovrascritto.
     pub relay_seeds: Vec<String>,
@@ -27,7 +31,7 @@ pub struct Config {
     /// rete Veilid pubblica (prove); altro = la chiave di un'altra rete privata.
     pub network_key: Option<String>,
     pub bootstrap: Vec<String>,
-    /// Record di bootstrap in più, oltre a quelli inclusi nell'app.
+    /// Record di bootstrap in più, oltre a quelli di `servers`.
     pub bootstrap_records: Vec<String>,
     /// Il nodo fa anche da bootstrap della rete (serve la porta Veilid aperta e
     /// `relay_public_url` con l'IP pubblico).
@@ -104,6 +108,7 @@ impl Default for Config {
             published_folders: Vec::new(),
             download_folder: default_download_folder(),
             relays: Vec::new(),
+            servers: None,
             relay_seeds: Vec::new(),
             network_key: None,
             bootstrap: Vec::new(),

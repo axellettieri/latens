@@ -155,6 +155,10 @@ label.check { display: flex; gap: .5em; align-items: baseline; } label.check inp
       <select name="language"></select>
       <label><span data-i18n="gui.cfg.download_folder"></span></label>
       <div class="row"><input type="text" name="download_folder"><button class="small pick" type="button" data-pick="folder" data-target="[name=download_folder]" data-i18n="gui.browse"></button></div>
+      <label><span data-i18n="gui.cfg.servers"></span> <small data-i18n="gui.cfg.servers_hint"></small></label>
+      <textarea name="servers" rows="8" spellcheck="false"></textarea>
+      <p><button type="button" id="servers-reset" data-i18n="gui.cfg.servers_reset"></button></p>
+      <div id="servers-mine" hidden><p class="muted" data-i18n="gui.cfg.servers_mine"></p><pre style="white-space:pre-wrap;word-break:break-all"></pre></div>
       <label><span data-i18n="gui.cfg.relays"></span> <small data-i18n="gui.cfg.relays_hint"></small></label>
       <textarea name="relays" placeholder="http://relay.example.org:3340"></textarea>
       <label><span data-i18n="gui.cfg.network_key"></span> <small data-i18n="gui.cfg.network_key_hint"></small></label>
@@ -441,12 +445,17 @@ async function loadConfig() {
   f.relay_public_url.value = c.relay_public_url || ""; f.max_sources.value = c.max_sources; f.max_uploads.value = c.max_uploads; f.hide_sizes.checked = !!c.hide_sizes; f.filter_protected.checked = !!c.filter_protected; f.sample_network.checked = !!c.sample_network;
   f.language.value = c.language || "";
   f.dataset.gui = c.gui_port;
+  const sv = await api("/servers");
+  const isLatens = !c.network_key;
+  f.servers.value = lines(c.servers || (isLatens ? sv.defaults : []));
+  $("#servers-reset").onclick = () => { f.servers.value = lines(sv.defaults); };
+  $("#servers-mine").hidden = !sv.mine.length; $("#servers-mine pre").textContent = sv.mine.join("\n");
 }
 $("#cfg").onsubmit = async (e) => {
   e.preventDefault(); const f = e.target;
   const cfg = {
     shared_folders: [], download_folder: f.download_folder.value.trim(),
-    relays: unlines(f.relays.value), network_key: f.network_key.value.trim() || null, bootstrap: unlines(f.bootstrap.value),
+    servers: unlines(f.servers.value), relays: unlines(f.relays.value), network_key: f.network_key.value.trim() || null, bootstrap: unlines(f.bootstrap.value),
     relay_port: +f.relay_port.value, veilid_port: +f.veilid_port.value, relay_limit_mbit: +f.relay_limit_mbit.value, relay_total_mbit: f.relay_total_mbit.value ? +f.relay_total_mbit.value : null, upload_limit_mbit: +f.upload_limit_mbit.value || 0, download_limit_mbit: +f.download_limit_mbit.value || 0,
     relay_public_url: f.relay_public_url.value.trim() || null, gui_port: +(f.dataset.gui || 0), max_sources: +f.max_sources.value, max_uploads: +f.max_uploads.value, hide_sizes: f.hide_sizes.checked, filter_protected: f.filter_protected.checked, sample_network: f.sample_network.checked,
     language: f.language.value || null,

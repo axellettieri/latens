@@ -114,6 +114,7 @@ pub async fn serve(app: Arc<App>) -> Result<String> {
         .route("/review/ignore", post(review_ignore))
         .route("/config", get(get_config).post(set_config))
         .route("/relays", get(relays_view))
+        .route("/servers", get(servers_view))
         .route("/lists", get(lists_view))
         .route("/lists/toggle", post(lists_toggle))
         .route("/lists/issuer", post(lists_add_issuer))
@@ -835,14 +836,32 @@ async fn set_config(
         cfg.list_issuers = cur.list_issuers.clone();
         cfg.disabled_lists = cur.disabled_lists.clone();
     }
+    cfg.servers = crate::servers::to_config(cfg.servers.as_deref().unwrap_or_default())
+        .map_err(|line| err(crate::tr!("cli.web.bad_server", line)))?;
     cfg.sanitize();
     cfg.save(&ctx.app.data_dir).map_err(err)?;
     ctx.app.relays.set_configured(&cfg.relays);
+    // I relay di avvio valgono da subito; i nodi di bootstrap dal prossimo avvio.
+    ctx.app.relays.set_seeds(crate::app::config_seeds(&cfg));
     crate::data::apply_transfer_limits(cfg.upload_limit_mbit, cfg.download_limit_mbit);
     crate::i18n::set_language(cfg.language.as_deref());
     *ctx.app.config.lock().unwrap() = cfg.clone();
     ctx.app.apply_lists();
     Ok(Json(cfg))
+}
+
+/// Elenco predefinito dei server di ingresso, e le righe di questo nodo se ne fa parte.
+#[derive(Serialize)]
+struct ServersView {
+    defaults: Vec<String>,
+    mine: Vec<String>,
+}
+
+async fn servers_view(State(ctx): State<Ctx>) -> Json<ServersView> {
+    Json(ServersView {
+        defaults: crate::servers::defaults(),
+        mine: ctx.app.own_server_lines(),
+    })
 }
 
 /// La rubrica dei relay: lista di lavoro e conteggi (diagnostica e banco di prova).

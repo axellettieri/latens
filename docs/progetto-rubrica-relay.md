@@ -91,6 +91,10 @@ che arriva dalle altre.
    `identità@http://IP:porta`; l'identità la stampa `latens relay-id`). Sono la radice di
    fiducia di un nodo nuovo, come lo sono già i nodi di bootstrap per entrare nella rete. Se
    l'indirizzo fissato non risponde più, quello nuovo si legge dal record di proprietà.
+   L'elenco predefinito è solo una comodità: Latens non ha un proprietario, quindi non c'è una
+   lista firmata da qualcuno. L'utente può sostituirlo per intero dalle impostazioni («Server
+   di ingresso», `servers` nella configurazione) insieme ai nodi di bootstrap, e chi gestisce
+   un server trova lì le righe da pubblicare.
 3. **Indice condiviso**: come prima, ma solo come suggerimento.
 4. **Elenchi dei pari**: ogni relay pubblica via HTTP (`GET /latens-peers`) l'elenco firmato
    dei relay che ha verificato e che stanno dentro i tetti per rete (identità e indirizzo; al

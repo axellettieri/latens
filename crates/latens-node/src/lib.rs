@@ -29,6 +29,7 @@ pub mod relay_book;
 pub mod relays;
 pub mod reputation;
 pub mod secret;
+pub mod servers;
 pub mod session;
 pub mod shards;
 pub mod sim;

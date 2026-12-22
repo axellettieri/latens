@@ -402,7 +402,37 @@ pub struct App {
     pub lists: Mutex<lists_sync::ListsState>,
 }
 
+/// Relay di avvio da usare con questa configurazione.
+pub fn config_seeds(c: &Config) -> Vec<crate::relay_book::Seed> {
+    let key = crate::control::effective_network_key(c.network_key.as_deref());
+    let mut lines = crate::servers::effective(key.as_deref(), c.servers.as_deref()).relay_seeds;
+    lines.extend(c.relay_seeds.iter().cloned());
+    crate::relay_book::effective_seeds(false, &lines)
+}
+
 impl App {
+    /// Righe da dare agli altri se questo nodo fa da server di ingresso: il suo relay, se è
+    /// raggiungibile, e il suo record di bootstrap, se lo è.
+    pub fn own_server_lines(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let (key, bootstrap) = {
+            let c = self.config.lock().unwrap();
+            let key = crate::control::effective_network_key(c.network_key.as_deref());
+            (key, c.bootstrap_server)
+        };
+        if bootstrap {
+            let dir = crate::control::veilid_dir(&self.data_dir, key.as_deref());
+            if let Ok(r) = std::fs::read_to_string(dir.join("record-bootstrap.txt")) {
+                out.push(r.trim().to_string());
+            }
+        }
+        let relay = self.relay.lock().unwrap().clone();
+        if let (true, Some(url), Some(id)) = (relay.running, relay.url, self.relay_id.get()) {
+            out.push(format!("{id}@{url}"));
+        }
+        out
+    }
+
     pub async fn start(data_dir: PathBuf) -> Result<Arc<App>> {
         crate::config::ensure_data_dir(&data_dir)?;
         let config = Config::load_or_default(&data_dir)?;
@@ -416,11 +446,7 @@ impl App {
         let inbox = Arc::new(crate::inbox::Inbox::load_or_create(&data_dir)?);
         let relays = RelayBook::open(
             config.relays.clone(),
-            crate::relay_book::effective_seeds(
-                crate::control::effective_network_key(config.network_key.as_deref()).as_deref()
-                    == Some(crate::control::LATENS_NETWORK_KEY),
-                &config.relay_seeds,
-            ),
+            config_seeds(&config),
             &data_dir,
         );
         let data_dir_for_private = data_dir.clone();
@@ -507,8 +533,13 @@ impl App {
         let (network_key, bootstrap, records, bootstrap_server, public_host) = {
             let c = self.config.lock().unwrap();
             let key = crate::control::effective_network_key(c.network_key.as_deref());
-            let records =
-                crate::control::effective_bootstrap_records(key.as_deref(), &c.bootstrap_records);
+            let mut records =
+                crate::servers::effective(key.as_deref(), c.servers.as_deref()).bootstrap_records;
+            for r in &c.bootstrap_records {
+                if !records.contains(r) {
+                    records.push(r.clone());
+                }
+            }
             // L'IP pubblico per il record di bootstrap viene dall'URL pubblico del relay.
             let host = c
                 .relay_public_url
