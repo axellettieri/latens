@@ -167,6 +167,7 @@
  "cli.relays.indirizzo_non_pubblico": "endereço não público",
  "cli.relays.lettura_della_directory_dei_relay": "falha na leitura do diretório de relays: {0}",
  "cli.relays.nessuna_risposta_entro_s": "sem resposta em 5 s",
+ "cli.relays.no_seeds": "Nenhum relay de arranque configurado: um nó novo descobre os relays apenas pelo índice partilhado, que qualquer pessoa pode sobrescrever. Numa rede privada indica pelo menos um em relay_seeds (config.json).",
  "cli.relays.probe_negative": "inacessível a partir daí",
  "cli.relays.recent_issue": " (emissão recente para a mesma rede, ou período diferente)",
  "cli.relays.ricevuti_gettoni_di_contributo_da": "recebidos {0} tokens de contribuição de {1}",

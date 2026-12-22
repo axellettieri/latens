@@ -161,7 +161,11 @@ async fn il_vandalo_dell_indice_non_conquista_la_rubrica() {
     for i in 0..4 {
         honest.push(Relay::start(identity(i).await).await);
     }
+    // Il primo è il relay di avvio della rete: lo è per tutti, lui compreso (è così che sa
+    // di dover dire, nel suo elenco dei pari, da quanto conosce gli altri relay).
+    let seed = honest[0].seed();
     for r in &honest {
+        r.book.set_seeds(vec![seed.clone()]);
         r.publish(&control).await;
     }
     for r in &honest {
@@ -169,6 +173,15 @@ async fn il_vandalo_dell_indice_non_conquista_la_rubrica() {
         r.book.age_for_test(10 * DAY);
         r.publisher.update_peers(&r.book);
     }
+    // Solo il relay di avvio attesta l'anzianità; gli altri danno identità e indirizzi.
+    assert!(honest[0].book.peer_entries(true).iter().all(|p| p.senior));
+    let served = |r: &Relay| {
+        let raw = r.pages.peers.lock().unwrap().clone();
+        latens::proto::decode::<latens::directory::PeerList>(&raw).unwrap()
+    };
+    assert_eq!(served(&honest[0]).peers.len(), 4);
+    assert!(served(&honest[0]).peers.iter().all(|p| p.senior && p.week > 0));
+    assert!(served(&honest[1]).peers.iter().all(|p| !p.senior && p.week == 0));
     let honest_urls = sorted(honest.iter().map(|r| r.url.clone()).collect());
 
     // Un nodo acceso da dieci giorni.
@@ -533,7 +546,7 @@ async fn elenco_dei_pari_con_voci_false() {
     assert!(!nodes.contains(&fake.public()));
     // Nemmeno l'anzianità che l'elenco dichiara conta: il bugiardo non è un relay di avvio.
     assert_eq!(node.seniors(), 0);
-    assert!(node.peer_entries().iter().all(|p| !p.senior && p.week > 1));
+    assert!(node.peer_entries(true).iter().all(|p| !p.senior && p.week > 1));
 }
 
 /// Quando cade la linea del nodo tutti i relay smettono di rispondere insieme: la rubrica

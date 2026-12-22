@@ -1,8 +1,10 @@
 # Rubrica dei relay: progetto della correzione di C1
 
-Stato: **realizzato su `fase-12`** (22/12/2026), da provare al banco di prova e sui nodi veri
-prima di una release. Riferimento: revisione di sicurezza, problema C1 («directory dei relay
-scrivibile da chiunque e rubrica senza memoria»).
+Stato: **realizzato su `fase-12`** (22/12/2026) e rivisto da un revisore indipendente, le cui
+correzioni sono già dentro. Prima di una release mancano: le
+identità dei relay di avvio nell'app (senza, per un nodo nuovo C1 resta aperto: vedi 4), la
+prova al banco e sui nodi veri. Riferimento: revisione di sicurezza, problema C1 («directory
+dei relay scrivibile da chiunque e rubrica senza memoria»).
 
 Codice: `crates/latens-node/src/relay_book.rs` (rubrica), `relays.rs` (annunci e canali),
 `data.rs` (pagine servite dal relay), `src/directory.rs` (formati). Prove:
@@ -89,19 +91,30 @@ che arriva dalle altre.
    l'indirizzo fissato non risponde più, quello nuovo si legge dal record di proprietà.
 3. **Indice condiviso**: come prima, ma solo come suggerimento.
 4. **Elenchi dei pari**: ogni relay pubblica via HTTP (`GET /latens-peers`) l'elenco firmato
-   dei relay che ha verificato e che stanno dentro i tetti per rete (identità, indirizzo, se
-   per lui è anziano e in che settimana l'ha visto la prima volta; al massimo 256, con in
-   testa la lista di lavoro del turno). A ogni giro un nodo ne legge qualcuno, a caso; quelli
-   dei relay di avvio per primi, e di nuovo a ogni cambio di turno.
+   dei relay che ha verificato e che stanno dentro i tetti per rete (identità e indirizzo; al
+   massimo 256, con in testa la lista di lavoro del turno). Solo i relay di avvio aggiungono,
+   per ogni relay, se per loro è anziano e in che settimana l'hanno visto la prima volta: è
+   l'unica parola che chi legge ascolta, e per gli altri sarebbe un dato pubblicato per
+   niente. A ogni giro un nodo legge qualche elenco, a caso; quelli dei relay di avvio per
+   primi, e di nuovo a ogni cambio di turno.
 5. **Presentazioni**: un relay nuovo chiede già a tre relay (a caso, ogni volta diversi) di
    verificare che sia raggiungibile. Chi fa la verifica lo aggiunge ai propri candidati, e da
    lì il relay nuovo si diffonde con gli elenchi dei pari anche se l'indice è fuori uso.
 
 Un suggerimento (identità e indirizzo) non crea mai una voce da solo: il nodo va a
-quell'indirizzo, chiede il biglietto firmato e fa la prova diretta. Tutto è limitato: voci per
-elenco, suggerimenti in coda (quelli già falliti fanno posto ai nuovi, mai il contrario), prove
-e letture della DHT per giro, attesa crescente per gli indirizzi che non rispondono, solo
-indirizzi pubblici con porta da 1024 in su.
+quell'indirizzo, chiede il biglietto firmato e fa la prova diretta. Tutto è limitato:
+
+- 32 suggerimenti per elenco (tutti solo da un relay di avvio), 512 in coda; quelli già
+  falliti fanno posto ai nuovi, mai il contrario;
+- per passata, al più 2 prove di suggerimenti verso la stessa /24, 10 secondi per prova, 2
+  tentativi (3 per quelli di un relay di avvio);
+- in memoria al più 16 relay per rete /16: un indirizzo solo con migliaia di identità non
+  riempie la rubrica;
+- i relay mai verificati si provano dopo quelli conosciuti, con 8 secondi per prova e un
+  minuto in tutto per giro: indirizzi che non rispondono o rispondono lentissimi non
+  ritardano il resto;
+- attesa crescente per gli indirizzi che non rispondono, letture della DHT contate, solo
+  indirizzi pubblici con porta da 1024 in su.
 
 ### 3.4 La lista di lavoro
 
@@ -147,13 +160,29 @@ indirizzo che viene prima.)
 della lista (e almeno 2 posti), a rotazione ogni 6 ore con lo stesso ordine per tutti. Con
 meno di 3 anziani la rete è appena nata e si usano tutti.
 
-**Tetto di 64** relay a rotazione ogni 6 ore, come prima. Al cambio di turno ogni nodo passa
-alla lista nuova nello stesso momento, senza aspettare il proprio giro di rubrica.
+**Tetto di 64** relay a rotazione ogni 6 ore, come prima, ma con due differenze.
 
-Un'ondata di 500 relay nuovi contro 30 anziani ottiene quindi al massimo 15 posti su 45, e solo
-finché non viene notata; prima ne otteneva 500 su 530, o tutti. Poiché quota e tetto di 64
-usano lo stesso ordine di turno, due nodi che conoscono insiemi diversi di relay nuovi
-arrivano comunque a liste che si coprono per almeno due terzi.
+- *I posti si dividono tra anziani e nuovi.* Quando insieme superano i 64, ai nuovi va la
+  loro parte in proporzione, mai più di un terzo (21), e ogni gruppo sceglie i suoi per
+  ordine di turno. Scegliendo i 64 da un mucchio unico, i relay nuovi capitati in testa
+  all'ordine potevano prendersi tutta la lista, e due nodi che conoscono relay nuovi
+  diversi sceglievano anziani diversi, fino a non avere più abbastanza relay in comune per
+  trattare.
+- *L'ordine di turno conta la rete, non l'URL.* I relay di una stessa /16 (o /32) hanno lo
+  stesso posto nell'ordine. Con l'URL, a un relay bastava cambiare porta a ogni turno,
+  provando finché l'hash veniva basso, per essere sempre tra i scelti. La rete non si sceglie
+  con la stessa facilità, e cambiarla azzera l'anzianità.
+
+Al cambio di turno ogni nodo passa alla lista nuova nello stesso momento, senza aspettare il
+proprio giro di rubrica.
+
+Un'ondata di 500 relay nuovi contro 30 anziani ottiene quindi al massimo 15 posti su 45, e
+contro 100 anziani 21 su 64, e solo finché non viene notata; prima ne otteneva 500 su 530, o
+tutti. Due nodi che conoscono gli stessi anziani e relay nuovi diversi (o nessuno) hanno liste
+che si coprono per almeno due terzi, quanti che siano i relay. Se invece conoscono anziani
+diversi le liste divergono in proporzione: con più di 64 relay servono rubriche che coincidano
+almeno per metà, ed è ciò che la scoperta per somma di fonti deve garantire (da misurare al
+banco: nei riassunti c'è la percentuale di coppie di nodi con liste compatibili).
 
 ### 3.5 L'allarme
 
@@ -173,13 +202,16 @@ turno e la caduta della propria linea non sono allarmi.
 |---|---|
 | Sovrascrive l'indice condiviso, anche di continuo | Nessun relay sparisce dalle rubriche. I relay nuovi si diffondono più lentamente (ore invece di minuti), tramite le presentazioni e gli elenchi dei pari |
 | Annuncia l'indirizzo di un altro | Come prima: la prova d'identità fallisce e l'indirizzo viene riprovato sempre più di rado |
-| Mette in rete molti relay veri in reti diverse | Tetti per rete e quota dei nuovi: al massimo un terzo della lista per 3 giorni, con l'avviso nella scheda Stato; poi in proporzione al numero, come accetta il modello delle minacce. Il rimedio vero sono i relay di guardia (A1) |
+| Mette in rete molti relay veri in reti diverse | Tetti per rete e quota dei nuovi: al massimo un terzo della lista per 3 giorni, con l'avviso nella scheda Stato; poi in proporzione al numero, come accetta il modello delle minacce. Il rimedio vero sono i relay di guardia (A1). Non rompe le trattative tra nodi onesti: gli anziani scelti non dipendono dai relay nuovi che ciascuno conosce |
+| Sceglie porte (o identità) per capitare in testa all'ordine del turno | L'ordine conta la rete /16, non l'URL né l'identità; e comunque ai nuovi non va più di un terzo dei posti |
+| Riempie la rubrica altrui con migliaia di identità su un indirizzo | Al più 16 voci per rete /16; le voci verificate non escono mai per far posto ad altre |
 | Dichiara relay «vecchi» appena creati | Non c'è nulla da dichiarare: l'anzianità la stabiliscono il nodo e i relay di avvio |
 | Fa maturare molte identità su pochi indirizzi e poi le sposta | L'anzianità non segue il relay in un'altra rete |
 | Si mette nella stessa rete di un relay onesto per prendergli il posto nei tetti | I posti vanno a chi è in servizio da più tempo |
 | Occupa in anticipo i 4 posti di una /16 | Possibile: i relay onesti che arrivano dopo in quella /16 restano fuori finché i suoi restano. Gli costa 4 relay veri per /16, che sono già contati tra i suoi |
-| Elenchi dei pari pieni di identità false o di indirizzi di terzi, o con relay spacciati per anziani | Nessuna voce entra senza biglietto firmato e prova diretta; l'anzianità dichiarata conta solo negli elenchi dei relay di avvio. Voci e prove limitate per giro, attese crescenti. Resta la possibilità, già presente prima, di far aprire ai nodi qualche connessione verso indirizzi scelti dall'attaccante (M8) |
-| Chiede migliaia di volte l'elenco dei pari per consumare la banda di un relay | 120 richieste al minuto per indirizzo, poi il relay non risponde più a quelle pagine (il servizio di relay continua) |
+| Elenchi dei pari pieni di identità false o di indirizzi di terzi, o con relay spacciati per anziani | Nessuna voce entra senza biglietto firmato e prova diretta; l'anzianità dichiarata conta solo negli elenchi dei relay di avvio. Resta, ed è un canale in più rispetto a prima, la possibilità di far aprire ai nodi connessioni verso indirizzi scelti dall'attaccante (M8): per passata al più 2 verso la stessa /24, 2 tentativi per indirizzo. Il rimedio vero è la verifica a campione (M8) |
+| Chiede migliaia di volte l'elenco dei pari per consumare la banda di un relay | 120 richieste al minuto per indirizzo (per /64 in IPv6) e 300 elenchi al minuto in tutto; oltre, il relay non risponde a quelle pagine (il servizio di relay continua) |
+| Interroga `/latens-id` e `/latens-ann` di un relay per sapere quando riparte | Può: l'impronta e la data di firma del biglietto cambiano a ogni riavvio. Lo vedeva già provando il relay ogni minuto; resta un segnale in più per chi correla orari, da trattare con A3 |
 | Nodi della DHT malevoli vicino alla chiave di un record di proprietà | Possono nascondere o servire vecchio quel record, non falsificarlo. Indice, HTTP ed elenchi dei pari restano |
 | Controlla la linea tra un nodo nuovo e i relay di avvio | Non può falsificare biglietti ed elenchi (sono firmati e le identità dei seed sono nell'app), ma può bloccarli |
 | Compromette un relay di avvio | Può far passare per anziani i relay che vuole agli occhi dei nodi nuovi o appena tornati; per chi era in rete vale ciò che ha visto. È la stessa fiducia già data ai nodi di bootstrap |
@@ -189,7 +221,9 @@ turno e la caduta della propria linea non sono allarmi.
 - Un nodo senza storia (nuovo, o tornato dopo più di una settimana) che **non ha o non
   raggiunge** nessun relay di avvio dipende dall'indice: se in quel momento l'indice è
   vandalizzato vede solo i relay dell'attaccante, e comunque non distingue i relay vecchi dai
-  nuovi. Per questo la versione pubblica deve contenere le identità dei relay di avvio.
+  nuovi. **Finché `LATENS_RELAY_SEEDS` è vuoto questo vale per ogni nodo nuovo della rete di
+  Latens: le identità dei relay di avvio nell'app sono una condizione per dire chiuso C1, non
+  un abbellimento.**
 - Dopo 3 giorni di presenza i relay di un attaccante contano come gli altri: la rubrica
   ritarda e rende visibile la conquista per numero, non la impedisce.
 
@@ -233,9 +267,12 @@ vedono i relay gli uni degli altri. I nodi vanno aggiornati tutti insieme.
 | Quota dei nuovi | un terzo della lista, almeno 2, con almeno 3 anziani |
 | Tetti per rete | 2 per /24 (o /48), 4 per /16 (o /32) |
 | Elenco dei pari | al massimo 256 voci; riletto ogni 6 ore per relay |
-| Suggerimenti | 512 in coda, 32 per elenco (tutti da un relay di avvio), 64 prove per passata |
+| Suggerimenti | 512 in coda, 32 per elenco (tutti da un relay di avvio), 64 prove per passata, 2 per /24, 10 s per prova, 2 tentativi (3 da un relay di avvio) |
+| Relay in memoria | 2048 in tutto, 16 per rete /16 (o /32) |
+| Prove dei relay mai verificati | 8 s per prova, 60 s per giro |
+| Tetto di 64 | ai nuovi la loro parte in proporzione, al più 21 posti |
 | Lettura dei record di proprietà | al più 2 per giro (1 per i relay spariti), ogni 6 ore per relay |
-| Pagine servite dal relay | 120 richieste al minuto per indirizzo |
+| Pagine servite dal relay | 120 richieste al minuto per indirizzo (per /64 in IPv6); 300 elenchi dei pari al minuto in tutto |
 
 ## 8. Prove
 
@@ -256,12 +293,14 @@ Automatiche, con relay veri su 127.0.0.1 e rete dei messaggi in memoria (`tests/
 - linea caduta e tornata.
 
 Della selezione (`relay_book.rs`): rete appena nata, ondata al massimo a un terzo e liste che
-restano compatibili, tetti per rete con precedenza a chi c'era prima, anzianità vista di
+restano compatibili (anche con più di 64 relay e relay nuovi diversi da nodo a nodo), tetti
+per rete con precedenza a chi c'era prima, rete piena in memoria, anzianità vista di
 persona e attestata dai relay di avvio, nodo nuovo sotto un'ondata con e senza relay di avvio,
 relay di avvio che mente a un nodo che era in rete, periodi in cui il nodo si mette in pari,
 cambio di rete, cambio di turno, elenco di un relay di avvio con più relay di quanti ne
-contenga, coda dei suggerimenti piena, allarmi. Del relay (`data.rs`): pagine, impronta del
-biglietto, tetto di richieste.
+contenga, coda dei suggerimenti piena, allarmi. Dell'ordine di turno (`src/directory.rs`):
+per rete, e insensibile al cambio di porta. Del relay (`data.rs`): pagine, impronta del
+biglietto, tetti di richieste.
 
 Banco di prova (`sim/testbed`): ogni nodo in una rete /16 sua, i primi tre nodi come relay di
 avvio sempre accesi, anzianità accorciata a 30 minuti; nei riassunti la dimensione delle liste

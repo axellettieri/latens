@@ -167,6 +167,7 @@
  "cli.relays.indirizzo_non_pubblico": "公開アドレスではありません",
  "cli.relays.lettura_della_directory_dei_relay": "リレーのディレクトリの読み取りに失敗しました: {0}",
  "cli.relays.nessuna_risposta_entro_s": "5 秒以内に応答がありません",
+ "cli.relays.no_seeds": "起点リレーが設定されていません: 新しいノードは、誰でも上書きできる共有インデックスからしかリレーを見つけられません。プライベートネットワークでは config.json の relay_seeds に少なくとも1つ指定してください。",
  "cli.relays.probe_negative": "そこからは到達できません",
  "cli.relays.recent_issue": " (同じネットワークへの最近の発行、または期間が異なる)",
  "cli.relays.ricevuti_gettoni_di_contributo_da": "{1} から貢献トークンを {0} 個受け取りました",

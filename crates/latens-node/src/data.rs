@@ -286,16 +286,32 @@ const MAX_PER_IP: usize = 32;
 /// molti nodi dietro lo stesso indirizzo e ferma chi vorrebbe farsi mandare l'elenco dei
 /// pari migliaia di volte per consumare la banda del relay.
 const LOCAL_REQUESTS_PER_MIN: u32 = 120;
+/// Elenchi dei pari serviti al minuto in tutto, da qualunque indirizzo arrivino le
+/// richieste: è l'unica pagina pesante (fino a una quindicina di KiB), e un nodo la chiede
+/// a ogni relay una volta ogni 6 ore. Il tetto basta per decine di migliaia di nodi e limita
+/// a poche decine di KiB al secondo la banda che molti indirizzi insieme possono far
+/// spendere al relay.
+const PEER_LISTS_PER_MIN: u32 = 300;
 
-/// Richieste recenti per indirizzo alle pagine servite dal proxy.
+/// Richieste recenti alle pagine servite dal proxy: per indirizzo, e in tutto per
+/// l'elenco dei pari.
 #[derive(Default)]
 struct LocalRate {
     hits: Mutex<HashMap<std::net::IpAddr, (std::time::Instant, u32)>>,
+    peer_lists: Mutex<Option<(std::time::Instant, u32)>>,
 }
 
 impl LocalRate {
     /// Conta una richiesta; falso se l'indirizzo ha superato il tetto in questo minuto.
+    /// Per IPv6 conta la /64: chi ha un prefisso intero non ha miliardi di indirizzi.
     fn allow(&self, ip: std::net::IpAddr) -> bool {
+        let ip = match ip {
+            std::net::IpAddr::V6(v6) if v6.to_ipv4_mapped().is_none() => {
+                let s = v6.segments();
+                std::net::Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0).into()
+            }
+            other => other,
+        };
         let mut hits = self.hits.lock().unwrap();
         let now = std::time::Instant::now();
         if hits.len() > 16_384 {
@@ -307,6 +323,18 @@ impl LocalRate {
         }
         e.1 += 1;
         e.1 <= LOCAL_REQUESTS_PER_MIN
+    }
+
+    /// Conta un elenco dei pari servito; falso oltre il tetto complessivo del minuto.
+    fn allow_peer_list(&self) -> bool {
+        let mut slot = self.peer_lists.lock().unwrap();
+        let now = std::time::Instant::now();
+        let e = slot.get_or_insert((now, 0));
+        if now.duration_since(e.0) >= Duration::from_secs(60) {
+            *e = (now, 0);
+        }
+        e.1 += 1;
+        e.1 <= PEER_LISTS_PER_MIN
     }
 }
 /// Una connessione senza traffico in nessuna direzione per così tanto si chiude (il relay e
@@ -535,7 +563,12 @@ async fn answer_local(
     } else {
         return false;
     };
-    let ask = if rate.allow(peer) { ask } else { Ask::TooMany };
+    let peers_page = path == RELAY_PEERS_PATH.as_bytes();
+    let ask = match ask {
+        _ if !rate.allow(peer) => Ask::TooMany,
+        Ask::Page(_) if peers_page && !rate.allow_peer_list() => Ask::TooMany,
+        ask => ask,
+    };
     // Si consuma la richiesta prima di rispondere: chiudere con byte non letti nel buffer
     // farebbe arrivare un reset invece della risposta.
     {
@@ -1016,6 +1049,21 @@ mod gate_tests {
         );
         // Dietro il proxy il relay vero risponde come sempre.
         check_relay(addr).await.unwrap();
+        // Indirizzi IPv6 della stessa /64 contano come uno; l'elenco dei pari ha anche un
+        // tetto complessivo.
+        let rate = LocalRate::default();
+        let v6 = |last: u16| -> std::net::IpAddr {
+            std::net::Ipv6Addr::new(0x2a02, 0x2479, 0x6f, 0xd00, 0, 0, 7, last).into()
+        };
+        for i in 0..LOCAL_REQUESTS_PER_MIN {
+            assert!(rate.allow(v6(i as u16)));
+        }
+        assert!(!rate.allow(v6(9999)));
+        assert!(rate.allow("2a02:2479:6f:d01::1".parse().unwrap()));
+        for _ in 0..PEER_LISTS_PER_MIN {
+            assert!(rate.allow_peer_list());
+        }
+        assert!(!rate.allow_peer_list());
         // Oltre il tetto di richieste al minuto il proxy non serve più quell'indirizzo...
         for _ in 0..LOCAL_REQUESTS_PER_MIN {
             let _ = fetch_page(addr, RELAY_ANN_PATH, 1000).await;

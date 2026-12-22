@@ -167,6 +167,7 @@
  "cli.relays.indirizzo_non_pubblico": "адрес не публичный",
  "cli.relays.lettura_della_directory_dei_relay": "не удалось прочитать каталог ретрансляторов: {0}",
  "cli.relays.nessuna_risposta_entro_s": "нет ответа в течение 5 с",
+ "cli.relays.no_seeds": "Начальный ретранслятор не задан: новый узел узнаёт о ретрансляторах только из общего индекса, который может перезаписать кто угодно. В частной сети укажите хотя бы один в relay_seeds (config.json).",
  "cli.relays.probe_negative": "недоступен оттуда",
  "cli.relays.recent_issue": " (недавний выпуск для той же сети или другой период)",
  "cli.relays.ricevuti_gettoni_di_contributo_da": "получено {0} токенов вклада от {1}",

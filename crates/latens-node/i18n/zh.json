@@ -167,6 +167,7 @@
  "cli.relays.indirizzo_non_pubblico": "不是公网地址",
  "cli.relays.lettura_della_directory_dei_relay": "读取中继目录失败：{0}",
  "cli.relays.nessuna_risposta_entro_s": "5 秒内无响应",
+ "cli.relays.no_seeds": "未配置起始中继：新节点只能从任何人都能覆盖的共享索引中发现中继。在私有网络中，请在 config.json 的 relay_seeds 中至少指定一个。",
  "cli.relays.probe_negative": "从那里无法访问",
  "cli.relays.recent_issue": "（同一网络最近已发行，或时段不同）",
  "cli.relays.ricevuti_gettoni_di_contributo_da": "从 {1} 收到 {0} 个贡献令牌",

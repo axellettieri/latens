@@ -407,6 +407,10 @@ async fn status(State(ctx): State<Ctx>) -> Json<StatusView> {
         }
     }
     warnings.extend(app.relays.alarms());
+    if app.relays.seeds_len() == 0 {
+        // Senza relay di avvio un nodo senza storia conosce solo l'indice condiviso.
+        warnings.push(crate::tr!("cli.relays.no_seeds"));
+    }
     if cfg.veilid_port == 0 {
         warnings.push(crate::tr!("cli.web.warn_random_port"));
     }

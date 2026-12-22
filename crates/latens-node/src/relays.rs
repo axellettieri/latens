@@ -897,7 +897,8 @@ impl RelayPublisher {
     /// rifirma quando l'elenco cambia (non più di una volta ogni mezz'ora) e comunque ogni
     /// tanto, perché un elenco troppo vecchio non viene accettato.
     pub fn update_peers(&self, book: &RelayBook) {
-        let peers = book.peer_entries();
+        // Solo un relay di avvio dice anche da quanto conosce gli altri relay.
+        let peers = book.peer_entries(book.is_seed(&self.identity.public()));
         let digest = *blake3::hash(&encode(&peers)).as_bytes();
         let mut st = self.state.lock().unwrap();
         let due = match st.peers {

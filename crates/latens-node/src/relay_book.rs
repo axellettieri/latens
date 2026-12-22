@@ -25,7 +25,7 @@ use anyhow::Result;
 use latens::{
     directory::{
         canonical, current_epoch, epoch_rank, is_v6_url, normalize_relays, normalize_relays_at,
-        PeerEntry, RelayAnnounce, ANNOUNCE_MAX_AGE_SECS, MAX_PEERS, WEEK_SECS,
+        PeerEntry, RelayAnnounce, ANNOUNCE_MAX_AGE_SECS, MAX_PEERS, MAX_RELAYS, WEEK_SECS,
     },
     proto::Bytes32,
 };
@@ -51,6 +51,11 @@ const RECHECK: Duration = Duration::from_secs(10 * 60);
 /// giro è alto, e prima si riprovano quelli già riusciti.
 const MAX_CHECKS_PER_REFRESH: usize = 256;
 const PARALLEL_CHECKS: usize = 8;
+/// I relay mai verificati (indirizzi annunciati da chiunque) si provano dopo gli altri, con
+/// un tempo massimo per prova e per giro: chi annuncia indirizzi che non rispondono, o che
+/// rispondono lentissimi, non ritarda il controllo dei relay conosciuti né il giro.
+const UNPROVEN_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
+const UNPROVEN_BUDGET: Duration = Duration::from_secs(60);
 /// Attesa massima tra le prove di un relay che non risponde: breve se in passato è stato
 /// verificato (un computer di casa torna la sera), lunga se non ha mai risposto.
 const VERIFIED_RETRY_MAX: Duration = Duration::from_secs(2 * 3600);
@@ -78,6 +83,11 @@ const RETENTION_SECS: u64 = 7 * 86_400;
 const UNVERIFIED_RETENTION_SECS: u64 = 86_400;
 /// Voci al massimo in rubrica (verificate e no).
 const MAX_KNOWN: usize = 2048;
+/// Voci al massimo per rete larga (/16, o /32 per IPv6). La lista di lavoro ne ammette 4:
+/// il resto è scorta. Senza questo tetto basterebbe un indirizzo solo, con migliaia di
+/// identità su porte diverse, per riempire la rubrica di tutti e impedire loro di
+/// conoscere relay nuovi.
+const KNOWN_PER_WIDE: usize = 16;
 
 /// Ogni quanto si richiede a un relay il suo annuncio firmato (chiavi dei gettoni, route).
 const CARD_EVERY: Duration = Duration::from_secs(6 * 3600);
@@ -96,6 +106,12 @@ const HINTS_PER_LIST: usize = 32;
 const MAX_HINT_PROBES: usize = 64;
 const HINT_TRIES: u32 = 3;
 const HINT_PASSES: usize = 4;
+/// Un suggerimento qualunque (non di un relay di avvio) ha meno tentativi, un tempo
+/// massimo per la verifica, e per passata se ne provano al più tanti quanti relay la lista
+/// di lavoro ammette nella stessa rete: un elenco pieno di indirizzi di una vittima fa
+/// aprire ai nodi poche connessioni, non centinaia.
+const HINT_TRIES_UNTRUSTED: u32 = 2;
+const HINT_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Letture del record di proprietà (DHT) per giro: in tutto, e per i relay che non
 /// rispondono più. Ogni lettura costa traffico, e un relay che non risponde di solito è
@@ -214,6 +230,8 @@ impl Check {
 struct Known {
     node: Bytes32,
     url: String,
+    /// Rete larga dell'indirizzo (vuota se l'URL non si legge).
+    net: String,
     /// Ultimo annuncio firmato visto (manca dopo un riavvio, finché non lo si richiede).
     announce: Option<RelayAnnounce>,
     /// Data di firma dell'ultimo annuncio accettato.
@@ -413,6 +431,7 @@ impl RelayBook {
                     (seed.node, is_v6_url(&url)),
                     Known {
                         node: seed.node,
+                        net: wide_of(&url).unwrap_or_default(),
                         url,
                         announce: None,
                         created: r.created,
@@ -552,7 +571,8 @@ impl RelayBook {
         self.seeds.lock().unwrap().len()
     }
 
-    fn is_seed(&self, node: &Bytes32) -> bool {
+    /// Questa identità è uno dei relay di avvio configurati?
+    pub fn is_seed(&self, node: &Bytes32) -> bool {
         self.seeds.lock().unwrap().iter().any(|s| s.node == *node)
     }
 
@@ -585,7 +605,11 @@ impl RelayBook {
     /// tetti l'elenco non si riempie dei relay di una rete sola). In testa la lista di lavoro
     /// del turno: chi legge l'elenco di un relay di avvio senza conoscere altro arriva alla
     /// stessa lista di tutti, anche con molti più relay di quanti l'elenco ne contenga.
-    pub fn peer_entries(&self) -> Vec<PeerEntry> {
+    ///
+    /// `attest`: dire anche da quanto si conosce ciascun relay (anziano o no, e la settimana
+    /// del primo incontro). Lo fa solo chi è un relay di avvio, perché solo la sua parola
+    /// conta per chi legge: per tutti gli altri sarebbe un dato pubblicato per niente.
+    pub fn peer_entries(&self, attest: bool) -> Vec<PeerEntry> {
         let st = self.state.lock().unwrap();
         let mut by_url: HashMap<&str, &Known> = HashMap::new();
         for k in st.known.values().filter(|k| k.ok() && k.first_seen > 0) {
@@ -603,8 +627,12 @@ impl RelayBook {
             Some(PeerEntry {
                 node: k.node,
                 addr: relay_socket(&k.url).ok()?,
-                senior: t.saturating_sub(k.first_seen) >= self.probation,
-                week: (k.first_seen / WEEK_SECS) as u32,
+                senior: attest && t.saturating_sub(k.first_seen) >= self.probation,
+                week: if attest {
+                    (k.first_seen / WEEK_SECS) as u32
+                } else {
+                    0
+                },
             })
         };
         let mut v: Vec<PeerEntry> = kept()
@@ -788,8 +816,6 @@ impl RelayBook {
     /// verificati hanno smesso di rispondere insieme, cioè con ogni probabilità è caduta la
     /// nostra linea.
     async fn run_checks(&self, t: u64) -> bool {
-        // (mai verificato, voce, URL, annuncio da richiedere comunque, impronta nota)
-        type Due = (bool, (Bytes32, bool), String, bool, Option<String>);
         let mut due: Vec<Due> = {
             let st = self.state.lock().unwrap();
             st.known
@@ -799,107 +825,56 @@ impl RelayBook {
                     // Mai verificato: vale anche l'attesa per indirizzo.
                     k.last_ok > 0 || st.target_ready(&k.url)
                 })
-                .map(|(key, k)| {
-                    let want_card = k.announce.is_none()
-                        || k.card_at.is_none_or(|c| c.elapsed() >= CARD_EVERY);
-                    (
-                        k.last_ok == 0,
-                        *key,
-                        k.url.clone(),
-                        want_card,
-                        k.card_tag.clone(),
-                    )
+                .map(|(key, k)| Due {
+                    proven: k.last_ok > 0,
+                    key: *key,
+                    url: k.url.clone(),
+                    want_card: k.announce.is_none()
+                        || k.card_at.is_none_or(|c| c.elapsed() >= CARD_EVERY),
+                    tag: k.card_tag.clone(),
                 })
                 .collect()
         };
         shuffle(&mut due);
-        // Prima quelli già verificati in passato, poi gli altri a caso.
-        due.sort_by_key(|(never, ..)| *never);
-        due.truncate(MAX_CHECKS_PER_REFRESH);
-        let slots = Arc::new(tokio::sync::Semaphore::new(PARALLEL_CHECKS));
-        let mut checks = tokio::task::JoinSet::new();
-        for (never, key, url, want_card, tag) in due {
-            let slots = slots.clone();
-            checks.spawn(async move {
-                let _p = slots.acquire().await;
-                let (ok, card, tag) = probe(&url, &key.0, want_card, tag).await;
-                (key, url, ok, card, tag, never)
-            });
-        }
-        let mut results = Vec::new();
-        while let Some(r) = checks.join_next().await {
-            if let Ok(r) = r {
-                results.push(r);
+        let (mut proven, mut unproven): (Vec<Due>, Vec<Due>) =
+            due.into_iter().partition(|d| d.proven);
+        proven.truncate(MAX_CHECKS_PER_REFRESH);
+        unproven.truncate(MAX_CHECKS_PER_REFRESH - proven.len());
+
+        // 1. I relay che in passato hanno risposto: tutti, con i tempi larghi.
+        let results = run_probes(proven, None).await;
+        let outage = {
+            let mut guard = self.state.lock().unwrap();
+            let st = &mut *guard;
+            // Contano solo loro: gli indirizzi annunciati da chiunque e mai verificati
+            // falliscono anche quando la linea funziona.
+            let outage = results.len() >= 3 && results.iter().all(|r| !r.ok);
+            if outage {
+                st.offline_rounds += 1;
+                // Un giro o due così non contano. Se dura, la lista si svuota (non c'è niente
+                // di raggiungibile), ma senza allungare le attese: quando la linea torna, al
+                // giro dopo torna tutto.
+                if st.offline_rounds < 3 {
+                    return true;
+                }
+            } else if !results.is_empty() {
+                st.offline_rounds = 0;
             }
-        }
-        let mut guard = self.state.lock().unwrap();
-        let st = &mut *guard;
-        // Contano solo i relay che in passato hanno risposto: gli indirizzi annunciati da
-        // chiunque e mai verificati falliscono anche quando la linea funziona.
-        let proven = results.iter().filter(|r| !r.5).count();
-        let outage = proven >= 3 && results.iter().filter(|r| !r.5).all(|r| !r.2);
+            st.apply_checks(results, t, outage);
+            outage
+        };
         if outage {
-            st.offline_rounds += 1;
-            // Un giro o due così non contano. Se dura, la lista si svuota (non c'è niente di
-            // raggiungibile), ma senza allungare le attese: quando la linea torna, al giro
-            // dopo torna tutto.
-            if st.offline_rounds < 3 {
-                return true;
-            }
-        } else if proven > 0 {
-            st.offline_rounds = 0;
+            return true;
         }
-        for (key, url, ok, card, tag, _) in results {
-            if ok {
-                st.target_fail.remove(&url);
-            } else if !outage {
-                let e = st
-                    .target_fail
-                    .entry(url.clone())
-                    .or_insert((Instant::now(), 0));
-                e.0 = Instant::now();
-                e.1 = (e.1 + 1).min(8);
-            }
-            if let Some(k) = st.known.get_mut(&key) {
-                // L'indirizzo può essere cambiato mentre la prova era in corso.
-                if k.url == url {
-                    let before = k.check.map_or(0, |c| c.fails);
-                    k.check = Some(if ok {
-                        Check::new(true, 0, true)
-                    } else if outage {
-                        Check {
-                            ok: false,
-                            fails: (before + 1).min(2),
-                            next: Instant::now(),
-                        }
-                    } else {
-                        Check::new(false, before + 1, k.last_ok > 0)
-                    });
-                    if ok {
-                        k.last_ok = t;
-                        if k.first_seen == 0 {
-                            k.first_seen = t;
-                            st.dirty = true;
-                        }
-                        if card.is_some() {
-                            k.card_at = Some(Instant::now());
-                            k.card_tag = tag;
-                        }
-                    }
-                }
-            }
-            for a in card.unwrap_or_default() {
-                // Dal relay si accettano solo i suoi annunci.
-                if a.node == key.0 {
-                    st.absorb(a, t, true);
-                }
-            }
-        }
+        // 2. Quelli mai verificati, a tempo contato.
+        let results = run_probes(unproven, Some(UNPROVEN_BUDGET)).await;
+        let mut st = self.state.lock().unwrap();
+        st.apply_checks(results, t, false);
         if st.target_fail.len() > 8192 {
             st.target_fail
                 .retain(|_, (at, _)| at.elapsed() < UNVERIFIED_RETRY_MAX);
         }
-        outage
+        false
     }
 
     /// Legge l'elenco dei pari di qualche relay verificato: ne escono solo suggerimenti da
@@ -1022,12 +997,28 @@ impl RelayBook {
             // Prima quelli dei relay di avvio, poi i mai provati: i suggerimenti falsi, che
             // falliscono, non tolgono il turno a quelli buoni.
             v.sort_by_key(|h| (!h.trusted, h.tries));
-            let more = v.iter().skip(MAX_HINT_PROBES).any(|h| h.trusted);
-            let due: Vec<(Bytes32, SocketAddr)> = v
-                .into_iter()
-                .take(MAX_HINT_PROBES)
-                .map(|h| (h.node, h.addr))
-                .collect();
+            // Dei suggerimenti qualunque, per passata, al più tanti per rete quanti relay
+            // la lista di lavoro ne ammette lì.
+            let capped = !simulation();
+            let mut per_net: HashMap<String, usize> = HashMap::new();
+            let mut due: Vec<(Bytes32, SocketAddr)> = Vec::new();
+            let mut more = false;
+            for h in v {
+                if due.len() >= MAX_HINT_PROBES {
+                    more |= h.trusted;
+                    continue;
+                }
+                if capped && !h.trusted {
+                    let n = per_net
+                        .entry(crate::credits::network_prefix(h.addr.ip()))
+                        .or_default();
+                    if *n >= RELAYS_PER_NETWORK {
+                        continue;
+                    }
+                    *n += 1;
+                }
+                due.push((h.node, h.addr));
+            }
             (due, more)
         };
         let slots = Arc::new(tokio::sync::Semaphore::new(PARALLEL_CHECKS));
@@ -1036,7 +1027,11 @@ impl RelayBook {
             let slots = slots.clone();
             probes.spawn(async move {
                 let _p = slots.acquire().await;
-                (node, addr, probe_hint(&node, addr, t).await)
+                let found = tokio::time::timeout(HINT_PROBE_TIMEOUT, probe_hint(&node, addr, t))
+                    .await
+                    .ok()
+                    .flatten();
+                (node, addr, found)
             });
         }
         while let Some(r) = probes.join_next().await {
@@ -1092,7 +1087,14 @@ impl RelayBook {
                         h.tries += 1;
                         h.next = Instant::now() + RECHECK * 2u32.pow(h.tries.min(6));
                     }
-                    st.hints.retain(|h| h.tries < HINT_TRIES);
+                    st.hints.retain(|h| {
+                        h.tries
+                            < if h.trusted {
+                                HINT_TRIES
+                            } else {
+                                HINT_TRIES_UNTRUSTED
+                            }
+                    });
                 }
             }
         }
@@ -1328,6 +1330,57 @@ impl RelayBook {
 }
 
 impl BookState {
+    /// Registra l'esito delle prove dirette. `outage`: la linea è giù da un pezzo, i
+    /// fallimenti non allungano le attese.
+    fn apply_checks(&mut self, results: Vec<Probed>, t: u64, outage: bool) {
+        for r in results {
+            if r.ok {
+                self.target_fail.remove(&r.url);
+            } else if !outage {
+                let e = self
+                    .target_fail
+                    .entry(r.url.clone())
+                    .or_insert((Instant::now(), 0));
+                e.0 = Instant::now();
+                e.1 = (e.1 + 1).min(8);
+            }
+            if let Some(k) = self.known.get_mut(&r.key) {
+                // L'indirizzo può essere cambiato mentre la prova era in corso.
+                if k.url == r.url {
+                    let before = k.check.map_or(0, |c| c.fails);
+                    k.check = Some(if r.ok {
+                        Check::new(true, 0, true)
+                    } else if outage {
+                        Check {
+                            ok: false,
+                            fails: (before + 1).min(2),
+                            next: Instant::now(),
+                        }
+                    } else {
+                        Check::new(false, before + 1, k.last_ok > 0)
+                    });
+                    if r.ok {
+                        k.last_ok = t;
+                        if k.first_seen == 0 {
+                            k.first_seen = t;
+                            self.dirty = true;
+                        }
+                        if r.card.is_some() {
+                            k.card_at = Some(Instant::now());
+                            k.card_tag = r.tag;
+                        }
+                    }
+                }
+            }
+            for a in r.card.unwrap_or_default() {
+                // Dal relay si accettano solo i suoi annunci.
+                if a.node == r.key.0 {
+                    self.absorb(a, t, true);
+                }
+            }
+        }
+    }
+
     /// Ricava la lista di lavoro del turno dai due gruppi.
     fn set_epoch(&mut self, epoch: u64) {
         let (working, waiting) = assemble(&self.pool_seniors, &self.pool_juniors, epoch);
@@ -1380,10 +1433,12 @@ impl BookState {
                     // zero. L'anzianità è di un'identità *in una rete*: altrimenti si
                     // potrebbero far maturare mille identità su un indirizzo solo e
                     // spargerle poi, già anziane, su mille reti in un giorno.
-                    if wide_of(&k.url) != wide_of(&url) {
+                    let net = wide_of(&url).unwrap_or_default();
+                    if k.net != net {
                         k.first_seen = 0;
                         k.caught_up = false;
                         k.vouched = None;
+                        k.net = net;
                     }
                     k.url = url;
                     k.check = None;
@@ -1399,12 +1454,17 @@ impl BookState {
                 k.announce = Some(a);
             }
             None => {
-                if self.known.len() >= MAX_KNOWN {
-                    // Rubrica piena: esce la voce mai verificata più vecchia, se c'è.
+                let net = wide_of(&url).unwrap_or_default();
+                // Rete o rubrica piena: esce la voce mai verificata più vecchia (della
+                // stessa rete, o di tutte), se c'è; altrimenti l'annuncio nuovo si scarta.
+                // Le voci verificate non escono mai per far posto ad altre.
+                let net_full = !simulation()
+                    && self.known.values().filter(|k| k.net == net).count() >= KNOWN_PER_WIDE;
+                if net_full || self.known.len() >= MAX_KNOWN {
                     let victim = self
                         .known
                         .iter()
-                        .filter(|(_, k)| k.last_ok == 0)
+                        .filter(|(_, k)| k.last_ok == 0 && (!net_full || k.net == net))
                         .min_by_key(|(_, k)| k.heard)
                         .map(|(key, _)| *key);
                     match victim {
@@ -1418,6 +1478,7 @@ impl BookState {
                     key,
                     Known {
                         node: a.node,
+                        net,
                         url,
                         created: a.created,
                         first_seen: 0,
@@ -1504,6 +1565,75 @@ impl BookState {
 /// Rete larga dell'indirizzo di un URL di relay.
 fn wide_of(url: &str) -> Option<String> {
     relay_socket(url).ok().map(|a| wide_prefix(a.ip()))
+}
+
+/// Una prova diretta da fare.
+struct Due {
+    /// Il relay ha già risposto almeno una volta in passato.
+    proven: bool,
+    key: (Bytes32, bool),
+    url: String,
+    /// Richiedere comunque l'annuncio firmato.
+    want_card: bool,
+    /// Impronta dell'annuncio letto l'ultima volta.
+    tag: Option<String>,
+}
+
+/// L'esito di una prova diretta.
+struct Probed {
+    key: (Bytes32, bool),
+    url: String,
+    ok: bool,
+    card: Option<Vec<RelayAnnounce>>,
+    tag: Option<String>,
+}
+
+/// Esegue le prove, poche alla volta. Con `budget` ogni prova ha un tempo massimo e allo
+/// scadere del tempo totale quelle non finite si abbandonano (restano da fare al prossimo
+/// giro): si usa per i relay mai verificati.
+async fn run_probes(due: Vec<Due>, budget: Option<Duration>) -> Vec<Probed> {
+    let slots = Arc::new(tokio::sync::Semaphore::new(PARALLEL_CHECKS));
+    let mut checks = tokio::task::JoinSet::new();
+    let limited = budget.is_some();
+    for d in due {
+        let slots = slots.clone();
+        checks.spawn(async move {
+            let _p = slots.acquire().await;
+            let probing = probe(&d.url, &d.key.0, d.want_card, d.tag);
+            let (ok, card, tag) = if limited {
+                tokio::time::timeout(UNPROVEN_PROBE_TIMEOUT, probing)
+                    .await
+                    .unwrap_or((false, None, None))
+            } else {
+                probing.await
+            };
+            Probed {
+                key: d.key,
+                url: d.url,
+                ok,
+                card,
+                tag,
+            }
+        });
+    }
+    let deadline = budget.map(|b| tokio::time::Instant::now() + b);
+    let mut results = Vec::new();
+    loop {
+        let next = match deadline {
+            Some(d) => match tokio::time::timeout_at(d, checks.join_next()).await {
+                Ok(n) => n,
+                Err(_) => break,
+            },
+            None => checks.join_next().await,
+        };
+        match next {
+            Some(Ok(r)) => results.push(r),
+            Some(Err(_)) => {}
+            None => break,
+        }
+    }
+    checks.abort_all();
+    results
 }
 
 /// Attesa per un indirizzo che non ha mai risposto: 10 minuti, poi 20, 40... fino a 12 ore.
@@ -1698,24 +1828,46 @@ pub(crate) fn pools(mut cands: Vec<Cand>, simulation: bool) -> (Vec<String>, Vec
         .partition(|u| senior_urls.contains(u))
 }
 
-/// Lista di lavoro del turno `epoch`: tutti gli anziani e, dei nuovi, al massimo un terzo
-/// della lista (a rotazione, nello stesso ordine per tutti i nodi); poi il tetto di 64
-/// relay del turno. Con pochi anziani la rete è appena nata e si usano tutti. Restituisce
-/// anche quanti relay nuovi restano fuori dalla quota.
+/// Lista di lavoro del turno `epoch`: gli anziani e, dei nuovi, al massimo un terzo della
+/// lista (a rotazione, nello stesso ordine per tutti i nodi). Con pochi anziani la rete è
+/// appena nata e si usano tutti. Restituisce anche quanti relay nuovi restano fuori.
+///
+/// Quando anziani e nuovi insieme superano i 64 relay del turno, i posti si dividono tra i
+/// due gruppi in proporzione (ai nuovi mai più di un terzo) e ogni gruppo sceglie i suoi per
+/// ordine di turno. Scegliere i 64 da un mucchio unico avrebbe due difetti: i relay nuovi
+/// potrebbero prendersi tutta la lista quando capitano in testa all'ordine, e due nodi che
+/// conoscono relay nuovi diversi sceglierebbero anziani diversi, fino a non avere più
+/// abbastanza relay in comune per trattare. Così gli anziani scelti dipendono solo dagli
+/// anziani che un nodo conosce.
 pub(crate) fn assemble(seniors: &[String], juniors: &[String], epoch: u64) -> (Vec<String>, usize) {
-    let mut juniors = juniors.to_vec();
-    let mut waiting = 0;
-    if seniors.len() >= YOUNG_NETWORK {
-        let quota = JUNIOR_MIN.max(seniors.len().div_ceil(2));
-        if juniors.len() > quota {
-            juniors.sort_by_cached_key(|u| epoch_rank(u, epoch));
-            waiting = juniors.len() - quota;
-            juniors.truncate(quota);
+    let lowest = |v: &[String], n: usize| -> Vec<String> {
+        let mut v = v.to_vec();
+        if v.len() > n {
+            v.sort_by_cached_key(|u| epoch_rank(u, epoch));
+            v.truncate(n);
         }
+        v
+    };
+    if seniors.len() < YOUNG_NETWORK {
+        let mut all = seniors.to_vec();
+        all.extend_from_slice(juniors);
+        return (normalize_relays_at(&all, epoch), 0);
     }
-    let mut working = seniors.to_vec();
-    working.extend(juniors);
-    (normalize_relays_at(&working, epoch), waiting)
+    let quota = JUNIOR_MIN.max(seniors.len().div_ceil(2)).min(juniors.len());
+    let (s, j) = if seniors.len() + quota <= MAX_RELAYS {
+        (seniors.len(), quota)
+    } else {
+        let total = seniors.len() + quota;
+        let j = ((MAX_RELAYS * quota + total / 2) / total)
+            .min(MAX_RELAYS / 3)
+            .min(quota);
+        let s = seniors.len().min(MAX_RELAYS - j);
+        // Anziani che non bastano a riempire la loro parte: il resto torna ai nuovi.
+        (s, quota.min(MAX_RELAYS - s))
+    };
+    let mut working = lowest(seniors, s);
+    working.extend(lowest(juniors, j));
+    (normalize_relays_at(&working, epoch), juniors.len() - j)
 }
 
 /// Dai relay verificati alla lista di lavoro (le due funzioni qui sopra, insieme).
@@ -1784,6 +1936,77 @@ mod tests {
         assert!(common.len() >= 30);
         assert!(latens::directory::acceptable(&s.working, &common));
         assert!(latens::directory::acceptable(&p.working, &common));
+    }
+
+    #[test]
+    fn con_piu_di_64_relay_i_nuovi_restano_un_terzo_e_le_liste_compatibili() {
+        // Cento anziani e un'ondata di cinquecento relay nuovi.
+        let seniors: Vec<Cand> = (0..100).map(|i| cand(i, 10)).collect();
+        let senior_urls: HashSet<String> = seniors.iter().map(|c| c.url.clone()).collect();
+        let with = |juniors: std::ops::Range<usize>| {
+            let mut c: Vec<Cand> = (0..100).map(|i| cand(i, 10)).collect();
+            c.extend(juniors.map(|i| cand(i, 0)));
+            c
+        };
+        let count = |list: &[String]| list.iter().filter(|u| senior_urls.contains(*u)).count();
+        for epoch in 0..40 {
+            let a = select(with(100..600), epoch, false);
+            assert_eq!(a.working.len(), MAX_RELAYS);
+            // Qualunque sia l'ordine del turno, ai nuovi va al massimo un terzo dei posti:
+            // nessuno di loro prende la lista capitando (o mettendosi) in testa all'ordine.
+            assert_eq!(count(&a.working), MAX_RELAYS - MAX_RELAYS / 3, "turno {epoch}");
+            // Un nodo che conosce altri relay nuovi (nessuno in comune) sceglie gli stessi
+            // anziani: le due liste si coprono per due terzi e la trattativa si fa.
+            let b = select(with(600..1100), epoch, false);
+            let common = latens::directory::intersect(&a.working, &b.working);
+            assert_eq!(common.len(), MAX_RELAYS - MAX_RELAYS / 3);
+            assert!(latens::directory::acceptable(&a.working, &common));
+            assert!(latens::directory::acceptable(&b.working, &common));
+            // E così un nodo che i relay nuovi non li ha ancora visti affatto.
+            let c = select(with(0..0), epoch, false);
+            let common = latens::directory::intersect(&a.working, &c.working);
+            assert!(latens::directory::acceptable(&a.working, &common));
+            assert!(latens::directory::acceptable(&c.working, &common));
+        }
+        // Pochi relay nuovi rispetto agli anziani: posti in proporzione, non un terzo.
+        let few = select(with(100..110), 3, false);
+        assert_eq!(count(&few.working), MAX_RELAYS - 6);
+        assert_eq!(few.waiting, 4);
+    }
+
+    #[test]
+    fn rubriche_quasi_uguali_danno_liste_compatibili() {
+        // Trecento anziani; ogni nodo ne conosce una parte a caso (relay che a lui in quel
+        // momento non rispondono, o che non ha ancora scoperto). Finché le rubriche
+        // coincidono per nove decimi le liste restano compatibili; è il motivo per cui la
+        // scoperta somma più fonti invece di fidarsi di una.
+        let all: Vec<Cand> = (0..300).map(|i| cand(i, 10)).collect();
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rand = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut subset = |keep_pct: u64| -> Vec<Cand> {
+            all.iter()
+                .filter(|_| rand() % 100 < keep_pct)
+                .map(|c| Cand {
+                    url: c.url.clone(),
+                    ..*c
+                })
+                .collect()
+        };
+        let mut worst = usize::MAX;
+        for round in 0..200 {
+            let a = select(subset(90), round % 7, false).working;
+            let b = select(subset(90), round % 7, false).working;
+            let common = latens::directory::intersect(&a, &b);
+            worst = worst.min(common.len());
+            assert!(latens::directory::acceptable(&a, &common), "{}", common.len());
+            assert!(latens::directory::acceptable(&b, &common), "{}", common.len());
+        }
+        assert!(worst >= MAX_RELAYS * 2 / 3, "copertura minima {worst} su {MAX_RELAYS}");
     }
 
     #[test]
@@ -1898,6 +2121,7 @@ mod tests {
             (id(node), false),
             Known {
                 node: id(node),
+                net: wide_of(url).unwrap_or_default(),
                 url: url.into(),
                 announce: None,
                 created: 100,
@@ -1931,18 +2155,26 @@ mod tests {
             st.known.get_mut(&(id(4), false)).unwrap().check = Some(Check::new(false, 1, true));
         }
         book.rebuild(t, false);
-        let peers = book.peer_entries();
+        let peers = book.peer_entries(true);
         assert_eq!(
             peers.iter().map(|p| p.node[0]).collect::<Vec<_>>(),
             vec![2, 1, 3]
         );
         assert_eq!((book.verified_len(), book.remembered_len()), (3, 4));
-        // Di ciascuno: se è anziano, e solo la settimana in cui è stato visto la prima volta.
+        // Un relay di avvio dice di ciascuno se è anziano, e solo la settimana in cui l'ha
+        // visto la prima volta.
         assert_eq!(
             peers.iter().map(|p| p.senior).collect::<Vec<_>>(),
             vec![true, true, false]
         );
         assert_eq!(peers[0].week as u64, (t - 60 * DAY) / WEEK);
+        // Gli altri relay danno solo identità e indirizzi, nello stesso ordine.
+        let plain = book.peer_entries(false);
+        assert_eq!(
+            plain.iter().map(|p| p.node[0]).collect::<Vec<_>>(),
+            vec![2, 1, 3]
+        );
+        assert!(plain.iter().all(|p| !p.senior && p.week == 0));
         assert_eq!(book.current().len(), 3);
     }
 
@@ -2122,7 +2354,7 @@ mod tests {
         // lavoro del turno, quindi chi conosce solo quell'elenco arriva alla stessa lista.
         let t = now();
         let seed_book = big_book(600, t);
-        let list = seed_book.peer_entries();
+        let list = seed_book.peer_entries(true);
         assert_eq!(list.len(), MAX_PEERS);
         let working = seed_book.current();
         for p in list.iter().take(working.len()) {
@@ -2273,6 +2505,52 @@ mod tests {
         assert_eq!(k.url, "http://50.61.1.1:3340");
         assert_eq!((k.first_seen, k.vouched), (0, None));
         assert_eq!(st.known.len(), 1);
+    }
+
+    #[test]
+    fn un_indirizzo_solo_non_riempie_la_rubrica() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = now();
+        let signed = |id: &crate::relays::PowIdentity, url: &str| {
+            let mut a = RelayAnnounce {
+                version: latens::directory::DIRECTORY_VERSION,
+                url: url.into(),
+                limit_mbit: 0,
+                probe_route: vec![],
+                issuer_keys: vec![],
+                created: t,
+                node: id.public(),
+                id_pow: id.pow,
+                signature: vec![],
+            };
+            a.signature = id.sign(&a.signing_bytes());
+            a
+        };
+        let newcomer = crate::relays::PowIdentity::load_or_create(dir.path(), "relay").unwrap();
+        // Una rete larga già piena di voci verificate: l'annuncio di un'identità nuova in
+        // quella rete non entra, in un'altra rete sì.
+        let mut st = BookState::default();
+        for i in 0..KNOWN_PER_WIDE as u16 {
+            known(&mut st, i, &format!("http://50.60.{i}.1:{}", 2000 + i), t - 60, None);
+        }
+        st.absorb(signed(&newcomer, "http://50.60.99.1:3340"), t, false);
+        assert_eq!(st.known.len(), KNOWN_PER_WIDE);
+        st.absorb(signed(&newcomer, "http://50.61.99.1:3340"), t, false);
+        assert_eq!(st.known.len(), KNOWN_PER_WIDE + 1);
+        // Rete piena di voci mai verificate (annunci di chiunque): esce la più vecchia e
+        // l'annuncio nuovo entra.
+        let mut st = BookState::default();
+        for i in 0..KNOWN_PER_WIDE as u16 {
+            known(&mut st, i, &format!("http://50.60.{i}.1:3340"), 0, None);
+            let k = st.known.get_mut(&(id(i), false)).unwrap();
+            k.last_ok = 0;
+            k.heard = t - 1000 + i as u64;
+            k.check = None;
+        }
+        st.absorb(signed(&newcomer, "http://50.60.99.1:3340"), t, false);
+        assert_eq!(st.known.len(), KNOWN_PER_WIDE);
+        assert!(st.known.contains_key(&(newcomer.public(), false)));
+        assert!(!st.known.contains_key(&(id(0), false)));
     }
 
     #[test]

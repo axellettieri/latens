@@ -9,6 +9,8 @@
 # --misto F: rete mista, la frazione F dei nodi app gira la release --vecchia (predefinita
 #   v0.2.3, scaricata da GitHub); nei riassunti hanno il ruolo "<ruolo>-vecchio".
 # --churn: i nodi si spengono e si riaccendono come nel modello.
+# --solo-analisi: rifà solo i riassunti (passi 4-7) sui risultati dell'ultima prova;
+#   --passi 6,7 ne stampa solo alcuni; --commit dice quale testbed.py usare.
 # --semi N: relay di avvio (i primi N nodi app, sempre accesi; predefinito 3, 0 = nessuno).
 # Anzianità dei relay: 30 minuti invece di 3 giorni (LATENS_RELAY_PROBATION_SECS), altrimenti
 # in una prova di poche ore nessun relay diventerebbe anziano.
@@ -31,6 +33,7 @@ MISTO=
 VECCHIA=v0.2.3
 EXTRA=
 SOLO_ANALISI=
+PASSI=
 COMMIT=fase-12
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -45,12 +48,14 @@ while [ $# -gt 0 ]; do
     --semi) EXTRA="$EXTRA --relay-seeds $2"; shift ;;
     --solo-analisi) SOLO_ANALISI=1 ;;  # rifà solo i passi 4-6 sui risultati dell'ultima prova
     --commit) COMMIT=$2; shift ;;      # con --solo-analisi: versione di testbed.py per i riassunti
+    --passi) PASSI=$2; shift ;;        # passi da stampare (4,5,6,7); predefinito tutti
   esac
   shift
 done
 export LATENS_RELAY_PROBATION_SECS=${LATENS_RELAY_PROBATION_SECS:-1800}
 cd "$TB" || exit 1
 come_utente() { sudo -u "$U" -H bash -c "$1"; }
+passo() { [ -z "$PASSI" ] && return 0; case ",$PASSI," in *",$1,"*) return 0 ;; *) return 1 ;; esac; }
 
 if [ -n "$SOLO_ANALISI" ]; then
   # Riassunti ricalcolati con il testbed.py indicato (correzioni del conto dei MB/giorno).
@@ -101,6 +106,7 @@ fi
 tail -3 "$OUT.log"
 
 fi
+if passo 4; then
 echo "=== 4. confronto ==="
 python3 - "$OUT" <<'PY'
 import csv, glob, json, os, statistics as st, sys
@@ -151,6 +157,8 @@ for d in sorted(glob.glob(os.path.join(root, "*_[0-9]*")) + glob.glob(os.path.jo
                   f"copertura mediana {rl['copertura_mediana_pct']}%, minima {rl['copertura_min_pct']}% "
                   f"({rl['nodi_accesi_da_poco']} nodi accesi da meno di 15 minuti non contati)")
 PY
+fi
+if passo 5; then
 echo "=== 5. memoria per ruolo e contenuto di Veilid ==="
 for d in $(find "$OUT" -mindepth 1 -maxdepth 2 -type d -name '*_[0-9]*' | sort); do
   echo "######## ${d#$OUT/} ########"
@@ -164,6 +172,8 @@ for d in $(find "$OUT" -mindepth 1 -maxdepth 2 -type d -name '*_[0-9]*' | sort);
     grep -a 'veilid stats.*remote |' "$f" | tail -1 | cut -c1-300
   done
 done
+fi
+if passo 6; then
 echo "=== 6. operazioni chieste da Latens a Veilid (al minuto per nodo, mediana e massimo) ==="
 for d in $(find "$OUT" -mindepth 1 -maxdepth 2 -type d -name '*_[0-9]*' | sort); do
   echo "######## ${d#$OUT/} ########"
@@ -220,6 +230,8 @@ for g, rates in sorted(groups.items()):
             print(f"{k:>26} {st.median(n):>10.1f} {st.mean(n):>11.1f} {max(n):>10.1f} {st.median(kb):>11.1f}   max: nodo{top:04d}")
 PY
 done
+fi
+if passo 7; then
 echo "=== 7. statistiche interne di Veilid (al minuto per nodo, per ruolo: le 30 voci maggiori) ==="
 for d in $(find "$OUT" -mindepth 1 -maxdepth 2 -type d -name '*_[0-9]*' | sort); do
   echo "######## ${d#$OUT/} ########"
@@ -236,7 +248,12 @@ def flat(v, pre=""):
             yield from flat(x, f"{pre}.{k}" if pre else k)
     elif isinstance(v, list):
         for i, x in enumerate(v):
-            yield from flat(x, f"{pre}[{i}]")
+            # Le voci degli elenchi hanno un nome (tipo di RPC, operazione...): si usa quello,
+            # perché la posizione cambia da nodo a nodo.
+            label = i
+            if isinstance(x, dict):
+                label = next((val for val in x.values() if isinstance(val, str)), i)
+            yield from flat(x, f"{pre}[{label}]")
     elif isinstance(v, (int, float)) and not isinstance(v, bool):
         yield pre, float(v)
 groups = {}
@@ -277,6 +294,7 @@ for g, rates in sorted(groups.items()):
         print(f"  {st.median(v):>12.1f} {max(v):>12.1f}  {k}")
 PY
 done
+fi
 tar czf "$TB/scala.tgz" -C "$TB" scala scala.log 2>/dev/null
 chown "$U" "$TB/scala.tgz"
 echo "log completi: $TB/scala.tgz"

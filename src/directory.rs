@@ -206,8 +206,8 @@ pub const RELAY_EPOCH_SECS: u64 = 6 * 3600;
 
 /// Lista canonica: URL canonici, ordinati, senza duplicati, al massimo [`MAX_RELAYS`].
 /// Con più relay di così, tutti i nodi tengono lo stesso sottoinsieme del turno corrente
-/// (ordine per hash di turno e URL): le liste restano compatibili tra fornitore e
-/// richiedente, e il carico ruota su tutti i relay invece di cadere sempre sui primi.
+/// (vedi [`epoch_rank`]): le liste restano compatibili tra fornitore e richiedente, e il
+/// carico ruota su tutti i relay invece di cadere sempre sui primi.
 pub fn normalize_relays(list: &[String]) -> Vec<String> {
     normalize_relays_at(list, current_epoch())
 }
@@ -237,12 +237,46 @@ pub fn current_epoch() -> u64 {
         / RELAY_EPOCH_SECS
 }
 
+/// Rete larga di un indirizzo: /16 per IPv4, /32 per IPv6. È l'unità con cui si contano i
+/// relay di uno stesso gestore (tetti per rete, anzianità, ordine del turno).
+pub fn wide_network(ip: std::net::IpAddr) -> String {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            format!("{}.{}.0.0/16", o[0], o[1])
+        }
+        std::net::IpAddr::V6(v6) => {
+            let s = v6.segments();
+            format!("{:x}:{:x}::/32", s[0], s[1])
+        }
+    }
+}
+
 /// Posto di un relay nell'ordine del turno: uguale per tutti i nodi, diverso a ogni turno.
-pub fn epoch_rank(url: &str, epoch: u64) -> [u8; 32] {
-    let mut h = blake3::Hasher::new_derive_key("latens v1 relay epoch");
-    h.update(&epoch.to_le_bytes());
-    h.update(url.as_bytes());
-    *h.finalize().as_bytes()
+///
+/// Conta prima la **rete** del relay (/16, o /32 per IPv6) e solo dopo l'URL. Se contasse
+/// l'URL, a un relay basterebbe cambiare porta a ogni turno, provando finché l'hash viene
+/// basso, per trovarsi sempre tra i 64 scelti e tra i relay nuovi ammessi; la rete in cui si
+/// trova non la sceglie con la stessa facilità (e cambiarla azzera la sua anzianità). I
+/// relay di una stessa rete hanno quindi lo stesso posto e si distinguono solo tra loro.
+pub fn epoch_rank(url: &str, epoch: u64) -> ([u8; 32], [u8; 32]) {
+    let hash = |what: &[u8], part: &str| {
+        let mut h = blake3::Hasher::new_derive_key("latens v2 relay epoch");
+        h.update(&epoch.to_le_bytes());
+        h.update(what);
+        h.update(part.as_bytes());
+        *h.finalize().as_bytes()
+    };
+    let url = canonical(url);
+    let net = url
+        .strip_prefix("http://")
+        .and_then(|r| r.parse::<std::net::SocketAddr>().ok())
+        .map(|a| wide_network(a.ip()));
+    // Un URL che non è `http://IP:porta` (non dovrebbe arrivare fin qui) fa rete a sé.
+    (
+        hash(b"net", net.as_deref().unwrap_or(&url)),
+        hash(b"url", &url),
+    )
 }
 
 /// Relay in comune tra la propria lista e quella dell'altro, in forma canonica.
@@ -294,6 +328,42 @@ mod tests {
 
     fn l(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn ordine_del_turno_per_rete() {
+        // Stessa rete /16: stesso posto nel turno, qualunque indirizzo e porta.
+        let a = epoch_rank("http://50.60.1.1:3340", 9);
+        let b = epoch_rank("http://50.60.200.7:40001/", 9);
+        assert_eq!(a.0, b.0);
+        assert_ne!(a.1, b.1);
+        assert_ne!(a.0, epoch_rank("http://50.61.1.1:3340", 9).0);
+        // A ogni turno l'ordine cambia.
+        assert_ne!(a.0, epoch_rank("http://50.60.1.1:3340", 10).0);
+        // IPv6: conta la /32.
+        assert_eq!(
+            epoch_rank("http://[2a02:2479:6f:d00::1]:3340", 9).0,
+            epoch_rank("http://[2a02:2479:ffff::9]:1234", 9).0
+        );
+        // Cento reti da quattro relay: i 64 del turno sono sedici reti intere, e cambiare
+        // porta a un relay escluso non lo fa entrare.
+        let all: Vec<String> = (0..100)
+            .flat_map(|n| (0..4).map(move |i| format!("http://60.{n}.{i}.1:3340")))
+            .collect();
+        let chosen = normalize_relays_at(&all, 9);
+        assert_eq!(chosen.len(), MAX_RELAYS);
+        let nets: std::collections::HashSet<&str> = chosen
+            .iter()
+            .map(|u| u.split('.').nth(1).unwrap())
+            .collect();
+        assert_eq!(nets.len(), 16);
+        let out = all.iter().find(|u| !chosen.contains(u)).unwrap();
+        for port in 1024..1124 {
+            let moved = out.replace(":3340", &format!(":{port}"));
+            let mut with = all.clone();
+            with.push(moved.clone());
+            assert!(!normalize_relays_at(&with, 9).contains(&moved));
+        }
     }
 
     #[test]

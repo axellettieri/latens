@@ -167,6 +167,7 @@
  "cli.relays.indirizzo_non_pubblico": "adresse non publique",
  "cli.relays.lettura_della_directory_dei_relay": "échec de la lecture de l'annuaire des relais : {0}",
  "cli.relays.nessuna_risposta_entro_s": "aucune réponse en 5 s",
+ "cli.relays.no_seeds": "Aucun relais de départ configuré : un nouveau nœud ne découvre les relais que par l'index partagé, que n'importe qui peut écraser. Sur un réseau privé, indiquez-en au moins un dans relay_seeds (config.json).",
  "cli.relays.probe_negative": "injoignable depuis là",
  "cli.relays.recent_issue": " (émission récente pour le même réseau, ou période différente)",
  "cli.relays.ricevuti_gettoni_di_contributo_da": "reçu {0} jetons de contribution de {1}",
