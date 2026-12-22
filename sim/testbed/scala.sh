@@ -11,6 +11,8 @@
 # --churn: i nodi si spengono e si riaccendono come nel modello.
 # --solo-analisi: rifà solo i riassunti (passi 4-7) sui risultati dell'ultima prova;
 #   --passi 6,7 ne stampa solo alcuni; --commit dice quale testbed.py usare.
+# --rivedi: prima di cominciare ristampa il passo 7 della prova precedente (i suoi risultati
+#   vengono cancellati dalla prova nuova).
 # --semi N: relay di avvio (i primi N nodi app, sempre accesi; predefinito 3, 0 = nessuno).
 # Anzianità dei relay: 30 minuti invece di 3 giorni (LATENS_RELAY_PROBATION_SECS), altrimenti
 # in una prova di poche ore nessun relay diventerebbe anziano.
@@ -33,6 +35,7 @@ MISTO=
 VECCHIA=v0.2.3
 EXTRA=
 SOLO_ANALISI=
+RIVEDI=
 PASSI=
 COMMIT=fase-12
 while [ $# -gt 0 ]; do
@@ -49,6 +52,7 @@ while [ $# -gt 0 ]; do
     --solo-analisi) SOLO_ANALISI=1 ;;  # rifà solo i passi 4-6 sui risultati dell'ultima prova
     --commit) COMMIT=$2; shift ;;      # con --solo-analisi: versione di testbed.py per i riassunti
     --passi) PASSI=$2; shift ;;        # passi da stampare (4,5,6,7); predefinito tutti
+    --rivedi) RIVEDI=1 ;;              # prima di cominciare ristampa il passo 7 della prova precedente
   esac
   shift
 done
@@ -56,6 +60,72 @@ export LATENS_RELAY_PROBATION_SECS=${LATENS_RELAY_PROBATION_SECS:-1800}
 cd "$TB" || exit 1
 come_utente() { sudo -u "$U" -H bash -c "$1"; }
 passo() { [ -z "$PASSI" ] && return 0; case ",$PASSI," in *",$1,"*) return 0 ;; *) return 1 ;; esac; }
+# Statistiche interne di Veilid (passo 7) per ogni prova trovata in "$OUT".
+statistiche_veilid() {
+for d in $(find "$OUT" -mindepth 1 -maxdepth 2 -type d -name '*_[0-9]*' | sort); do
+  echo "######## ${d#$OUT/} ########"
+  python3 - "$d" <<'PY'
+import csv, glob, json, os, re, statistics as st, sys
+d = sys.argv[1]
+roles = {}
+tp = os.path.join(d, "traffico.csv")
+if os.path.exists(tp):
+    roles = {int(r["nodo"]): r["ruolo"] for r in csv.DictReader(open(tp))}
+def flat(v, pre=""):
+    if isinstance(v, dict):
+        for k, x in v.items():
+            yield from flat(x, f"{pre}.{k}" if pre else k)
+    elif isinstance(v, list):
+        for i, x in enumerate(v):
+            # Le voci degli elenchi hanno un nome (tipo di RPC, operazione...): si usa quello,
+            # perché la posizione cambia da nodo a nodo.
+            label = i
+            if isinstance(x, dict):
+                label = next((val for val in x.values() if isinstance(val, str)), i)
+            yield from flat(x, f"{pre}[{label}]")
+    elif isinstance(v, (int, float)) and not isinstance(v, bool):
+        yield pre, float(v)
+groups = {}
+for f in glob.glob(os.path.join(d, "nodo*", "nodo.log")):
+    i = int(re.search(r"nodo(\d+)", f).group(1))
+    segs, cur = [], []
+    for l in open(f, errors="replace"):
+        m = re.match(r"veilid rpc t=(\d+) (\{.*\})\s*$", l)
+        if not m:
+            continue
+        try:
+            # Contatori soltanto: le latenze non si sommano né si dividono per minuto.
+            vals = {k: x for k, x in flat(json.loads(m.group(2)))
+                    if "ts" not in k.split(".")[-1] and "latency" not in k}
+        except ValueError:
+            continue
+        t = int(m.group(1))
+        if cur and t < cur[-1][0]:
+            segs.append(cur); cur = []
+        cur.append((t, vals))
+    if cur:
+        segs.append(cur)
+    tot, mins = {}, 0.0
+    for sg in segs:
+        (t1, b) = sg[-1]
+        mins += t1 / 60
+        for k, x in b.items():
+            tot[k] = tot.get(k, 0.0) + x
+    if mins <= 0:
+        continue
+    g = groups.setdefault(roles.get(i, "bootstrap"), {})
+    for k, x in tot.items():
+        g.setdefault(k, []).append(x / mins)
+if not groups:
+    print("  (nessuna statistica: binario senza la voce stats di Veilid)")
+for g, rates in sorted(groups.items()):
+    print(f"--- {g} ({len(next(iter(rates.values())))} nodi) ---")
+    top = sorted(rates.items(), key=lambda kv: -st.median(kv[1]))[:30]
+    for k, v in top:
+        print(f"  {st.median(v):>12.1f} {max(v):>12.1f}  {k}")
+PY
+done
+}
 
 if [ -n "$SOLO_ANALISI" ]; then
   # Riassunti ricalcolati con il testbed.py indicato (correzioni del conto dei MB/giorno).
@@ -63,6 +133,10 @@ if [ -n "$SOLO_ANALISI" ]; then
     && for d in $(find "$OUT" -name traffico.csv -printf '%h\n'); do python3 testbed.py summary "$d" >/dev/null 2>&1; done
 fi
 if [ -z "$SOLO_ANALISI" ]; then
+if [ -n "$RIVEDI" ] && [ -d "$OUT" ]; then
+  echo "=== 0. statistiche interne di Veilid della prova precedente (per nome) ==="
+  statistiche_veilid
+fi
 echo "=== 1. compilazione di fase-12 ==="
 come_utente "git -C $SRC fetch -q origin fase-12 && git -C $SRC checkout -q -B fase-12 origin/fase-12"
 come_utente ". ~/.cargo/env; cd $SRC && cargo build --release -q -p latens-node --bin latens --features diagnostica 2>&1 | grep -E '^error'; test -x target/release/latens" \
@@ -233,67 +307,7 @@ done
 fi
 if passo 7; then
 echo "=== 7. statistiche interne di Veilid (al minuto per nodo, per ruolo: le 30 voci maggiori) ==="
-for d in $(find "$OUT" -mindepth 1 -maxdepth 2 -type d -name '*_[0-9]*' | sort); do
-  echo "######## ${d#$OUT/} ########"
-  python3 - "$d" <<'PY'
-import csv, glob, json, os, re, statistics as st, sys
-d = sys.argv[1]
-roles = {}
-tp = os.path.join(d, "traffico.csv")
-if os.path.exists(tp):
-    roles = {int(r["nodo"]): r["ruolo"] for r in csv.DictReader(open(tp))}
-def flat(v, pre=""):
-    if isinstance(v, dict):
-        for k, x in v.items():
-            yield from flat(x, f"{pre}.{k}" if pre else k)
-    elif isinstance(v, list):
-        for i, x in enumerate(v):
-            # Le voci degli elenchi hanno un nome (tipo di RPC, operazione...): si usa quello,
-            # perché la posizione cambia da nodo a nodo.
-            label = i
-            if isinstance(x, dict):
-                label = next((val for val in x.values() if isinstance(val, str)), i)
-            yield from flat(x, f"{pre}[{label}]")
-    elif isinstance(v, (int, float)) and not isinstance(v, bool):
-        yield pre, float(v)
-groups = {}
-for f in glob.glob(os.path.join(d, "nodo*", "nodo.log")):
-    i = int(re.search(r"nodo(\d+)", f).group(1))
-    segs, cur = [], []
-    for l in open(f, errors="replace"):
-        m = re.match(r"veilid rpc t=(\d+) (\{.*\})\s*$", l)
-        if not m:
-            continue
-        try:
-            vals = {k: x for k, x in flat(json.loads(m.group(2))) if "ts" not in k.split(".")[-1]}
-        except ValueError:
-            continue
-        t = int(m.group(1))
-        if cur and t < cur[-1][0]:
-            segs.append(cur); cur = []
-        cur.append((t, vals))
-    if cur:
-        segs.append(cur)
-    tot, mins = {}, 0.0
-    for sg in segs:
-        (t1, b) = sg[-1]
-        mins += t1 / 60
-        for k, x in b.items():
-            tot[k] = tot.get(k, 0.0) + x
-    if mins <= 0:
-        continue
-    g = groups.setdefault(roles.get(i, "bootstrap"), {})
-    for k, x in tot.items():
-        g.setdefault(k, []).append(x / mins)
-if not groups:
-    print("  (nessuna statistica: binario senza la voce stats di Veilid)")
-for g, rates in sorted(groups.items()):
-    print(f"--- {g} ({len(next(iter(rates.values())))} nodi) ---")
-    top = sorted(rates.items(), key=lambda kv: -st.median(kv[1]))[:30]
-    for k, v in top:
-        print(f"  {st.median(v):>12.1f} {max(v):>12.1f}  {k}")
-PY
-done
+statistiche_veilid
 fi
 tar czf "$TB/scala.tgz" -C "$TB" scala scala.log 2>/dev/null
 chown "$U" "$TB/scala.tgz"
