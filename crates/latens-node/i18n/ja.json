@@ -236,6 +236,7 @@
  "cli.upnp.direct_public_ip": "このコンピューターに直接パブリック IPv4 があります（サーバーまたは VPS）。ファイアウォールで TCP ポート {0} を開けばデータリレーになれます",
  "cli.upnp.ip_pubblico_ma_porta_non": "公開 IP ですがポート {0} は自動で開けませんでした: ルーターで {1} への TCP 転送を設定してください",
  "cli.upnp.ipv6_only": "公開 IPv4 がありません (CGNAT またはルーター未検出) が IPv6 はあります: ルーターの IPv6 ファイアウォールで受信を許可してください",
+ "cli.upnp.no_gateway": "ルーターが UPnP に応答しません: ダウンロードと共有は通常どおり使えますが、このノードはリレーになりません。ルーターの UPnP を有効にするか、TCP ポート {0} を開いて設定に公開 URL を入力してください",
  "cli.upnp.no_public_ip": "到達可能な公開 IP がありません (おそらく CGNAT): メッセージネットワークにのみ参加します",
  "cli.upnp.porta_aperta_automaticamente_sul_router": "ルーターでポート {0} を自動で開きました: データリレーとして動作できます",
  "cli.upnp.this_pc": "この PC",

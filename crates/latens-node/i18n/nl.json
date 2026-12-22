@@ -236,6 +236,7 @@
  "cli.upnp.direct_public_ip": "publiek IPv4 direct op deze computer (server of VPS): met TCP-poort {0} open in de firewall kun je als datarelay dienen",
  "cli.upnp.ip_pubblico_ma_porta_non": "openbaar IP maar poort {0} niet automatisch geopend: stel op de router TCP-doorsturing in naar {1}",
  "cli.upnp.ipv6_only": "geen openbaar IPv4 (CGNAT of router niet gevonden), maar IPv6 is beschikbaar: sta inkomend verkeer toe in de IPv6-firewall van de router",
+ "cli.upnp.no_gateway": "de router antwoordt niet op UPnP: downloaden en delen werken gewoon, maar dit knooppunt is geen relay. Zet UPnP aan op de router, of open TCP-poort {0} en vul de openbare URL in bij de instellingen",
  "cli.upnp.no_public_ip": "geen bereikbaar openbaar IP (waarschijnlijk CGNAT): je doet alleen mee aan het berichtennetwerk",
  "cli.upnp.porta_aperta_automaticamente_sul_router": "poort {0} automatisch geopend op de router: je kunt als datarelay dienen",
  "cli.upnp.this_pc": "deze pc",

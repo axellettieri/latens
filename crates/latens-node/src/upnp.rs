@@ -84,9 +84,22 @@ pub async fn check_and_map(port: u16) -> Reachability {
         ..Default::default()
     };
 
-    let mut opts = SearchOptions::default();
-    opts.timeout = Some(Duration::from_secs(4));
-    if let Ok(gw) = search_gateway(opts).await {
+    // La ricerca è un solo pacchetto UDP multicast: può perdersi, e con più schede di rete
+    // (VPN, macchine virtuali) Windows può mandarlo su quella sbagliata. Si prova dalla
+    // scheda che porta a Internet, poi da quella scelta dal sistema.
+    let mut found = None;
+    for bind in [r.local_ipv4, r.local_ipv4, None] {
+        let mut opts = SearchOptions::default();
+        opts.timeout = Some(Duration::from_secs(4));
+        if let Some(ip) = bind {
+            opts.bind_addr = SocketAddr::new(IpAddr::V4(ip), 0);
+        }
+        if let Ok(gw) = search_gateway(opts).await {
+            found = Some(gw);
+            break;
+        }
+    }
+    if let Some(gw) = found {
         r.gateway = Some(gw.addr.to_string());
         if let Ok(IpAddr::V4(ext)) = gw.get_external_ip().await {
             r.external_ipv4 = Some(ext);
@@ -129,6 +142,11 @@ pub async fn check_and_map(port: u16) -> Reachability {
             ),
         ),
         (false, _, Some(_)) => (Status::Giallo, crate::tr!("cli.upnp.ipv6_only")),
+        // Router muto: non si sa se l'IP è pubblico, e dire "CGNAT" sarebbe un'invenzione.
+        (false, _, None) if r.gateway.is_none() => (
+            Status::Giallo,
+            crate::tr!("cli.upnp.no_gateway", port),
+        ),
         (false, _, None) => (Status::Rosso, crate::tr!("cli.upnp.no_public_ip")),
     };
     r

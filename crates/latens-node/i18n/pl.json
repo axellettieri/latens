@@ -236,6 +236,7 @@
  "cli.upnp.direct_public_ip": "publiczny IPv4 bezpośrednio na tym komputerze (serwer lub VPS): z otwartym portem TCP {0} w zaporze możesz być przekaźnikiem danych",
  "cli.upnp.ip_pubblico_ma_porta_non": "publiczny IP, ale port {0} nie został otwarty automatycznie: skonfiguruj na routerze przekierowanie TCP do {1}",
  "cli.upnp.ipv6_only": "brak publicznego IPv4 (CGNAT lub nie znaleziono routera), ale dostępne jest IPv6: zezwól na ruch przychodzący w zaporze IPv6 routera",
+ "cli.upnp.no_gateway": "router nie odpowiada na UPnP: pobieranie i udostępnianie działają normalnie, ale ten węzeł nie jest przekaźnikiem. Włącz UPnP na routerze albo otwórz port TCP {0} i wpisz publiczny URL w ustawieniach",
  "cli.upnp.no_public_ip": "brak osiągalnego publicznego IP (prawdopodobnie CGNAT): uczestniczysz tylko w sieci wiadomości",
  "cli.upnp.porta_aperta_automaticamente_sul_router": "port {0} otwarty automatycznie na routerze: możesz działać jako przekaźnik danych",
  "cli.upnp.this_pc": "ten komputer",

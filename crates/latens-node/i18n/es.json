@@ -236,6 +236,7 @@
  "cli.upnp.direct_public_ip": "IPv4 pública directamente en este ordenador (servidor o VPS): con el puerto TCP {0} abierto en el cortafuegos puedes hacer de relay de datos",
  "cli.upnp.ip_pubblico_ma_porta_non": "IP pública pero el puerto {0} no se abrió automáticamente: configura el reenvío TCP en el router hacia {1}",
  "cli.upnp.ipv6_only": "sin IPv4 pública (CGNAT o router no encontrado), pero hay IPv6: permite el tráfico entrante en el cortafuegos IPv6 del router",
+ "cli.upnp.no_gateway": "el router no responde a UPnP: descargas y compartes con normalidad, pero este nodo no hace de relay. Activa UPnP en el router, o abre el puerto TCP {0} y escribe la URL pública en los ajustes",
  "cli.upnp.no_public_ip": "ninguna IP pública accesible (probablemente CGNAT): solo participas en la red de mensajes",
  "cli.upnp.porta_aperta_automaticamente_sul_router": "puerto {0} abierto automáticamente en el router: puedes hacer de relay de datos",
  "cli.upnp.this_pc": "este PC",
