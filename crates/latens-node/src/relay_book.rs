@@ -138,7 +138,11 @@ const ALARM_NEW_BOOK_SECS: u64 = 6 * 3600;
 /// Relay di avvio della rete di Latens, inclusi nell'app: `identità` o `identità@URL`
 /// (identità = chiave pubblica del relay in esadecimale). Sono la radice di fiducia di un
 /// nodo senza storia, come i nodi di bootstrap lo sono per entrare nella rete.
-pub const LATENS_RELAY_SEEDS: &[&str] = &[];
+pub const LATENS_RELAY_SEEDS: &[&str] = &[
+    "b709fc6c530c482b3f6a95683ab542c3d601561a8f86d5e4e5a3818eace9f70b@http://194.164.58.46:3340",
+    "8fe352f9f592ff2a5b461ecdff2c7dceaf7e9c685a6db4bc5bf15bc5be91fb1b@http://217.160.210.204:3340",
+    "af06396255ab3ab59b9ec4a2f9bbf1f0e914f839e071352e54fbbcdec8d4eaec@http://74.208.188.119:3340",
+];
 
 /// L'annuncio di un relay nell'indice condiviso, all'ultima lettura.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2117,6 +2121,25 @@ mod tests {
         assert!(parse_seed("abc").is_none());
         assert!(parse_seed(&format!("{id}@http://192.168.1.1:3340")).is_none());
         assert_eq!(effective_seeds(false, &[id.clone(), id]).len(), 1);
+    }
+
+    /// L'app non deve uscire senza relay di avvio validi, in reti diverse: senza, un nodo
+    /// nuovo dipende dal solo indice condiviso.
+    #[test]
+    fn relay_di_avvio_inclusi_validi() {
+        let seeds = effective_seeds(true, &[]);
+        assert_eq!(seeds.len(), LATENS_RELAY_SEEDS.len());
+        assert!(seeds.len() >= 3);
+        let nets: HashSet<String> = seeds
+            .iter()
+            .map(|s| wide_prefix(s.addr.expect("indirizzo").ip()))
+            .collect();
+        assert_eq!(nets.len(), seeds.len());
+        for s in &seeds {
+            assert!(ed25519_dalek::VerifyingKey::from_bytes(&s.node).is_ok_and(|k| !k.is_weak()));
+        }
+        // Le reti private non li ereditano.
+        assert!(effective_seeds(false, &[]).is_empty());
     }
 
     fn id(n: u16) -> Bytes32 {

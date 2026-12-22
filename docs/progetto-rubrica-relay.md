@@ -1,9 +1,9 @@
 # Rubrica dei relay: progetto della correzione di C1
 
 Stato: **realizzato su `fase-12`** (22/12/2026) e rivisto da un revisore indipendente, le cui
-correzioni sono già dentro. Prima di una release mancano: le
-identità dei relay di avvio nell'app (senza, per un nodo nuovo C1 resta aperto: vedi 4), la
-prova al banco e sui nodi veri. Riferimento: revisione di sicurezza, problema C1 («directory
+correzioni sono già dentro. Le
+identità dei relay di avvio (i tre server della rete) sono nell'app. Prima di una release
+mancano la prova al banco e quella sui nodi veri. Riferimento: revisione di sicurezza, problema C1 («directory
 dei relay scrivibile da chiunque e rubrica senza memoria»).
 
 Codice: `crates/latens-node/src/relay_book.rs` (rubrica), `relays.rs` (annunci e canali),
@@ -223,9 +223,8 @@ turno e la caduta della propria linea non sono allarmi.
 - Un nodo senza storia (nuovo, o tornato dopo più di una settimana) che **non ha o non
   raggiunge** nessun relay di avvio dipende dall'indice: se in quel momento l'indice è
   vandalizzato vede solo i relay dell'attaccante, e comunque non distingue i relay vecchi dai
-  nuovi. **Finché `LATENS_RELAY_SEEDS` è vuoto questo vale per ogni nodo nuovo della rete di
-  Latens: le identità dei relay di avvio nell'app sono una condizione per dire chiuso C1, non
-  un abbellimento.**
+  nuovi. Per la
+  rete di Latens sono in `LATENS_RELAY_SEEDS`, e una prova impedisce di lasciarlo vuoto.
 - Dopo 3 giorni di presenza i relay di un attaccante contano come gli altri: la rubrica
   ritarda e rende visibile la conquista per numero, non la impedisce.
 
@@ -308,5 +307,4 @@ Banco di prova (`sim/testbed`): ogni nodo in una rete /16 sua, i primi tre nodi 
 avvio sempre accesi, anzianità accorciata a 30 minuti; nei riassunti la dimensione delle liste
 di lavoro e la percentuale di coppie di nodi con liste compatibili.
 
-Da fare prima della release: prova al banco con 150 nodi e andirivieni; prova sui nodi veri;
-identità dei relay di avvio nell'app.
+Da fare prima della release: prova al banco con 150 nodi e andirivieni; prova sui nodi veri.
