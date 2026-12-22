@@ -1301,6 +1301,10 @@ impl VeilidControl {
         let all: Vec<u32> = (0..REQUEST_SLOTS as u32).collect();
         let mut next: Vec<u32> = all.clone();
         let mut last_full = tokio::time::Instant::now();
+        // Versione in rete già gestita per casella: una casella svuotata dal richiedente
+        // resta "più nuova" della copia locale per sempre (la lettura non dà valore), e senza
+        // questo la si rileggerebbe a ogni confronto.
+        let mut handled: HashMap<u32, u32> = HashMap::new();
         let mut given: Option<Vec<u8>> = None;
         loop {
             // Nessuno serve più file di questo gruppo: si smette di osservare.
@@ -1403,7 +1407,16 @@ impl VeilidControl {
                     next = match self.rc.inspect_dht_record(key.clone(), None, DHTReportScope::UpdateGet).await {
                         Ok(report) => {
                             let newer = report.newer_online_subkeys();
-                            (0..newer.len() as usize).filter_map(|i| newer.nth_subkey(i)).collect()
+                            let mut out = Vec::new();
+                            for (sk, nseq) in report.subkeys().iter().zip(report.network_seqs()) {
+                                let Some(n) = nseq.to_option() else { continue };
+                                if !newer.contains(sk) || handled.get(&sk).is_some_and(|h| *h >= n) {
+                                    continue;
+                                }
+                                handled.insert(sk, n);
+                                out.push(sk);
+                            }
+                            out
                         }
                         // Senza il confronto non si rilegge tutta la tabella (64 letture):
                         // si riprova al giro dopo.

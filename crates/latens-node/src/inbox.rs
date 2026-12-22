@@ -203,10 +203,36 @@ pub async fn lookup(control: &Control, inbox_public: &Bytes32) -> Option<Vec<u8>
 /// Manda una richiesta a una casella; `true` se il fornitore l'ha presa in carico.
 pub async fn send(control: &Control, route: &[u8], bucket: u8, sealed: Vec<u8>) -> bool {
     let msg = encode(&InboxMsg::Request { bucket, sealed });
-    let ok = match control.call(route, msg).await {
-        Ok(raw) => decode::<InboxReply>(&raw) == Some(InboxReply::Accepted),
-        Err(_) => false,
+    let (ok, name) = match control.call(route, msg).await {
+        Ok(raw) if decode::<InboxReply>(&raw) == Some(InboxReply::Accepted) => (true, "inbox_send_ok"),
+        Ok(_) => (false, "inbox_send_refused"),
+        Err(_) => {
+            mark_dead(route);
+            (false, "inbox_send_error")
+        }
     };
-    crate::control::count(if ok { "inbox_send_ok" } else { "inbox_send_fail" }, 0);
+    crate::control::count(name, 0);
     ok
+}
+
+/// Route di caselle che non hanno risposto (nodo spento o route scaduta), con l'ora: chi
+/// tiene route in memoria le rilegge dalla casella invece di riusarle.
+static DEAD: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<[u8; 32], u64>>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn mark_dead(route: &[u8]) {
+    let now = crate::app::now_secs();
+    let mut m = DEAD.lock().unwrap();
+    if m.len() > 4096 {
+        m.retain(|_, t| now.saturating_sub(*t) < 3600);
+    }
+    m.insert(*blake3::hash(route).as_bytes(), now);
+}
+
+/// Vero se la route non ha risposto dopo `since` (secondi Unix).
+pub fn dead_since(route: &[u8], since: u64) -> bool {
+    DEAD.lock()
+        .unwrap()
+        .get(blake3::hash(route).as_bytes())
+        .is_some_and(|t| *t >= since)
 }

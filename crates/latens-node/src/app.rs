@@ -1616,7 +1616,10 @@ impl App {
             let cache = self.inbox_routes.lock().unwrap();
             for b in &boxes {
                 match cache.get(b) {
-                    Some((r, t)) if now.saturating_sub(*t) < INBOX_ROUTE_CACHE_SECS => {
+                    Some((r, t))
+                        if now.saturating_sub(*t) < INBOX_ROUTE_CACHE_SECS
+                            && !crate::inbox::dead_since(r, *t) =>
+                    {
                         found.insert(*b, r.clone());
                     }
                     _ => {
