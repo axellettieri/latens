@@ -84,6 +84,7 @@ impl App {
             max_rounds: 1,
             max_size: Some(size),
             expected_size: Some(size),
+            admit: None,
             wallet: None,
             min_relays_to_spend: usize::MAX,
             hide_sizes: false,

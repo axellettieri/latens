@@ -457,6 +457,8 @@ struct Piece {
     hash: Hash,
     start: u64,
     end: u64,
+    /// Byte veri (l'ultimo pezzo di un file è più corto).
+    bytes: u64,
 }
 
 /// Pezzi da scaricare, condivisi tra le connessioni verso i vari fornitori. Per un file
@@ -469,6 +471,9 @@ struct Pieces {
     done: usize,
     /// Pezzi già presenti in locale alla partenza.
     resumed: usize,
+    /// Byte in tutto, e quelli già presenti in locale alla partenza.
+    bytes_total: u64,
+    bytes_have: u64,
 }
 
 impl Pieces {
@@ -480,6 +485,8 @@ impl Pieces {
             inflight: HashSet::new(),
             done: 0,
             resumed: 0,
+            bytes_total: 0,
+            bytes_have: 0,
         }
     }
     fn request(&self, p: usize) -> GetRequest {
@@ -515,7 +522,14 @@ impl Pieces {
             let start = (a / CHUNK).min(num_chunks);
             let end = b.min(size).div_ceil(CHUNK).clamp(start, num_chunks);
             if end > start {
-                self.specs.push(Piece { hash, start, end });
+                let bytes = (end * CHUNK).min(size) - start * CHUNK;
+                self.specs.push(Piece {
+                    hash,
+                    start,
+                    end,
+                    bytes,
+                });
+                self.bytes_total += bytes;
                 self.todo.push_back(self.specs.len() - 1);
                 self.total += 1;
             }
@@ -529,8 +543,15 @@ impl Pieces {
         while start < num_chunks {
             let end = (start + PIECE_CHUNKS).min(num_chunks);
             let idx = self.specs.len();
-            self.specs.push(Piece { hash, start, end });
+            let bytes = (end * CHUNK).min(size).saturating_sub(start * CHUNK);
+            self.specs.push(Piece {
+                hash,
+                start,
+                end,
+                bytes,
+            });
             self.total += 1;
+            self.bytes_total += bytes;
             let have = store
                 .remote()
                 .local_for_request(self.request(idx))
@@ -540,6 +561,7 @@ impl Pieces {
             if have {
                 self.done += 1;
                 self.resumed += 1;
+                self.bytes_have += bytes;
             } else {
                 self.todo.push_back(idx);
             }
@@ -629,9 +651,20 @@ async fn fetch_whole(store: &Store, conn: &Connection, hash: Hash) -> Result<()>
     Ok(())
 }
 
+/// Indice di una cartella al massimo: 16 MiB, cioè circa 500.000 file.
+pub const MAX_FOLDER_INDEX: u64 = 16 * 1024 * 1024;
+
 /// Coda per una cartella: dal primo fornitore collegato prende l'indice della collezione
 /// (elenco degli hash e nomi), poi la dimensione verificata di ogni file che manca.
 async fn prepare_collection(store: &Store, conn: &Connection, root: Hash) -> Result<Pieces> {
+    // L'indice va in memoria: se è enorme non è una cartella (o è fatta per riempirla).
+    let (index, _) = iroh_blobs::get::request::get_verified_size(conn, &root)
+        .await
+        .map_err(|e| anyhow!("{e}"))
+        .with_context(|| crate::tr!("cli.session.indice_della_cartella"))?;
+    if index > MAX_FOLDER_INDEX || index % 32 != 0 {
+        bail!(crate::tr!("cli.session.indice_non_valido", index));
+    }
     fetch_whole(store, conn, root)
         .await
         .with_context(|| crate::tr!("cli.session.indice_della_cartella"))?;
@@ -680,6 +713,12 @@ async fn prepare_collection(store: &Store, conn: &Connection, root: Hash) -> Res
                 pieces.total += 1;
                 pieces.done += 1;
                 pieces.resumed += 1;
+                if let Ok(iroh_blobs::api::blobs::BlobStatus::Complete { size }) =
+                    store.blobs().status(hash).await
+                {
+                    pieces.bytes_total += size;
+                    pieces.bytes_have += size;
+                }
             }
             Some(size) => pieces.add_blob(store, hash, size).await,
         }
@@ -696,9 +735,27 @@ async fn prepare_collection(store: &Store, conn: &Connection, root: Hash) -> Res
 pub struct Progress {
     pub pieces_done: AtomicUsize,
     pub pieces_total: AtomicUsize,
+    /// Byte ricevuti in questa sessione.
     pub bytes: AtomicU64,
+    /// Byte già presenti alla partenza, e in tutto.
+    pub bytes_have: AtomicU64,
+    pub bytes_total: AtomicU64,
     pub active_sources: AtomicUsize,
 }
+
+impl Progress {
+    /// La coda dei pezzi è pronta: si conosce la dimensione vera.
+    fn start(&self, p: &Pieces) {
+        self.pieces_total.store(p.total, Ordering::Relaxed);
+        self.pieces_done.store(p.done, Ordering::Relaxed);
+        self.bytes.store(0, Ordering::Relaxed);
+        self.bytes_have.store(p.bytes_have, Ordering::Relaxed);
+        self.bytes_total.store(p.bytes_total, Ordering::Relaxed);
+    }
+}
+
+/// Controllo sulla dimensione vera prima di scaricare: riceve i byte che mancano.
+pub type Admit = Arc<dyn Fn(u64) -> Result<()> + Send + Sync>;
 
 pub struct FetchOptions {
     /// Fornitori in parallelo al massimo.
@@ -716,10 +773,13 @@ pub struct FetchOptions {
     /// Dimensione massima accettata da un fornitore (`None`: [`MAX_OFFER_SIZE`]). La dimensione
     /// la dichiara il fornitore: senza tetto una cifra enorme bloccherebbe il download.
     pub max_size: Option<u64>,
-    /// Dimensione attesa (dal catalogo): le offerte con una dimensione diversa si scartano.
-    /// La coda dei pezzi si costruisce sulla prima offerta accettata, e senza questo
-    /// controllo chiunque risponda per primo con una cifra sbagliata bloccherebbe il download.
+    /// Dimensione attesa, se viene da una fonte sicura (una lista firmata) o serve a scegliere
+    /// i pezzi (campionamento). Quella del catalogo non basta: la dichiara chiunque. La coda
+    /// dei pezzi usa comunque la dimensione verificata sul contenuto.
     pub expected_size: Option<u64>,
+    /// Controllo sulla dimensione vera, appena si conosce (spazio libero): se fallisce il
+    /// download si ferma con quell'errore.
+    pub admit: Option<Admit>,
     /// Solo questi intervalli di byte `[inizio, fine)` di un file (campionamento): niente
     /// download intero. `None`: tutto.
     pub ranges: Option<Vec<(u64, u64)>>,
@@ -795,8 +855,9 @@ pub async fn fetch(
     let file_hash: Bytes32 = *hash.as_bytes();
     let keys = table_keys(&file_hash);
 
-    // La coda dei pezzi: per un file si prepara alla prima offerta (ne conosciamo la
-    // dimensione), per una cartella al primo collegamento (serve l'indice).
+    // La coda dei pezzi si prepara al primo collegamento riuscito: per un file serve la
+    // dimensione verificata (quella dell'offerta la scrive chi offre), per una cartella l'indice.
+    let refused: Arc<std::sync::OnceLock<String>> = Default::default();
     let queue: Arc<tokio::sync::OnceCell<Arc<Mutex<Pieces>>>> =
         Arc::new(tokio::sync::OnceCell::new());
     let mut first_negotiation = None;
@@ -899,15 +960,6 @@ pub async fn fetch(
                                 // Un fornitore in coda serve solo se non stiamo già scaricando.
                                 Reply::Busy
                             } else {
-                                if kind == ContentKind::File && queue.get().is_none() {
-                                    let p = init_pieces(store, hash, size, opts.ranges.as_deref()).await?;
-                                    progress.pieces_total.store(p.total, Ordering::Relaxed);
-                                    progress.pieces_done.store(p.done, Ordering::Relaxed);
-                                    if p.resumed > 0 {
-                                        println!("{}", crate::tr!("cli.session.ripresa_pezzi_gia_presenti_in", p.resumed, p.total));
-                                    }
-                                    let _ = queue.set(Arc::new(Mutex::new(p)));
-                                }
                                 let reveal_a = random32();
                                 let secret = new_secret();
                                 let endpoint_a = *secret.public().as_bytes();
@@ -947,7 +999,7 @@ pub async fn fetch(
                                         first_negotiation.get_or_insert(t0.elapsed());
                                         transfer_start.get_or_insert_with(Instant::now);
                                         println!("{}", crate::tr!("cli.session.fornitore_su_s", hex(&offer[..3]), order[0], format!("{:.1}", t0.elapsed().as_secs_f64())));
-                                        let pieces = Source { queue: queue.clone(), root: hash, kind, pad_scale: opts.hide_sizes };
+                                        let pieces = Source { queue: queue.clone(), root: hash, kind, pad_scale: opts.hide_sizes, max_size: opts.max_size.unwrap_or(MAX_OFFER_SIZE), expected_size: opts.expected_size, ranges: opts.ranges.clone(), admit: opts.admit.clone(), refused: refused.clone() };
                                         progress.active_sources.fetch_add(1, Ordering::Relaxed);
                                         let (tx, rx) = tokio::sync::watch::channel(0usize);
                                         switchers.insert(offer, tx);
@@ -978,6 +1030,12 @@ pub async fn fetch(
                         }
                         note_relay(relays, &r);
                         sources.push(r);
+                    }
+                    if let Some(why) = refused.get() {
+                        if let Some(slot) = slot {
+                            control.clear_request(&file_hash, slot).await.ok();
+                        }
+                        bail!("{why}");
                     }
                     idle_since = Instant::now();
                 }
@@ -1076,6 +1134,40 @@ struct Source {
     kind: ContentKind,
     /// Arrotonda il volume della connessione al gradino successivo (non solo al blocco).
     pad_scale: bool,
+    max_size: u64,
+    expected_size: Option<u64>,
+    ranges: Option<Vec<(u64, u64)>>,
+    admit: Option<Admit>,
+    /// Motivo per cui `admit` ha fermato il download.
+    refused: Arc<std::sync::OnceLock<String>>,
+}
+
+impl Source {
+    /// Prepara la coda dei pezzi con i dati veri, presi e verificati da questo fornitore.
+    /// Ognuno lo fa per sé e vale il primo che riesce: chi si blocca o mente non ferma gli altri.
+    async fn prepare(&self, store: &Store, conn: &Connection) -> Result<Pieces> {
+        let p = if self.kind == ContentKind::Folder {
+            prepare_collection(store, conn, self.root).await?
+        } else {
+            let (size, _) = tokio::time::timeout(
+                PIECE_STALL,
+                iroh_blobs::get::request::get_verified_size(conn, &self.root),
+            )
+            .await?
+            .map_err(|e| anyhow!("{e}"))?;
+            if size > self.max_size || self.expected_size.is_some_and(|e| e != size) {
+                bail!("{}", crate::tr!("cli.session.offer_too_big", size));
+            }
+            init_pieces(store, self.root, size, self.ranges.as_deref()).await?
+        };
+        if let Some(admit) = &self.admit {
+            if let Err(e) = admit(p.bytes_total - p.bytes_have) {
+                let _ = self.refused.set(format!("{e:#}"));
+                return Err(e);
+            }
+        }
+        Ok(p)
+    }
 }
 
 /// Pezzo in lavorazione: se il tentativo viene interrotto (cambio di relay, errore) torna
@@ -1227,26 +1319,39 @@ async fn attempt_source(
             crate::tr!("cli.session.percorso_diretto_rilevato_violazione_del")
         );
     }
-    let pieces = source
-        .queue
-        .get_or_try_init(|| async {
-            // Solo per le cartelle: i file si preparano all'offerta.
-            debug_assert_eq!(source.kind, ContentKind::Folder);
-            let p = prepare_collection(store, &conn, source.root).await?;
-            progress.pieces_total.store(p.total, Ordering::Relaxed);
-            progress.pieces_done.store(p.done, Ordering::Relaxed);
-            println!(
-                "{}",
-                crate::tr!(
-                    "cli.session.cartella_pezzi_gia_presenti_in",
-                    p.total,
-                    p.resumed
-                )
-            );
-            anyhow::Ok(Arc::new(Mutex::new(p)))
-        })
-        .await?
-        .clone();
+    let pieces = match source.queue.get() {
+        Some(q) => q.clone(),
+        None => {
+            let p = source.prepare(store, &conn).await?;
+            source
+                .queue
+                .get_or_init(|| async {
+                    progress.start(&p);
+                    if source.kind == ContentKind::Folder {
+                        println!(
+                            "{}",
+                            crate::tr!(
+                                "cli.session.cartella_pezzi_gia_presenti_in",
+                                p.total,
+                                p.resumed
+                            )
+                        );
+                    } else if p.resumed > 0 {
+                        println!(
+                            "{}",
+                            crate::tr!(
+                                "cli.session.ripresa_pezzi_gia_presenti_in",
+                                p.resumed,
+                                p.total
+                            )
+                        );
+                    }
+                    Arc::new(Mutex::new(p))
+                })
+                .await
+                .clone()
+        }
+    };
     let mut conn_bytes = 0u64;
     loop {
         let next = {
@@ -1269,12 +1374,12 @@ async fn attempt_source(
                     .await;
                 conn_bytes += stats.payload_bytes_read;
                 bytes.fetch_add(stats.payload_bytes_read, Ordering::Relaxed);
-                progress
-                    .bytes
-                    .fetch_add(stats.payload_bytes_read, Ordering::Relaxed);
                 let done = {
                     let mut p = pieces.lock().unwrap();
                     p.finish(piece);
+                    progress
+                        .bytes
+                        .fetch_add(p.specs[piece].bytes, Ordering::Relaxed);
                     p.done
                 };
                 progress.pieces_done.store(done, Ordering::Relaxed);

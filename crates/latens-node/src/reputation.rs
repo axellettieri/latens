@@ -141,6 +141,12 @@ impl Reputation {
         self.bump(content, publishers, "flag", |s| s.flagged += 1);
     }
 
+    /// Dati falsi nel catalogo (dimensione, tipo o SHA-256), smentiti dal contenuto scaricato:
+    /// la colpa è solo di chi li ha dichiarati, non del contenuto.
+    pub fn record_false_claim(&self, content: &Bytes32, publishers: &[Bytes32]) {
+        self.bump(content, publishers, "falso", |s| s.flagged += 1);
+    }
+
     /// Annulla una segnalazione (errore dell'utente).
     pub fn unreport(&self, content: &Bytes32, publishers: &[Bytes32]) {
         let mut d = self.data.lock().unwrap();

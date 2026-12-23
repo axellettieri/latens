@@ -141,6 +141,7 @@ impl App {
             max_rounds: 2,
             max_size: Some(lists::MAX_LIST_BYTES as u64),
             expected_size: Some(p.size),
+            admit: None,
             wallet: None,
             min_relays_to_spend: usize::MAX,
             hide_sizes: false,

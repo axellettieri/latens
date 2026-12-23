@@ -286,7 +286,7 @@ async fn read_group_inner(control: &Control, group: u8, now: u64) -> Result<(Vec
         };
         let newer = best
             .get(&h.publisher)
-            .is_none_or(|old| (h.seq, h.time) > (old.seq, old.time));
+            .is_none_or(|old| (h.time, h.seq) > (old.time, old.seq));
         if newer {
             best.insert(h.publisher, h);
         }

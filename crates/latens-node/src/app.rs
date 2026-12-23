@@ -212,6 +212,8 @@ impl DlKind {
 }
 
 pub struct Download {
+    /// SHA-256 cercato dall'utente: se il file ne ha un altro si scarta.
+    wanted_sha: Option<Bytes32>,
     pub hash: Hash,
     pub kind: DlKind,
     pub name: String,
@@ -233,6 +235,21 @@ const INBOX_ROUTE_CACHE_SECS: u64 = 10 * 60;
 const FEED_COPIERS: usize = 3;
 const DIRECT_SOURCES: usize = 5;
 
+/// Il file passa dallo store (cartella dati) e poi va copiato nella cartella dei download: su
+/// entrambi i dischi deve restare almeno il minimo libero.
+fn enough_space(places: &[PathBuf], need: u64) -> Result<()> {
+    for place in places {
+        if let Some(free) = crate::config::free_space(place) {
+            anyhow::ensure!(
+                free >= need.saturating_add(crate::config::MIN_FREE_BYTES),
+                "{}",
+                crate::tr!("cli.app.not_enough_space", place.display())
+            );
+        }
+    }
+    Ok(())
+}
+
 fn random_key() -> [u8; 32] {
     let mut k = [0u8; 32];
     getrandom::fill(&mut k).expect("generatore casuale del sistema");
@@ -247,7 +264,12 @@ pub struct DownloadView {
     pub state: DlState,
     pub pieces_done: usize,
     pub pieces_total: usize,
+    /// Byte già scaricati (anche nelle sessioni precedenti) e in tutto.
     pub bytes: u64,
+    pub bytes_total: u64,
+    /// Solo quelli di questa sessione: per la velocità.
+    #[serde(skip)]
+    session_bytes: u64,
     pub sources: usize,
     pub error: Option<String>,
     pub path: Option<String>,
@@ -274,6 +296,8 @@ struct SavedDownload {
     /// Pseudonimi che avevano annunciato il contenuto (per la reputazione locale).
     #[serde(default)]
     publishers: Vec<String>,
+    #[serde(default)]
+    wanted_sha: Option<String>,
 }
 
 /// Un contenuto servito: il compito principale (annunci) e quello che risponde alle richieste.
@@ -1520,6 +1544,18 @@ impl App {
     // -----------------------------------------------------------------------
 
     pub fn enqueue(self: &Arc<Self>, hash: Hash, name: String, kind: DlKind) {
+        self.enqueue_checked(hash, name, kind, None)
+    }
+
+    /// Come [`App::enqueue`], per un file cercato con il suo SHA-256: se quello del file
+    /// scaricato è diverso, il file si scarta.
+    pub fn enqueue_checked(
+        self: &Arc<Self>,
+        hash: Hash,
+        name: String,
+        kind: DlKind,
+        wanted_sha: Option<Bytes32>,
+    ) {
         {
             let mut dl = self.downloads.lock().unwrap();
             if dl
@@ -1530,6 +1566,7 @@ impl App {
             }
             dl.retain(|d| d.hash != hash);
             dl.push(Download {
+                wanted_sha,
                 hash,
                 kind: kind.clone(),
                 name: name.clone(),
@@ -1573,13 +1610,13 @@ impl App {
     /// Riprova subito un download in errore o in attesa di fonti, con lo stesso tipo (e
     /// chiave, se privato).
     pub fn retry_download(self: &Arc<Self>, hash: Hash) -> Result<()> {
-        let (name, kind) = {
+        let (name, kind, wanted) = {
             let dl = self.downloads.lock().unwrap();
             let d = dl
                 .iter()
                 .find(|d| d.hash == hash)
                 .with_context(|| crate::tr!("cli.app.download_non_trovato"))?;
-            (d.name.clone(), d.kind.clone())
+            (d.name.clone(), d.kind.clone(), d.wanted_sha)
         };
         // Un tentativo programmato (stato "fonti") va annullato, o partirebbe due volte.
         self.downloads.lock().unwrap().retain(|d| {
@@ -1592,7 +1629,7 @@ impl App {
                 true
             }
         });
-        self.enqueue(hash, name, kind);
+        self.enqueue_checked(hash, name, kind, wanted);
         Ok(())
     }
 
@@ -1634,8 +1671,13 @@ impl App {
 
     /// Percorsi delle caselle postali di (al massimo [`DIRECT_SOURCES`]) pubblicatori vivi
     /// di un contenuto, in ordine casuale.
-    async fn direct_routes(&self, control: &Control, hash: &Bytes32) -> Vec<Vec<u8>> {
-        let mut boxes: Vec<Bytes32> = {
+    /// Restituisce anche gli pseudonimi a cui appartengono.
+    async fn direct_routes(
+        &self,
+        control: &Control,
+        hash: &Bytes32,
+    ) -> (Vec<Bytes32>, Vec<Vec<u8>>) {
+        let mut boxes: Vec<(Bytes32, Bytes32)> = {
             let publishers = self
                 .catalog_db
                 .lock()
@@ -1648,23 +1690,42 @@ impl App {
             publishers
                 .iter()
                 .filter(|p| **p != me)
-                .filter_map(|p| known.get(p).copied())
+                .filter_map(|p| Some((*p, *known.get(p)?)))
                 .collect()
         };
         // Ordine casuale: il carico si divide fra le fonti.
         crate::control::count("direct_with_inbox", boxes.len());
         let k = random_key();
-        boxes.sort_by_key(|b| *blake3::keyed_hash(&k, b).as_bytes());
+        boxes.sort_by_key(|(_, b)| *blake3::keyed_hash(&k, b).as_bytes());
         boxes.truncate(DIRECT_SOURCES);
-        let out = self.inbox_routes_of(control, boxes).await;
-        crate::control::count("direct_routes", out.len());
+        let keys = boxes.iter().map(|(_, b)| *b).collect();
+        let found = self.find_inbox_routes(control, keys).await;
+        let out: (Vec<_>, Vec<_>) = boxes
+            .into_iter()
+            .filter_map(|(p, b)| Some((p, found.get(&b)?.clone())))
+            .unzip();
+        crate::control::count("direct_routes", out.1.len());
         out
     }
 
     /// Route delle caselle postali indicate, in parallelo; una route letta da meno di
     /// INBOX_ROUTE_CACHE_SECS si riusa (la casella si aggiorna ogni 30 minuti e resta valida
     /// per qualche minuto in più).
-    pub(crate) async fn inbox_routes_of(&self, control: &Control, boxes: Vec<Bytes32>) -> Vec<Vec<u8>> {
+    pub(crate) async fn inbox_routes_of(
+        &self,
+        control: &Control,
+        boxes: Vec<Bytes32>,
+    ) -> Vec<Vec<u8>> {
+        let mut found = self.find_inbox_routes(control, boxes.clone()).await;
+        // Nell'ordine dato (per i registri l'autore è il primo).
+        boxes.iter().filter_map(|b| found.remove(b)).collect()
+    }
+
+    async fn find_inbox_routes(
+        &self,
+        control: &Control,
+        boxes: Vec<Bytes32>,
+    ) -> HashMap<Bytes32, Vec<u8>> {
         let now = now_secs();
         let mut found: HashMap<Bytes32, Vec<u8>> = HashMap::new();
         let mut lookups = tokio::task::JoinSet::new();
@@ -1703,8 +1764,7 @@ impl App {
                 found.insert(b, route);
             }
         }
-        // Nell'ordine dato (per i registri l'autore è il primo).
-        boxes.iter().filter_map(|b| found.remove(b)).collect()
+        found
     }
 
     /// Caselle postali di qualche nodo acceso, a caso, a cui chiedere i blocchi di un registro
@@ -1740,7 +1800,7 @@ impl App {
         others
     }
 
-    async fn run_download(self: Arc<Self>, hash: Hash, name: String, kind: DlKind) {
+    async fn run_download(self: Arc<Self>, hash: Hash, name: String, mut kind: DlKind) {
         // Aspetta che la rete dei messaggi sia pronta.
         let control = loop {
             if let Some(c) = self.control.get() {
@@ -1762,25 +1822,22 @@ impl App {
         let relays = self.relays.clone();
         let progress = self.set_state(hash, DlState::Cerca, None);
         // Fonti note dal catalogo con una casella postale: la richiesta va prima a loro.
-        let direct = if matches!(kind, DlKind::Private(_)) {
-            Vec::new()
+        let (asked, direct) = if matches!(kind, DlKind::Private(_)) {
+            (Vec::new(), Vec::new())
         } else {
             self.direct_routes(&control, hash.as_bytes()).await
         };
+        let places = [self.data_dir.clone(), folder.clone()];
         let opts = FetchOptions {
             direct,
             direct_only: false,
             max_sources,
             max_rounds: 5,
             max_size: None,
-            expected_size: (kind == DlKind::File)
-                .then(|| {
-                    self.catalog_db
-                        .lock()
-                        .unwrap()
-                        .release_size(hash.as_bytes())
-                })
-                .flatten(),
+            // La dimensione nel catalogo la dichiara chi pubblica: qui vale quella verificata
+            // sul contenuto, e su quella si controlla lo spazio.
+            expected_size: None,
+            admit: Some(Arc::new(move |missing| enough_space(&places, missing))),
             wallet: Some(self.wallet.clone()),
             min_relays_to_spend: latens::credits::MIN_RELAYS_TO_SPEND,
             hide_sizes,
@@ -1789,25 +1846,15 @@ impl App {
         // Errori della ricerca o del trasferimento (fonti o relay assenti): si riprova più
         // tardi. Errori dopo (salvataggio del file): si resta in errore.
         let fetch_failed = std::sync::atomic::AtomicBool::new(true);
+        let mut warning = None;
         let result: Result<PathBuf> = async {
             anyhow::ensure!(
                 !relays.current().is_empty(),
                 "{}",
                 crate::tr!("cli.app.nessun_relay_noto_aggiungine_uno")
             );
-            // Spazio: il file passa dallo store (cartella dati) e poi va copiato nella
-            // cartella dei download; su entrambi deve restare almeno il minimo libero.
-            let need = opts.expected_size.unwrap_or(0);
-            let min = crate::config::MIN_FREE_BYTES;
-            for place in [self.data_dir.as_path(), folder.as_path()] {
-                if let Some(free) = crate::config::free_space(place) {
-                    anyhow::ensure!(
-                        free >= need.saturating_add(min),
-                        "{}",
-                        crate::tr!("cli.app.not_enough_space", place.display())
-                    );
-                }
-            }
+            // Prima ancora di conoscere la dimensione deve esserci il minimo libero.
+            enough_space(&[self.data_dir.clone(), folder.clone()], 0)?;
             let me = self.clone();
             let watcher = tokio::spawn(async move {
                 // Passa a "scarica" appena arriva la prima fonte.
@@ -1832,6 +1879,11 @@ impl App {
             .await;
             watcher.abort();
             res?;
+            // Qualcuno la dichiara cartella: l'indice di una cartella è anche un file valido, e
+            // senza questa prova un tipo falso farebbe salvare l'indice al posto dei file.
+            if kind == DlKind::File && self.is_folder(&control, hash, &opts).await {
+                kind = DlKind::Folder;
+            }
             fetch_failed.store(false, Ordering::Relaxed);
             if folder.is_file() {
                 anyhow::bail!(
@@ -1845,27 +1897,41 @@ impl App {
                 DlKind::File => {
                     let out = unique_path(&folder, &sanitize_name(&name));
                     self.store.blobs().export(hash, &out).await?;
-                    // Lo SHA-256 dichiarato nel catalogo si ricontrolla sul file vero: se non
-                    // torna, il file non è quello cercato con l'hash del sito ufficiale.
-                    let declared = self.catalog_db.lock().unwrap().release_sha(hash.as_bytes());
-                    if let Some(declared) = declared {
+                    let size = std::fs::metadata(&out)?.len();
+                    let wanted = self.wanted_sha(hash);
+                    let (shown, declared) = {
+                        let db = self.catalog_db.lock().unwrap();
+                        (
+                            db.release_sha(hash.as_bytes()),
+                            db.sha_declared(hash.as_bytes()),
+                        )
+                    };
+                    // Lo SHA-256 dichiarato si ricontrolla sul file vero.
+                    let actual = if wanted.is_some() || declared {
                         let p = out.clone();
-                        let actual = tokio::task::spawn_blocking(move || sha256_file(&p))
+                        let sha = tokio::task::spawn_blocking(move || sha256_file(&p))
                             .await
                             .map_err(|e| anyhow::anyhow!("{e}"))??;
-                        let declared_hex: String =
-                            declared.iter().map(|b| format!("{b:02x}")).collect();
-                        if actual != declared_hex {
-                            let _ = std::fs::remove_file(&out);
-                            let _ = self.catalog_db.lock().unwrap().clear_sha(hash.as_bytes());
-                            let pubs = self.publishers_of(hash);
-                            self.reputation.report(hash.as_bytes(), &pubs);
-                            anyhow::bail!("{}", crate::tr!("cli.app.sha_mismatch"));
-                        }
+                        unhex32(&sha)
+                    } else {
+                        None
+                    };
+                    self.learn_truth(hash, 0, Some(size), actual);
+                    if wanted.is_some() && wanted != actual {
+                        // Cercato con l'hash del sito ufficiale: non è quel file.
+                        let _ = std::fs::remove_file(&out);
+                        anyhow::bail!("{}", crate::tr!("cli.app.sha_mismatch"));
+                    }
+                    if shown.is_some() && shown != actual {
+                        warning = Some(crate::tr!("cli.app.sha_differs"));
                     }
                     Ok(out)
                 }
-                DlKind::Folder => content::export_folder(&self.store, hash, &folder, &name).await,
+                DlKind::Folder => {
+                    let out = content::export_folder(&self.store, hash, &folder, &name).await?;
+                    self.learn_truth(hash, 1, None, None);
+                    Ok(out)
+                }
                 DlKind::Private(key) => {
                     let code = ShareCode::parse(&format!("{}#{key}", hash.to_hex()))
                         .with_context(|| crate::tr!("cli.app.chiave_non_valida"))?;
@@ -1877,9 +1943,10 @@ impl App {
         let pubs = self.publishers_of(hash);
         match &result {
             Ok(_) => self.reputation.record_ok(hash.as_bytes(), &pubs),
-            // Nessuno ha mai risposto: chi lo ha annunciato non lo aveva (o non c'è più).
+            // Nessuno ha mai risposto: chi lo ha annunciato non lo aveva (o non c'è più). Conta
+            // solo per chi è stato interrogato davvero, alla sua casella.
             Err(e) if is_error::<NoProvider>(e) => {
-                self.reputation.record_ghost(hash.as_bytes(), &pubs)
+                self.reputation.record_ghost(hash.as_bytes(), &asked)
             }
             Err(_) => {}
         }
@@ -1893,6 +1960,8 @@ impl App {
                     .find(|d| d.hash == hash)
                 {
                     d.state = DlState::Completato;
+                    d.error = warning;
+                    d.kind = kind.clone();
                     // Un file privato si chiama come l'originale solo dopo averlo aperto.
                     if matches!(d.kind, DlKind::Private(_)) {
                         if let Some(n) = out.file_name() {
@@ -1903,6 +1972,19 @@ impl App {
                 }
             }
             Err(e) if fetch_failed.load(Ordering::Relaxed) => {
+                // Le fonti non concordano sul tipo: al prossimo tentativo si prova l'altro.
+                if self
+                    .catalog_db
+                    .lock()
+                    .unwrap()
+                    .kind_disputed(hash.as_bytes())
+                {
+                    kind = match kind {
+                        DlKind::File => DlKind::Folder,
+                        DlKind::Folder => DlKind::File,
+                        k => k,
+                    };
+                }
                 self.schedule_retry(hash, name, kind, format!("{e:#}"));
             }
             Err(e) => {
@@ -1921,6 +2003,7 @@ impl App {
         };
         let delay = retry_delay(d.waits);
         d.waits += 1;
+        d.kind = kind.clone();
         d.state = DlState::Fonti;
         d.error = Some(why);
         d.retry_at = Some(now() + delay.as_secs());
@@ -1940,6 +2023,72 @@ impl App {
             me.run_download(hash, name, kind).await;
         });
         d.task = Some(task.abort_handle());
+    }
+
+    fn wanted_sha(&self, hash: Hash) -> Option<Bytes32> {
+        self.downloads
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|d| d.hash == hash)
+            .and_then(|d| d.wanted_sha)
+    }
+
+    /// Il contenuto scaricato smentisce chi nel catalogo ha dichiarato altro: esce dalle fonti
+    /// di questa release, e la colpa è solo sua.
+    fn learn_truth(&self, hash: Hash, kind: u8, size: Option<u64>, sha: Option<Bytes32>) {
+        let liars = self
+            .catalog_db
+            .lock()
+            .unwrap()
+            .set_truth(hash.as_bytes(), kind, size, sha)
+            .unwrap_or_default();
+        if !liars.is_empty() {
+            self.reputation.record_false_claim(hash.as_bytes(), &liars);
+            if let Some(p) = self.publishers.lock().unwrap().get_mut(&hash) {
+                p.retain(|p| !liars.contains(p));
+            }
+        }
+    }
+
+    /// Il file appena scaricato è in realtà l'indice di una cartella? Si prova solo se qualche
+    /// fonte la dichiara cartella e il contenuto può esserlo.
+    async fn is_folder(&self, control: &Control, hash: Hash, opts: &FetchOptions) -> bool {
+        if !self
+            .catalog_db
+            .lock()
+            .unwrap()
+            .kind_disputed(hash.as_bytes())
+        {
+            return false;
+        }
+        let size = match self.store.blobs().status(hash).await {
+            Ok(iroh_blobs::api::blobs::BlobStatus::Complete { size }) => size,
+            _ => return false,
+        };
+        if size == 0 || size % 32 != 0 || size > crate::session::MAX_FOLDER_INDEX {
+            return false;
+        }
+        let once = FetchOptions {
+            direct: opts.direct.clone(),
+            wallet: opts.wallet.clone(),
+            admit: opts.admit.clone(),
+            ranges: None,
+            max_rounds: 1,
+            ..*opts
+        };
+        let p = self.progress_of(hash);
+        fetch(
+            control,
+            &self.store,
+            &self.relays,
+            hash,
+            ContentKind::Folder,
+            &once,
+            p,
+        )
+        .await
+        .is_ok()
     }
 
     fn publishers_of(&self, hash: Hash) -> Vec<Bytes32> {
@@ -2061,7 +2210,10 @@ impl App {
                 state: d.state.clone(),
                 pieces_done: d.progress.pieces_done.load(Ordering::Relaxed),
                 pieces_total: d.progress.pieces_total.load(Ordering::Relaxed),
-                bytes: d.progress.bytes.load(Ordering::Relaxed),
+                bytes: d.progress.bytes_have.load(Ordering::Relaxed)
+                    + d.progress.bytes.load(Ordering::Relaxed),
+                bytes_total: d.progress.bytes_total.load(Ordering::Relaxed),
+                session_bytes: d.progress.bytes.load(Ordering::Relaxed),
                 sources: d.progress.active_sources.load(Ordering::Relaxed),
                 error: d.error.clone(),
                 path: d.path.as_ref().map(|p| p.display().to_string()),
@@ -2093,10 +2245,10 @@ impl App {
                 .any(|d| &d.hash == h && d.state == DlState::Scarica)
         });
         for d in views.iter_mut().filter(|d| d.state == DlState::Scarica) {
-            let e = rates.entry(d.hash.clone()).or_insert((t, d.bytes, 0.0));
+            let e = rates.entry(d.hash.clone()).or_insert((t, d.session_bytes, 0.0));
             let dt = t.duration_since(e.0).as_secs_f64();
             if dt >= 1.0 {
-                let now_rate = d.bytes.saturating_sub(e.1) as f64 / dt;
+                let now_rate = d.session_bytes.saturating_sub(e.1) as f64 / dt;
                 // Media mobile: il valore non salta a ogni lettura.
                 e.2 = if e.2 == 0.0 {
                     now_rate
@@ -2104,12 +2256,11 @@ impl App {
                     e.2 * 0.7 + now_rate * 0.3
                 };
                 e.0 = t;
-                e.1 = d.bytes;
+                e.1 = d.session_bytes;
             }
             d.rate_bps = e.2 as u64;
-            if e.2 > 0.0 && d.pieces_done > 0 && d.pieces_total > d.pieces_done {
-                let total = d.bytes as f64 * d.pieces_total as f64 / d.pieces_done as f64;
-                d.eta_secs = Some(((total - d.bytes as f64).max(0.0) / e.2) as u64);
+            if e.2 > 0.0 && d.bytes_total > d.bytes {
+                d.eta_secs = Some(((d.bytes_total - d.bytes) as f64 / e.2) as u64);
             }
         }
     }
@@ -2127,6 +2278,7 @@ impl App {
                 kind: d.kind.clone(),
                 path: d.path.clone(),
                 publishers: self.publishers_of(d.hash).iter().map(|p| hex(p)).collect(),
+                wanted_sha: d.wanted_sha.map(|s| hex(&s)),
             })
             .collect();
         if let Ok(json) = serde_json::to_vec_pretty(&saved) {
@@ -2152,6 +2304,7 @@ impl App {
             }
             if s.done {
                 self.downloads.lock().unwrap().push(Download {
+                    wanted_sha: None,
                     hash,
                     kind: s.kind,
                     name: s.name,
@@ -2165,7 +2318,8 @@ impl App {
                     task: None,
                 });
             } else {
-                self.enqueue(hash, s.name, s.kind);
+                let wanted = s.wanted_sha.as_deref().and_then(unhex32);
+                self.enqueue_checked(hash, s.name, s.kind, wanted);
             }
         }
     }

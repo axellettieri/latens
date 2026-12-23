@@ -29,6 +29,11 @@ struct Scene {
 }
 
 async fn scene(slots: usize) -> Scene {
+    scene_with(slots, None).await
+}
+
+/// `lie`: dimensione che il fornitore dichiara nelle offerte, al posto di quella vera.
+async fn scene_with(slots: usize, lie: Option<u64>) -> Scene {
     relays::allow_loopback_relays_for_simulation();
     let control = Control::Mem(MemControl::default());
     let mut urls = Vec::new();
@@ -51,7 +56,7 @@ async fn scene(slots: usize) -> Scene {
         store: (*store).clone(),
         relays: RelayBook::new(urls.clone()),
         hash,
-        size: bytes.len() as u64,
+        size: lie.unwrap_or(bytes.len() as u64),
         slots: UploadSlots::new(slots),
         table: true,
         inbox: false,
@@ -75,6 +80,7 @@ fn opts(size: u64) -> FetchOptions {
         max_rounds: 1,
         max_size: Some(size),
         expected_size: Some(size),
+        admit: None,
         wallet: None,
         min_relays_to_spend: usize::MAX,
         hide_sizes: false,
@@ -196,4 +202,47 @@ async fn offerte_finte_non_bloccano_il_download() {
     });
     let t = download(&s).await;
     assert!(t < Duration::from_secs(20), "download in {t:?}");
+}
+
+/// A4: la dimensione scritta nell'offerta non conta, vale quella verificata sul contenuto.
+#[tokio::test(flavor = "multi_thread")]
+async fn dimensione_falsa_nell_offerta() {
+    for lie in [1u64, 5_000_000_000] {
+        let s = scene_with(4, Some(lie)).await;
+        let mem = MemStore::new();
+        let book = RelayBook::new(s.urls.clone());
+        let mut o = opts(s.size);
+        o.expected_size = None;
+        o.max_size = None;
+        let seen = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let seen2 = seen.clone();
+        o.admit = Some(Arc::new(move |n| {
+            seen2.store(n, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }));
+        fetch(&s.control, &mem, &book, s.hash, ContentKind::File, &o, None)
+            .await
+            .unwrap();
+        assert_eq!(&mem.get_bytes(s.hash).await.unwrap()[..], &s.bytes[..]);
+        assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), s.size);
+    }
+}
+
+/// Senza spazio per la dimensione vera il download si ferma subito, con quel motivo.
+#[tokio::test(flavor = "multi_thread")]
+async fn senza_spazio_si_ferma() {
+    let s = scene(4).await;
+    let mem = MemStore::new();
+    let book = RelayBook::new(s.urls.clone());
+    let mut o = opts(s.size);
+    o.expected_size = None;
+    o.max_rounds = 5;
+    o.admit = Some(Arc::new(|_| anyhow::bail!("disco pieno")));
+    let r = tokio::time::timeout(
+        Duration::from_secs(30),
+        fetch(&s.control, &mem, &book, s.hash, ContentKind::File, &o, None),
+    )
+    .await
+    .expect("download non fermato");
+    assert_eq!(r.err().unwrap().to_string(), "disco pieno");
 }

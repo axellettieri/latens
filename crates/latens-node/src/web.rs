@@ -566,6 +566,9 @@ struct NewDownload {
     /// "file" o "cartella", dai risultati di ricerca.
     #[serde(default)]
     kind: String,
+    /// SHA-256 cercato dall'utente, se la ricerca era per SHA-256.
+    #[serde(default)]
+    sha256: String,
     /// Codice di una condivisione privata, in alternativa a hash e nome.
     #[serde(default)]
     code: String,
@@ -588,7 +591,8 @@ async fn add_download(
     } else {
         crate::app::DlKind::File
     };
-    ctx.app.enqueue(hash, d.name, kind);
+    let wanted = crate::catalog_db::parse_hash_query(&d.sha256);
+    ctx.app.enqueue_checked(hash, d.name, kind, wanted);
     Ok(StatusCode::ACCEPTED)
 }
 

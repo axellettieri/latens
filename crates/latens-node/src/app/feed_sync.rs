@@ -382,8 +382,8 @@ impl App {
                 {
                     last_heartbeat = now;
                 }
-                // La nostra testa non c'è più (casella sovrascritta da qualcun altro, anche
-                // apposta): si riscrive subito invece di aspettare il segnale di vita.
+                // La nostra testa non c'è più, o è una superata (casella sovrascritta da qualcun
+                // altro, anche apposta): si riscrive subito invece di aspettare il segnale di vita.
                 if self.sync_catalog().await
                     && now_secs().saturating_sub(last_heartbeat) > 120
                     && self.publish_own_head(true).await.is_ok()
@@ -396,14 +396,39 @@ impl App {
     }
 
     /// Legge le teste di tutti e copia i registri che hanno blocchi nuovi. Restituisce `true`
-    /// se la directory è stata letta tutta e la nostra testa non c'era.
+    /// se la directory è stata letta tutta e la nostra testa aggiornata non c'era.
     pub(super) async fn sync_catalog(self: &Arc<Self>) -> bool {
         let Some(control) = self.control.get().cloned() else {
             return false;
         };
         let now = now_secs();
+        let own_time = self.catalog_status.lock().unwrap().head_published;
         let (all, failed, foreign) = heads::read_all(&control, now, 8).await;
         let seen = all.len();
+        let me = self.identity.public();
+        // La nostra testa manca, o al suo posto ce n'è una nostra superata (per esempio quella di
+        // una chiusura, rimessa lì da qualcuno): in entrambi i casi va riscritta.
+        let own_missing = failed == 0
+            && !all
+                .iter()
+                .any(|h| h.publisher == me && own_time.is_none_or(|t| h.time >= t));
+        // Le teste superate degli altri si ignorano: vale l'ultima già vista.
+        let (all, stale): (Vec<Head>, Vec<Head>) = {
+            let db = self.catalog_db.lock().unwrap();
+            all.into_iter().partition(|h| {
+                h.publisher == me
+                    || db.is_blocked(&h.publisher).unwrap_or(true)
+                    || db.heartbeat(&h.publisher, h.time, h.online).unwrap_or(true)
+            })
+        };
+        let still_online: Vec<Bytes32> = {
+            let db = self.catalog_db.lock().unwrap();
+            stale
+                .iter()
+                .map(|h| h.publisher)
+                .filter(|p| db.is_online(p, now))
+                .collect()
+        };
         // Liste firmate annunciate nelle teste: si scaricano quelle più nuove delle nostre.
         let pointers: Vec<crate::lists::ListPointer> = all
             .iter()
@@ -414,7 +439,11 @@ impl App {
             tokio::spawn(async move { me.fetch_lists(pointers).await });
         }
         *self.online_publishers.lock().unwrap() =
-            all.iter().filter(|h| h.online).map(|h| h.publisher).collect();
+            all.iter()
+                .filter(|h| h.online)
+                .map(|h| h.publisher)
+                .chain(still_online)
+                .collect();
         {
             let mut boxes = self.inboxes.lock().unwrap();
             for h in &all {
@@ -428,8 +457,6 @@ impl App {
                 }
             }
         }
-        let me = self.identity.public();
-        let own_missing = failed == 0 && !all.iter().any(|h| h.publisher == me);
         // Avviso di versione nuova: almeno metà dei nodi accesi (e almeno 2) ne ha una più
         // recente della nostra.
         let mine = heads::app_version();
@@ -474,7 +501,6 @@ impl App {
                 if h.publisher == me || db.is_blocked(&h.publisher).unwrap_or(true) {
                     continue;
                 }
-                let _ = db.heartbeat(&h.publisher, h.time, h.online);
                 let local = db
                     .head(&h.publisher)
                     .ok()
@@ -588,6 +614,7 @@ impl App {
             max_rounds: 1,
             max_size: Some(MAX_BLOCK_BYTES as u64),
             expected_size: None,
+            admit: None,
             wallet: None,
             min_relays_to_spend: usize::MAX,
             hide_sizes: false,

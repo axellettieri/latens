@@ -112,6 +112,10 @@ pub mod local_flags {
     /// Campionamento tentato senza esito (fornitore assente, intestazione fuori dai pezzi,
     /// cartella): non si riprova.
     pub const SAMPLE_TRIED: u32 = 1 << 2;
+    /// Scaricata da questo nodo: dimensione e tipo sono quelli veri.
+    pub const VERIFIED: u32 = 1 << 3;
+    /// Anche lo SHA-256 è stato calcolato sul file vero.
+    pub const SHA_VERIFIED: u32 = 1 << 4;
 }
 
 impl Hit {
@@ -259,14 +263,6 @@ impl CatalogDb {
                     ..
                 } => {
                     let rid = release_id(&tx, hash, Some((*size, *kind)))?.unwrap_or(0);
-                    if let (Some(sha), 0) = (sha256, *kind) {
-                        // Il primo SHA-256 dichiarato resta; chi scarica lo ricontrolla e lo
-                        // cancella se è falso.
-                        tx.execute(
-                            "UPDATE releases SET sha = ?1, sk = ?2 WHERE id = ?3 AND sha IS NULL",
-                            params![&sha[..], hk(sha), rid],
-                        )?;
-                    }
                     let exists: bool = tx
                         .query_row(
                             "SELECT 1 FROM sources WHERE release = ?1 AND publisher = ?2",
@@ -284,12 +280,25 @@ impl CatalogDb {
                     if name.is_empty() {
                         continue;
                     }
+                    // Dimensione, tipo e SHA-256 valgono per la fonte che li dichiara, non per
+                    // la release: chi arriva per primo non decide per tutti.
+                    let said = Declared {
+                        size: *size as i64,
+                        kind: *kind as i64,
+                        sha: sha256.filter(|_| *kind == 0),
+                    };
+                    let Some(claim) = claim_id(&tx, rid, pid, &said)? else {
+                        continue; // smentita da ciò che abbiamo scaricato davvero
+                    };
                     let nid = name_id(&tx, &name)?;
                     tx.execute(
-                        "INSERT OR REPLACE INTO sources(release, publisher, name, flags)
-                         VALUES (?1, ?2, ?3, ?4)",
-                        params![rid, pid, nid, *flags as i64],
+                        "INSERT OR REPLACE INTO sources(release, publisher, name, flags, claim)
+                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                        params![rid, pid, nid, *flags as i64, claim],
                     )?;
+                    if claim != 0 {
+                        settle(&tx, rid, now)?;
+                    }
                     if !exists {
                         active += 1;
                     }
@@ -419,16 +428,30 @@ impl CatalogDb {
             .unwrap_or(false))
     }
 
-    /// Segnale di vita letto dalla testa di un pubblicatore.
-    pub fn heartbeat(&self, pubkey: &Bytes32, time: u64, online: bool) -> Result<()> {
+    /// Segnale di vita letto dalla testa di un pubblicatore. Una testa più vecchia dell'ultima
+    /// già vista non cambia nulla e dà `false`: chiunque può rimettere in rete una testa vera
+    /// ma superata, per esempio quella di una chiusura, per far sembrare spento un nodo.
+    pub fn heartbeat(&self, pubkey: &Bytes32, time: u64, online: bool) -> Result<bool> {
         // `first_seen` dall'orologio locale: l'ora della testa la sceglie il pubblicatore, e
         // retrodatandola potrebbe saltare il tetto per i pubblicatori nuovi.
         self.publisher_id(pubkey, local_now())?;
-        self.conn.execute(
-            "UPDATE publishers SET last_seen = MAX(last_seen, ?1), online = ?2 WHERE pubkey = ?3",
+        let n = self.conn.execute(
+            "UPDATE publishers SET last_seen = ?1, head_time = ?1, online = ?2
+             WHERE pubkey = ?3 AND head_time <= ?1",
             params![time as i64, online, &pubkey[..]],
         )?;
-        Ok(())
+        Ok(n > 0)
+    }
+
+    /// Il pubblicatore risulta acceso dall'ultima testa valida vista.
+    pub fn is_online(&self, pubkey: &Bytes32, now: u64) -> bool {
+        self.conn
+            .query_row(
+                "SELECT online = 1 AND last_seen >= ?2 FROM publishers WHERE pubkey = ?1",
+                params![&pubkey[..], now.saturating_sub(LIVENESS_SECS) as i64],
+                |r| r.get(0),
+            )
+            .unwrap_or(false)
     }
 
     /// Blocca un pubblicatore (spam): le sue fonti spariscono e i suoi blocchi non si applicano più.
@@ -467,6 +490,7 @@ impl CatalogDb {
         };
         q("SELECT COUNT(*) FROM sources") * 120
             + q("SELECT COUNT(*) FROM releases WHERE sha IS NOT NULL") * 60
+            + q("SELECT COUNT(*) FROM claims") * 100
     }
 
     /// Toglie dal catalogo locale il registro di un pubblicatore (voci e blocchi conservati) e
@@ -587,8 +611,20 @@ impl CatalogDb {
     pub fn cleanup(&self) -> Result<()> {
         self.conn.execute_batch(
             "DELETE FROM releases WHERE id NOT IN (SELECT DISTINCT release FROM sources);
-             DELETE FROM names WHERE id NOT IN (SELECT DISTINCT name FROM sources);",
+             DELETE FROM names WHERE id NOT IN (SELECT DISTINCT name FROM sources);
+             DELETE FROM claims WHERE release NOT IN (SELECT id FROM releases);",
         )?;
+        // Release con dichiarazioni discordi: qualche fonte può essere sparita, o essere
+        // diventata abbastanza anziana da contare di più.
+        let ids: Vec<i64> = self
+            .conn
+            .prepare("SELECT DISTINCT release FROM claims")?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let now = local_now();
+        for id in ids {
+            settle(&self.conn, id, now)?;
+        }
         Ok(())
     }
 
@@ -597,18 +633,25 @@ impl CatalogDb {
     /// Release con questo hash BLAKE3 o con questo SHA-256 dichiarato, se hanno fonti vive.
     pub fn search_hash(&self, h: &Bytes32, now: u64) -> Result<Vec<Hit>> {
         let alive_since = now.saturating_sub(LIVENESS_SECS) as i64;
+        // `said`: fonti vive che dichiarano uno SHA-256; `same`: quelle che dichiarano questo.
         let mut stmt = self.conn.prepare(
-            "SELECT r.id, r.hash, r.size, r.kind,
-                    (SELECT COUNT(*) FROM sources s JOIN publishers p ON p.id = s.publisher
-                     WHERE s.release = r.id AND p.blocked = 0 AND p.online = 1
-                           AND p.last_seen >= ?3) AS live,
-                    (SELECT COUNT(*) FROM sources s JOIN publishers p ON p.id = s.publisher
-                     WHERE s.release = r.id AND p.blocked = 0 AND p.online = 1
-                           AND p.last_seen >= ?3 AND s.flags & 1 = 1) AS prot
-             FROM releases r
-             WHERE (r.hk = ?1 AND r.hash = ?2) OR (r.sk = ?1 AND r.sha = ?2)",
+            "WITH cand AS (
+                 SELECT id FROM releases WHERE hk = ?1 AND hash = ?2
+                 UNION SELECT id FROM releases WHERE sk = ?1 AND sha = ?2
+                 UNION SELECT release FROM claims WHERE sk = ?1 AND sha = ?2),
+             live AS (
+                 SELECT s.release, s.flags,
+                        CASE WHEN s.claim = 0 THEN r.sha ELSE c.sha END AS sha
+                 FROM sources s JOIN publishers p ON p.id = s.publisher
+                 JOIN releases r ON r.id = s.release LEFT JOIN claims c ON c.id = s.claim
+                 WHERE s.release IN (SELECT id FROM cand) AND p.blocked = 0 AND p.online = 1
+                       AND p.last_seen >= ?3)
+             SELECT r.id, r.hash, r.size, r.kind, COUNT(*), SUM(live.flags & 1),
+                    SUM(live.sha IS NOT NULL), SUM(COALESCE(live.sha = ?2, 0))
+             FROM live JOIN releases r ON r.id = live.release GROUP BY r.id",
         )?;
-        let rows: Vec<(i64, Vec<u8>, i64, i64, i64, i64)> = stmt
+        type Row = (i64, Vec<u8>, i64, i64, i64, i64, i64, i64);
+        let rows: Vec<Row> = stmt
             .query_map(params![hk(h), &h[..], alive_since], |r| {
                 Ok((
                     r.get(0)?,
@@ -617,24 +660,36 @@ impl CatalogDb {
                     r.get(3)?,
                     r.get(4)?,
                     r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
                 ))
             })?
             .collect::<std::result::Result<_, _>>()?;
         drop(stmt);
         let mut out = Vec::new();
-        for (rid, hash, size, kind, live, prot) in rows {
-            if live == 0 {
-                continue;
-            }
+        for (rid, hash, size, kind, live, prot, said, same) in rows {
             let hash: Bytes32 = hash.try_into().unwrap_or([0; 32]);
+            let by_sha = hash != *h;
+            if by_sha && same == 0 {
+                continue; // chi lo dichiarava è spento
+            }
             out.push(Hit {
                 hash,
                 size: size as u64,
                 kind: kind as u8,
                 name: self.top_name(rid, alive_since)?.unwrap_or_default(),
                 sources: live as u64,
-                confidence: 100,
-                sha256: self.release_sha(&hash),
+                confidence: if by_sha {
+                    (same * 100 / said.max(1)) as u8
+                } else {
+                    100
+                },
+                // Cercando per SHA-256 si mostra quello cercato: chi scarica lo ricontrolla.
+                sha256: if by_sha {
+                    Some(*h)
+                } else {
+                    self.release_sha(&hash)
+                },
                 declared_protected: prot as u64,
                 local_flags: self.local_flags(&hash),
                 lists: self.lists_of(&hash),
@@ -773,14 +828,97 @@ impl CatalogDb {
             .and_then(|v| v.try_into().ok())
     }
 
-    /// Lo SHA-256 dichiarato si è rivelato falso: si toglie, così la release non risponde più
-    /// a quella ricerca (un pubblicatore onesto lo dichiarerà di nuovo, giusto).
-    pub fn clear_sha(&self, hash: &Bytes32) -> Result<()> {
-        self.conn.execute(
-            "UPDATE releases SET sha = NULL, sk = NULL WHERE hk = ?1 AND hash = ?2",
-            params![hk(hash), &hash[..]],
+    /// Qualche fonte dichiara lo SHA-256 di questa release.
+    pub fn sha_declared(&self, hash: &Bytes32) -> bool {
+        self.release_sha(hash).is_some()
+            || self
+                .conn
+                .query_row(
+                    "SELECT 1 FROM claims WHERE sha IS NOT NULL AND release =
+                         (SELECT id FROM releases WHERE hk = ?1 AND hash = ?2)",
+                    params![hk(hash), &hash[..]],
+                    |_| Ok(()),
+                )
+                .is_ok()
+    }
+
+    /// Le fonti non sono d'accordo sul tipo (file o cartella).
+    pub fn kind_disputed(&self, hash: &Bytes32) -> bool {
+        self.conn
+            .query_row(
+                "SELECT COUNT(DISTINCT kind) > 1 FROM claims WHERE release =
+                     (SELECT id FROM releases WHERE hk = ?1 AND hash = ?2)",
+                params![hk(hash), &hash[..]],
+                |r| r.get(0),
+            )
+            .unwrap_or(false)
+    }
+
+    /// Dati veri di una release che abbiamo scaricato (`size` solo per i file, `sha` se è stato
+    /// calcolato). Chi ha dichiarato altro sparisce dalle sue fonti: restituisce i suoi
+    /// pseudonimi, gli unici a cui dare la colpa.
+    pub fn set_truth(
+        &mut self,
+        hash: &Bytes32,
+        kind: u8,
+        size: Option<u64>,
+        sha: Option<Bytes32>,
+    ) -> Result<Vec<Bytes32>> {
+        let tx = self.conn.transaction()?;
+        let Some(rid) = release_id(&tx, hash, None)? else {
+            return Ok(Vec::new());
+        };
+        let size = size.map(|s| s as i64);
+        let liars: Vec<(i64, Vec<u8>)> = tx
+            .prepare(
+                "SELECT s.publisher, p.pubkey FROM sources s
+                 JOIN publishers p ON p.id = s.publisher
+                 JOIN releases r ON r.id = s.release LEFT JOIN claims c ON c.id = s.claim
+                 WHERE s.release = ?1 AND (
+                     CASE WHEN s.claim = 0 THEN r.kind ELSE c.kind END <> ?2
+                     OR CASE WHEN s.claim = 0 THEN r.size ELSE c.size END <> ?3
+                     OR CASE WHEN s.claim = 0 THEN r.sha ELSE c.sha END <> ?4)",
+            )?
+            .query_map(
+                params![rid, kind as i64, size, sha.as_ref().map(|s| &s[..])],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?
+            .collect::<rusqlite::Result<_>>()?;
+        for (pid, _) in &liars {
+            tx.execute(
+                "DELETE FROM sources WHERE release = ?1 AND publisher = ?2",
+                [rid, *pid],
+            )?;
+            tx.execute(
+                "UPDATE publishers SET active = MAX(active - 1, 0) WHERE id = ?1",
+                [pid],
+            )?;
+        }
+        settle(&tx, rid, local_now())?;
+        let mut set = local_flags::VERIFIED;
+        tx.execute(
+            "UPDATE releases SET kind = ?2, size = COALESCE(?3, size) WHERE id = ?1",
+            params![rid, kind as i64, size],
         )?;
-        Ok(())
+        if let Some(sha) = &sha {
+            set |= local_flags::SHA_VERIFIED;
+            tx.execute(
+                "UPDATE releases SET sha = ?2, sk = ?3 WHERE id = ?1",
+                params![rid, &sha[..], hk(sha)],
+            )?;
+            // Chi resta concorda, o non dichiara lo SHA-256: niente più versioni diverse.
+            tx.execute("UPDATE sources SET claim = 0 WHERE release = ?1", [rid])?;
+            tx.execute("DELETE FROM claims WHERE release = ?1", [rid])?;
+        }
+        tx.execute(
+            "UPDATE releases SET lflags = lflags | ?2 WHERE id = ?1",
+            params![rid, set as i64],
+        )?;
+        tx.commit()?;
+        Ok(liars
+            .into_iter()
+            .filter_map(|(_, k)| k.try_into().ok())
+            .collect())
     }
 
     pub fn search(&self, query: &str, now: u64, limit: usize) -> Result<Vec<Hit>> {
@@ -961,6 +1099,176 @@ fn release_id(c: &Connection, hash: &Bytes32, create: Option<(u64, u8)>) -> Resu
     }
 }
 
+/// Quello che una fonte dichiara di una release, oltre al nome.
+#[derive(Clone, PartialEq)]
+struct Declared {
+    size: i64,
+    kind: i64,
+    sha: Option<Bytes32>,
+}
+
+fn sha_of(v: Option<Vec<u8>>) -> Option<Bytes32> {
+    v.and_then(|v| v.try_into().ok())
+}
+
+/// Dove annotare la dichiarazione di una fonte. Di norma tutte dicono la stessa cosa, che sta
+/// nella riga della release: 0, senza spazio in più. Alla prima discordanza ogni versione
+/// prende una riga in `claims`. `None`: smentita da quello che abbiamo scaricato davvero.
+fn claim_id(c: &Connection, rid: i64, pid: i64, said: &Declared) -> Result<Option<i64>> {
+    let (row, flags) = c.query_row(
+        "SELECT size, kind, sha, lflags FROM releases WHERE id = ?1",
+        [rid],
+        |r| {
+            Ok((
+                Declared {
+                    size: r.get(0)?,
+                    kind: r.get(1)?,
+                    sha: sha_of(r.get(2)?),
+                },
+                r.get::<_, i64>(3)? as u32,
+            ))
+        },
+    )?;
+    let sha_known = flags & local_flags::SHA_VERIFIED != 0;
+    if flags & local_flags::VERIFIED != 0
+        && (said.kind != row.kind
+            || (said.kind == 0 && said.size != row.size)
+            || (sha_known && said.sha.is_some() && said.sha != row.sha))
+    {
+        return Ok(None);
+    }
+    if sha_known && said.sha.is_none() {
+        return Ok(Some(0));
+    }
+    let insert = |d: &Declared| -> Result<i64> {
+        c.execute(
+            "INSERT INTO claims(release, size, kind, sha, sk) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                rid,
+                d.size,
+                d.kind,
+                d.sha.as_ref().map(|s| &s[..]),
+                d.sha.as_ref().map(hk)
+            ],
+        )?;
+        Ok(c.last_insert_rowid())
+    };
+    let disputed = c
+        .prepare_cached("SELECT 1 FROM claims WHERE release = ?1 LIMIT 1")?
+        .exists([rid])?;
+    if !disputed {
+        if *said == row {
+            return Ok(Some(0));
+        }
+        let others = c
+            .prepare_cached("SELECT 1 FROM sources WHERE release = ?1 AND publisher <> ?2 LIMIT 1")?
+            .exists([rid, pid])?;
+        if !others {
+            // È l'unica fonte: vale quello che dice.
+            c.execute(
+                "UPDATE releases SET size = ?2, kind = ?3, sha = ?4, sk = ?5 WHERE id = ?1",
+                params![
+                    rid,
+                    said.size,
+                    said.kind,
+                    said.sha.as_ref().map(|s| &s[..]),
+                    said.sha.as_ref().map(hk)
+                ],
+            )?;
+            return Ok(Some(0));
+        }
+        let first = insert(&row)?;
+        c.execute(
+            "UPDATE sources SET claim = ?2 WHERE release = ?1",
+            [rid, first],
+        )?;
+    }
+    let found: Option<i64> = c
+        .prepare_cached(
+            "SELECT id FROM claims WHERE release = ?1 AND size = ?2 AND kind = ?3 AND sha IS ?4",
+        )?
+        .query_row(
+            params![rid, said.size, said.kind, said.sha.as_ref().map(|s| &s[..])],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(Some(match found {
+        Some(id) => id,
+        None => insert(said)?,
+    }))
+}
+
+/// Con dichiarazioni discordi, sceglie quella da mostrare: pesano di più le fonti conosciute
+/// da almeno un giorno, poi il numero, poi l'anzianità. Serve solo a mostrare la release: il
+/// download usa la dimensione verificata sul contenuto. Se resta una sola versione, la
+/// discordanza finisce.
+fn settle(c: &Connection, rid: i64, now: u64) -> Result<()> {
+    // Dal meno al più credibile.
+    type Weight = (i64, i64, i64);
+    let mut rows: Vec<(Weight, Declared)> = c
+        .prepare_cached(
+            "SELECT SUM(p.first_seen <= ?2), COUNT(*), -MIN(p.first_seen), c.size, c.kind, c.sha
+             FROM claims c JOIN sources s ON s.release = c.release AND s.claim = c.id
+             JOIN publishers p ON p.id = s.publisher
+             WHERE c.release = ?1 AND p.blocked = 0 GROUP BY c.id",
+        )?
+        .query_map(
+            params![rid, now.saturating_sub(NEW_PUBLISHER_SECS) as i64],
+            |r| {
+                Ok((
+                    (r.get(0)?, r.get(1)?, r.get(2)?),
+                    Declared {
+                        size: r.get(3)?,
+                        kind: r.get(4)?,
+                        sha: sha_of(r.get(5)?),
+                    },
+                ))
+            },
+        )?
+        .collect::<rusqlite::Result<_>>()?;
+    if rows.is_empty() {
+        return Ok(());
+    }
+    rows.sort_by_key(|(w, _)| *w);
+    // Prima dimensione e tipo (sommando chi li condivide), poi lo SHA-256 tra chi concorda.
+    let mut shapes: Vec<(Weight, (i64, i64))> = Vec::new();
+    for (w, d) in &rows {
+        match shapes.iter_mut().find(|(_, s)| *s == (d.size, d.kind)) {
+            Some((t, _)) => *t = (t.0 + w.0, t.1 + w.1, t.2.max(w.2)),
+            None => shapes.push((*w, (d.size, d.kind))),
+        }
+    }
+    shapes.sort_by_key(|(w, _)| *w);
+    let (size, kind) = shapes.last().expect("almeno una").1;
+    let sha = rows
+        .iter()
+        .rev()
+        .filter(|(_, d)| (d.size, d.kind) == (size, kind))
+        .find_map(|(_, d)| d.sha);
+    c.execute(
+        "UPDATE releases SET
+             size = CASE WHEN lflags & ?6 AND kind = 0 THEN size ELSE ?2 END,
+             kind = CASE WHEN lflags & ?6 THEN kind ELSE ?3 END,
+             sha = CASE WHEN lflags & ?7 THEN sha ELSE ?4 END,
+             sk = CASE WHEN lflags & ?7 THEN sk ELSE ?5 END
+         WHERE id = ?1",
+        params![
+            rid,
+            size,
+            kind,
+            sha.as_ref().map(|s| &s[..]),
+            sha.as_ref().map(hk),
+            local_flags::VERIFIED as i64,
+            local_flags::SHA_VERIFIED as i64
+        ],
+    )?;
+    if rows.len() == 1 {
+        c.execute("UPDATE sources SET claim = 0 WHERE release = ?1", [rid])?;
+        c.execute("DELETE FROM claims WHERE release = ?1", [rid])?;
+    }
+    Ok(())
+}
+
 /// Aggiunte allo schema dopo la prima versione.
 fn migrate(c: &Connection) -> Result<()> {
     let has_evicted: bool = c
@@ -990,6 +1298,29 @@ fn migrate(c: &Connection) -> Result<()> {
              ALTER TABLE releases ADD COLUMN lflags INTEGER NOT NULL DEFAULT 0;",
         )?;
     }
+    let has_claim: bool = c
+        .prepare("SELECT 1 FROM pragma_table_info('sources') WHERE name = 'claim'")?
+        .exists([])?;
+    if !has_claim {
+        // Dichiarazione di ciascuna fonte (0: quella nella riga della release) e ora dell'ultima
+        // testa vista.
+        c.execute_batch(
+            "ALTER TABLE sources ADD COLUMN claim INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE publishers ADD COLUMN head_time INTEGER NOT NULL DEFAULT 0;",
+        )?;
+    }
+    c.execute_batch(
+        "CREATE TABLE IF NOT EXISTS claims (   -- solo dove le fonti dichiarano dati diversi
+             id      INTEGER PRIMARY KEY,
+             release INTEGER NOT NULL,
+             size    INTEGER NOT NULL,
+             kind    INTEGER NOT NULL,
+             sha     BLOB,
+             sk      INTEGER
+         );
+         CREATE INDEX IF NOT EXISTS claims_by_release ON claims(release);
+         CREATE INDEX IF NOT EXISTS claims_by_sk ON claims(sk) WHERE sk IS NOT NULL;",
+    )?;
     c.execute_batch(
         "CREATE INDEX IF NOT EXISTS releases_by_sk ON releases(sk) WHERE sk IS NOT NULL;",
     )?;
@@ -1347,7 +1678,9 @@ mod sha_tests {
         assert_eq!(hits[0].sha256, Some(sha));
         let q2: String = [5u8; 32].iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(db.search(&q2, now, 10).unwrap().len(), 1);
-        db.clear_sha(&[5; 32]).unwrap();
+        // Scaricato: lo SHA-256 vero è un altro, e solo chi ha mentito esce dalle fonti.
+        let liars = db.set_truth(&[5; 32], 0, Some(42), Some([8; 32])).unwrap();
+        assert_eq!(liars, vec![id.public()]);
         assert!(db.search(&q, now, 10).unwrap().is_empty());
     }
 }
@@ -1488,5 +1821,117 @@ mod space_tests {
             .unwrap()
             .iter()
             .all(|h| h.hash[0] >= 10));
+    }
+}
+
+#[cfg(test)]
+mod claim_tests {
+    use super::*;
+    use crate::catalog::Identity;
+    use crate::feed::{Block, Op};
+
+    const NOW: u64 = 1_800_000_000;
+
+    /// Un pubblicatore nuovo annuncia la release [5; 32] con questi dati.
+    fn publish(
+        db: &mut CatalogDb,
+        first_seen: u64,
+        size: u64,
+        kind: u8,
+        sha: Option<Bytes32>,
+    ) -> Bytes32 {
+        let dir = tempfile::tempdir().unwrap();
+        let id = Identity::load_or_create(dir.path()).unwrap();
+        db.publisher_id(&id.public(), first_seen).unwrap();
+        db.heartbeat(&id.public(), NOW, true).unwrap();
+        let op = Op::Add {
+            hash: [5; 32],
+            kind,
+            size,
+            name: "debian.iso".into(),
+            sha256: sha,
+            flags: 0,
+            ext: Vec::new(),
+        };
+        let b = Block::new(&id, 1, None, NOW, true, vec![op]).unwrap();
+        db.apply_block(&b, NOW).unwrap();
+        id.public()
+    }
+
+    fn hit(db: &CatalogDb) -> Hit {
+        db.search("debian", NOW, 10).unwrap().remove(0)
+    }
+
+    fn claims(db: &CatalogDb) -> i64 {
+        db.conn
+            .query_row("SELECT COUNT(*) FROM claims", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn chi_arriva_primo_non_decide_per_tutti() {
+        let mut db = CatalogDb::open_in_memory().unwrap();
+        let old = NOW - 10 * NEW_PUBLISHER_SECS;
+        // Tre pseudonimi appena nati arrivano prima, con dimensione, tipo e SHA-256 falsi.
+        for _ in 0..3 {
+            publish(&mut db, NOW, 999, 1, None);
+        }
+        assert_eq!((hit(&db).size, claims(&db)), (999, 0));
+        publish(&mut db, old, 42, 0, Some([6; 32]));
+        let h = hit(&db);
+        assert_eq!((h.size, h.kind, h.sha256), (42, 0, Some([6; 32])));
+        assert_eq!(h.sources, 4);
+        assert!(db.kind_disputed(&[5; 32]));
+    }
+
+    #[test]
+    fn sha_falso_non_copre_quello_vero() {
+        let mut db = CatalogDb::open_in_memory().unwrap();
+        let old = NOW - 10 * NEW_PUBLISHER_SECS;
+        let liar = publish(&mut db, old, 42, 0, Some([1; 32]));
+        let honest = publish(&mut db, old, 42, 0, Some([6; 32]));
+        publish(&mut db, old, 42, 0, None);
+        // Entrambi si trovano, ciascuno con la quota di chi lo dichiara.
+        for sha in [[1u8; 32], [6; 32]] {
+            let h = &db.search_hash(&sha, NOW).unwrap()[0];
+            assert_eq!((h.sha256, h.confidence, h.sources), (Some(sha), 50, 3));
+        }
+        let liars = db.set_truth(&[5; 32], 0, Some(42), Some([6; 32])).unwrap();
+        assert_eq!(liars, vec![liar]);
+        assert!(db.search_hash(&[1; 32], NOW).unwrap().is_empty());
+        assert_eq!(hit(&db).sources, 2);
+        assert!(db.publishers_of(&[5; 32], NOW).unwrap().contains(&honest));
+        // La verità non si sposta più: una nuova dichiarazione falsa non entra.
+        publish(&mut db, old, 42, 0, Some([1; 32]));
+        publish(&mut db, old, 7, 0, None);
+        publish(&mut db, old, 42, 0, None);
+        let h = hit(&db);
+        assert_eq!((h.sources, h.size, h.sha256), (3, 42, Some([6; 32])));
+        db.cleanup().unwrap();
+        assert_eq!(claims(&db), 0);
+    }
+
+    #[test]
+    fn la_discordanza_finisce_con_chi_l_ha_portata() {
+        let mut db = CatalogDb::open_in_memory().unwrap();
+        let bad = publish(&mut db, NOW - 5, 999, 0, None);
+        publish(&mut db, NOW, 42, 0, None);
+        assert_eq!((hit(&db).size, claims(&db)), (999, 2));
+        db.block_publisher(&bad).unwrap();
+        db.cleanup().unwrap();
+        assert_eq!((hit(&db).size, claims(&db)), (42, 0));
+    }
+
+    /// M3: una testa vera ma superata non spegne il pubblicatore.
+    #[test]
+    fn testa_vecchia_ignorata() {
+        let db = CatalogDb::open_in_memory().unwrap();
+        let p = [3u8; 32];
+        let now = local_now();
+        assert!(db.heartbeat(&p, now - 100, true).unwrap());
+        assert!(!db.heartbeat(&p, now - 200, false).unwrap());
+        assert!(db.is_online(&p, now));
+        assert!(db.heartbeat(&p, now - 50, false).unwrap());
+        assert!(!db.is_online(&p, now));
     }
 }

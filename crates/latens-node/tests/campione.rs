@@ -66,6 +66,7 @@ async fn campione_di_un_zip_cifrato_via_relay() {
         max_rounds: 2,
         max_size: Some(size),
         expected_size: Some(size),
+        admit: None,
         wallet: None,
         min_relays_to_spend: usize::MAX,
         hide_sizes: false,
