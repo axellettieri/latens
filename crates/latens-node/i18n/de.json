@@ -433,6 +433,7 @@
  "gui.st.cat_fail": "{0} Listen anderer Nutzer nicht heruntergeladen",
  "gui.st.cat_groups": "{0} Netzgruppen haben nicht geantwortet",
  "gui.st.cat_new": ", {0} neue Listen heruntergeladen",
+ "gui.st.cat_hidden": "deine Dateien werden spätestens um {0} für andere sichtbar (gewollte Wartezeit: schützt deine IP)",
  "gui.st.cat_own": "deine Freigaben sind im Netzkatalog (aktualisiert {0})",
  "gui.st.cat_own_err": "deine Freigaben sind noch nicht im Netzkatalog: {0}",
  "gui.st.cat_own_none": "deine Freigaben sind noch nicht im Netzkatalog",

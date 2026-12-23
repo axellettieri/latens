@@ -7,7 +7,7 @@ pub mod review;
 pub mod sampling;
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{atomic::Ordering, Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -373,6 +373,12 @@ pub struct App {
     inboxes: Mutex<HashMap<Bytes32, Bytes32>>,
     /// Route lette dalle caselle postali, con l'ora della lettura (si rileggono dopo poco).
     inbox_routes: Mutex<HashMap<Bytes32, (Vec<u8>, u64)>>,
+    /// Caselle che non hanno risposto da poco, con l'ora: si provano per ultime.
+    silent_boxes: Mutex<HashMap<Bytes32, u64>>,
+    /// Il nodo può mostrarsi nel catalogo (vedi [`crate::presence`]).
+    visible: tokio::sync::watch::Sender<bool>,
+    /// Il nostro relay è annunciato in rete; `None` finché non si sa.
+    relay_public: tokio::sync::watch::Sender<Option<bool>>,
     /// Pubblicatori accesi all'ultima lettura delle teste.
     online_publishers: Mutex<Vec<Bytes32>>,
     pub shares: Mutex<BTreeMap<PathBuf, ShareInfo>>,
@@ -493,6 +499,9 @@ impl App {
             inbox,
             inboxes: Mutex::new(HashMap::new()),
             inbox_routes: Mutex::new(HashMap::new()),
+            silent_boxes: Mutex::new(HashMap::new()),
+            visible: tokio::sync::watch::Sender::new(false),
+            relay_public: tokio::sync::watch::Sender::new(None),
             online_publishers: Mutex::new(Vec::new()),
             shares: Mutex::new(BTreeMap::new()),
             folders: Mutex::new(BTreeMap::new()),
@@ -544,6 +553,7 @@ impl App {
         tokio::spawn(app.clone().connect());
         tokio::spawn(app.clone().share_loop());
         tokio::spawn(app.clone().feed_loop());
+        tokio::spawn(app.clone().appear());
         tokio::spawn(app.clone().reachability_loop());
         tokio::spawn(app.clone().sampling_loop());
         Ok(app)
@@ -608,7 +618,7 @@ impl App {
                 let control = Control::Veilid(c);
                 self.relays
                     .spawn_refresh(control.clone(), DIRECTORY_REFRESH_EVERY);
-                tokio::spawn(self.inbox.clone().run(control.clone()));
+                tokio::spawn(self.inbox.clone().run(control.clone(), self.visible.subscribe()));
                 let _ = self.control.set(control);
                 // Appena connessi: ritira le voci rimaste da un avvio precedente che non
                 // corrispondono più a file condivisi (attende la prima scansione).
@@ -640,6 +650,7 @@ impl App {
             {
                 Ok(Ok(id)) => Arc::new(id),
                 Ok(Err(e)) => {
+                    self.relay_public.send_replace(Some(false));
                     return self.set_relay(
                         false,
                         None,
@@ -650,6 +661,7 @@ impl App {
                     )
                 }
                 Err(e) => {
+                    self.relay_public.send_replace(Some(false));
                     return self.set_relay(
                         false,
                         None,
@@ -687,6 +699,7 @@ impl App {
 
             let Some(url) = candidate else {
                 self.stop_relay().await;
+                self.relay_public.send_replace(Some(false));
                 self.set_relay(false, None, crate::tr!("cli.app.no_public_address").into());
                 tokio::time::sleep(REACH_EVERY).await;
                 continue;
@@ -698,6 +711,7 @@ impl App {
                 Arc::new(move |m: &[u8]| id.sign(m))
             };
             if let Err(e) = self.ensure_relay(port, limit, total, &url, signer).await {
+                self.relay_public.send_replace(Some(false));
                 self.set_relay(
                     false,
                     None,
@@ -758,6 +772,7 @@ impl App {
                 // inoltrata a lui). Non è il nostro relay: niente annuncio.
                 if res == Some(true) && self.relay_connections() == before {
                     verified = None;
+                    self.relay_public.send_replace(Some(false));
                     let port = self.config.lock().unwrap().relay_port;
                     self.set_relay(
                         true,
@@ -775,6 +790,7 @@ impl App {
                 }
             };
 
+            self.relay_public.send_replace(Some(reachable));
             if reachable {
                 verified = Some((url.clone(), std::time::Instant::now()));
                 if let Err(e) = publisher.publish(&control, &self.relays).await
@@ -957,8 +973,9 @@ impl App {
         let Some(control) = self.control.get().cloned() else {
             return;
         };
-        // Segnale "spento": le nostre release risultano subito non scaricabili.
-        let _ = tokio::time::timeout(Duration::from_secs(10), self.publish_own_head(false)).await;
+        // Nessun segnale "spento": comparirebbe nello stesso momento in cui sparisce il relay,
+        // e legherebbe lo pseudonimo al suo IP. La testa scade da sola, insieme a quelle di
+        // tutti gli altri che si sono spenti nello stesso slot (vedi `crate::presence`).
         let all: Vec<Announced> = self
             .announced
             .lock()
@@ -1696,7 +1713,14 @@ impl App {
         // Ordine casuale: il carico si divide fra le fonti.
         crate::control::count("direct_with_inbox", boxes.len());
         let k = random_key();
-        boxes.sort_by_key(|(_, b)| *blake3::keyed_hash(&k, b).as_bytes());
+        // Chi non ha risposto da poco (spento, ma nel catalogo fino a fine slot) va in fondo.
+        let silent = self.silent_now();
+        boxes.sort_by_key(|(_, b)| {
+            (
+                silent.contains(b),
+                *blake3::keyed_hash(&k, b).as_bytes(),
+            )
+        });
         boxes.truncate(DIRECT_SOURCES);
         let keys = boxes.iter().map(|(_, b)| *b).collect();
         let found = self.find_inbox_routes(control, keys).await;
@@ -1719,6 +1743,14 @@ impl App {
         let mut found = self.find_inbox_routes(control, boxes.clone()).await;
         // Nell'ordine dato (per i registri l'autore è il primo).
         boxes.iter().filter_map(|b| found.remove(b)).collect()
+    }
+
+    /// Caselle che non hanno risposto negli ultimi [`crate::inbox::SILENT_SECS`].
+    fn silent_now(&self) -> HashSet<Bytes32> {
+        let now = now_secs();
+        let mut m = self.silent_boxes.lock().unwrap();
+        m.retain(|_, t| now.saturating_sub(*t) < crate::inbox::SILENT_SECS);
+        m.keys().copied().collect()
     }
 
     async fn find_inbox_routes(
@@ -1756,7 +1788,13 @@ impl App {
             }
         }
         while let Some(r) = lookups.join_next().await {
-            if let Ok((b, Some(route))) = r {
+            let Ok((b, route)) = r else { continue };
+            // La casella dà ancora la route che non ha risposto: il nodo è spento.
+            let Some(route) = route.filter(|r| !crate::inbox::dead_recently(r)) else {
+                self.silent_boxes.lock().unwrap().insert(b, now_secs());
+                continue;
+            };
+            {
                 self.inbox_routes
                     .lock()
                     .unwrap()
@@ -1827,6 +1865,7 @@ impl App {
         } else {
             self.direct_routes(&control, hash.as_bytes()).await
         };
+        let direct_routes = direct.clone();
         let places = [self.data_dir.clone(), folder.clone()];
         let opts = FetchOptions {
             direct,
@@ -1944,8 +1983,15 @@ impl App {
         match &result {
             Ok(_) => self.reputation.record_ok(hash.as_bytes(), &pubs),
             // Nessuno ha mai risposto: chi lo ha annunciato non lo aveva (o non c'è più). Conta
-            // solo per chi è stato interrogato davvero, alla sua casella.
+            // solo per chi è stato interrogato davvero, alla sua casella, e ha risposto: chi si è
+            // spento resta nel catalogo fino a fine slot, e non è colpa sua.
             Err(e) if is_error::<NoProvider>(e) => {
+                let asked: Vec<Bytes32> = asked
+                    .iter()
+                    .zip(&direct_routes)
+                    .filter(|(_, r)| !crate::inbox::dead_since(r, 0))
+                    .map(|(p, _)| *p)
+                    .collect();
                 self.reputation.record_ghost(hash.as_bytes(), &asked)
             }
             Err(_) => {}

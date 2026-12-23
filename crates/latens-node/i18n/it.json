@@ -433,6 +433,7 @@
  "gui.st.cat_fail": "{0} elenchi di altri utenti non scaricati",
  "gui.st.cat_groups": "{0} gruppi della rete non hanno risposto",
  "gui.st.cat_new": ", {0} elenchi nuovi scaricati",
+ "gui.st.cat_hidden": "i tuoi file saranno visibili agli altri entro le {0} (attesa voluta: protegge il tuo IP)",
  "gui.st.cat_own": "le tue condivisioni sono nel catalogo della rete (aggiornate {0})",
  "gui.st.cat_own_err": "le tue condivisioni non sono ancora nel catalogo della rete: {0}",
  "gui.st.cat_own_none": "le tue condivisioni non sono ancora nel catalogo della rete",

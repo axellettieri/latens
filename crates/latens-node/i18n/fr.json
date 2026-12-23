@@ -433,6 +433,7 @@
  "gui.st.cat_fail": "{0} listes d'autres utilisateurs non téléchargées",
  "gui.st.cat_groups": "{0} groupes du réseau n'ont pas répondu",
  "gui.st.cat_new": ", {0} nouvelles listes téléchargées",
+ "gui.st.cat_hidden": "vos fichiers seront visibles par les autres d'ici {0} (attente voulue : elle protège votre IP)",
  "gui.st.cat_own": "tes partages sont dans le catalogue du réseau (mis à jour {0})",
  "gui.st.cat_own_err": "tes partages ne sont pas encore dans le catalogue du réseau : {0}",
  "gui.st.cat_own_none": "tes partages ne sont pas encore dans le catalogue du réseau",

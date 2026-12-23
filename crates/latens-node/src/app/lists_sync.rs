@@ -189,7 +189,7 @@ impl App {
             self.apply_lists();
             let me = self.clone();
             tokio::spawn(async move {
-                let _ = me.publish_own_head(true).await;
+                let _ = me.publish_own_head().await;
             });
         }
         Ok(())

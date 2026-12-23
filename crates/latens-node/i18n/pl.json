@@ -433,6 +433,7 @@
  "gui.st.cat_fail": "nie pobrano {0} list innych użytkowników",
  "gui.st.cat_groups": "{0} grup sieci nie odpowiedziało",
  "gui.st.cat_new": ", pobrano {0} nowych list",
+ "gui.st.cat_hidden": "twoje pliki będą widoczne dla innych najpóźniej o {0} (celowe oczekiwanie: chroni twój adres IP)",
  "gui.st.cat_own": "twoje udostępnienia są w katalogu sieci (zaktualizowane {0})",
  "gui.st.cat_own_err": "twoich udostępnień nie ma jeszcze w katalogu sieci: {0}",
  "gui.st.cat_own_none": "twoich udostępnień nie ma jeszcze w katalogu sieci",

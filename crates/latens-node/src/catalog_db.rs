@@ -15,8 +15,6 @@ pub const MAX_SOURCES_PER_PUBLISHER: u64 = 50_000;
 /// Voci al massimo per un pubblicatore visto da meno di [`NEW_PUBLISHER_SECS`].
 pub const MAX_SOURCES_NEW_PUBLISHER: u64 = 1_000;
 pub const NEW_PUBLISHER_SECS: u64 = 24 * 3600;
-/// Un pubblicatore è vivo se il suo ultimo segnale ha meno di questi secondi (2 periodi da 3 ore).
-pub const LIVENESS_SECS: u64 = 6 * 3600;
 /// Blocchi altrui conservati e serviti al massimo per pubblicatore.
 pub const MAX_KEPT_BLOCKS_PER_PUBLISHER: u64 = 128;
 /// Lo stesso per i pubblicatori visti da meno di [`NEW_PUBLISHER_SECS`].
@@ -448,7 +446,7 @@ impl CatalogDb {
         self.conn
             .query_row(
                 "SELECT online = 1 AND last_seen >= ?2 FROM publishers WHERE pubkey = ?1",
-                params![&pubkey[..], now.saturating_sub(LIVENESS_SECS) as i64],
+                params![&pubkey[..], crate::presence::alive_since(now) as i64],
                 |r| r.get(0),
             )
             .unwrap_or(false)
@@ -564,7 +562,7 @@ impl CatalogDb {
         if self.used_bytes() <= cap {
             return Ok(out);
         }
-        let alive_since = now.saturating_sub(LIVENESS_SECS) as i64;
+        let alive_since = crate::presence::alive_since(now) as i64;
         // (id, spento, ultima volta visto, quota ridondante, release uniche)
         let mut stmt = self.conn.prepare(
             "SELECT p.id,
@@ -632,7 +630,7 @@ impl CatalogDb {
     /// accenti; contano solo le fonti di pubblicatori vivi e non bloccati.
     /// Release con questo hash BLAKE3 o con questo SHA-256 dichiarato, se hanno fonti vive.
     pub fn search_hash(&self, h: &Bytes32, now: u64) -> Result<Vec<Hit>> {
-        let alive_since = now.saturating_sub(LIVENESS_SECS) as i64;
+        let alive_since = crate::presence::alive_since(now) as i64;
         // `said`: fonti vive che dichiarano uno SHA-256; `same`: quelle che dichiarano questo.
         let mut stmt = self.conn.prepare(
             "WITH cand AS (
@@ -791,7 +789,7 @@ impl CatalogDb {
     /// Release del catalogo non ancora campionate, con fonti vive: (hash, dimensione, tipo).
     /// Prima le più diffuse (quelle che più persone troveranno).
     pub fn to_sample(&self, now: u64, limit: usize) -> Result<Vec<(Bytes32, u64, u8)>> {
-        let alive_since = now.saturating_sub(LIVENESS_SECS) as i64;
+        let alive_since = crate::presence::alive_since(now) as i64;
         let mut st = self.conn.prepare(
             "SELECT r.hash, r.size, r.kind FROM releases r
              JOIN sources s ON s.release = r.id JOIN publishers p ON p.id = s.publisher
@@ -928,7 +926,7 @@ impl CatalogDb {
         let Some(fts) = fts_query(query) else {
             return Ok(Vec::new());
         };
-        let alive_since = now.saturating_sub(LIVENESS_SECS) as i64;
+        let alive_since = crate::presence::alive_since(now) as i64;
         let mut stmt = self.conn.prepare(
             // Solo i nomi migliori secondo FTS5 (bm25): con parole comunissime le
             // corrispondenze sono centinaia di migliaia, e la confidenza si calcola su tutte.
@@ -983,7 +981,7 @@ impl CatalogDb {
 
     /// Pubblicatori vivi (non bloccati) di un contenuto: per la reputazione locale.
     pub fn publishers_of(&self, hash: &Bytes32, now: u64) -> Result<Vec<Bytes32>> {
-        let alive_since = now.saturating_sub(LIVENESS_SECS) as i64;
+        let alive_since = crate::presence::alive_since(now) as i64;
         let mut stmt = self.conn.prepare(
             "SELECT p.pubkey FROM sources s
              JOIN releases r ON r.id = s.release JOIN publishers p ON p.id = s.publisher
@@ -1036,7 +1034,7 @@ impl CatalogDb {
     /// Quello che si può scaricare adesso: release con almeno una fonte accesa, la loro
     /// dimensione totale, pubblicatori accesi.
     pub fn available(&self, now: u64) -> Result<(u64, u64, u64)> {
-        let alive_since = now.saturating_sub(LIVENESS_SECS) as i64;
+        let alive_since = crate::presence::alive_since(now) as i64;
         Ok(self.conn.query_row(
             "WITH live AS (SELECT id FROM publishers
                            WHERE online = 1 AND blocked = 0 AND last_seen >= ?1)
@@ -1456,7 +1454,7 @@ mod tests {
         assert_eq!(db.search("film", NOW, 50).unwrap()[0].sources, 1);
         // b è troppo vecchio: niente risultati.
         assert!(db
-            .search("film", NOW + LIVENESS_SECS + 1, 50)
+            .search("film", NOW + 2 * crate::presence::SLOT_SECS, 50)
             .unwrap()
             .is_empty());
         // b bloccato: sparisce anche dai nomi.

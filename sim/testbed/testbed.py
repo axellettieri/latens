@@ -373,6 +373,9 @@ def start_bootstraps(args, key, root, rng):
 def env_for():
     env = dict(os.environ)
     env["LATENS_LANG"] = "en"
+    # Le prove durano meno di uno slot: i nodi compaiono subito (vedi presence.rs). Attesa vera:
+    # --varianti nome~LATENS_APPEAR_NOW=0
+    env.setdefault("LATENS_APPEAR_NOW", "1")
     env["RUST_LOG"] = env.get("RUST_LOG", "warn")
     return env
 

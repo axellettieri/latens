@@ -25,7 +25,9 @@ pub const REFRESH: Duration = Duration::from_secs(30 * 60);
 /// Un percorso sostituito resta in ascolto ancora un po', per chi l'ha appena letto.
 const OVERLAP: Duration = Duration::from_secs(5 * 60);
 /// Voce più vecchia di così: il pubblicatore ha smesso di rinnovarla (spento o sparito).
-const MAX_AGE_SECS: u64 = 2 * 30 * 60 + 5 * 60;
+const MAX_AGE_SECS: u64 = 90 * 60;
+/// L'ora nel record è arrotondata: non dice quando il nodo si è acceso.
+const TIME_STEP: u64 = 10 * 60;
 /// Richieste accettate al minuto in tutto; oltre, "occupato" (chi scarica passa alla tabella).
 const MAX_PER_MINUTE: u32 = 240;
 /// Dimensione massima di una richiesta cifrata (quelle vere stanno sotto i 2 KB).
@@ -96,15 +98,22 @@ impl Inbox {
     }
 
     /// Tiene la casella aperta: un percorso nuovo ogni [`REFRESH`], pubblicato nel record.
-    /// Non termina.
-    pub async fn run(self: Arc<Self>, control: Control) {
+    /// Comincia quando `visible` diventa vero (vedi [`crate::presence`]). Non termina.
+    pub async fn run(
+        self: Arc<Self>,
+        control: Control,
+        mut visible: tokio::sync::watch::Receiver<bool>,
+    ) {
         let rate = Arc::new(Mutex::new((Instant::now(), 0u32)));
         loop {
+            if visible.wait_for(|v| *v).await.is_err() {
+                return;
+            }
             match control.listen().await {
                 Ok(listener) => {
                     let entry = Entry {
                         version: INBOX_VERSION,
-                        time: now(),
+                        time: now() / TIME_STEP * TIME_STEP,
                         route: listener.route.clone(),
                     };
                     let written = control
@@ -113,11 +122,14 @@ impl Inbox {
                     if let Err(e) = &written {
                         eprintln!("{}", crate::tr!("cli.inbox.write_failed", format!("{e:#}")));
                     }
-                    let until = Instant::now() + REFRESH + OVERLAP;
+                    // Periodo irregolare (±30%): la cadenza non deve rivelare l'ora di avvio.
+                    let refresh =
+                        REFRESH * 7 / 10 + crate::presence::random_up_to(REFRESH * 6 / 10);
+                    let until = Instant::now() + refresh + OVERLAP;
                     let mut served =
                         tokio::spawn(serve(control.clone(), listener, until, rate.clone()));
                     // Scrittura fallita: si riprova presto, non fra mezz'ora.
-                    let wait = if written.is_ok() { REFRESH } else { Duration::from_secs(60) };
+                    let wait = if written.is_ok() { refresh } else { Duration::from_secs(60) };
                     // Se la route muore prima (Veilid la chiude), se ne pubblica subito un'altra.
                     tokio::select! {
                         _ = tokio::time::sleep(wait) => {}
@@ -247,6 +259,15 @@ pub fn mark_dead_hash(h: &[u8; 32]) {
     }
     m.insert(*h, now);
 }
+
+/// La route non ha risposto da poco: inutile riprovarla subito.
+pub fn dead_recently(route: &[u8]) -> bool {
+    dead_since(route, crate::app::now_secs().saturating_sub(SILENT_SECS))
+}
+
+/// Per quanto una casella che non risponde si lascia per ultima: chi si è spento resta nel
+/// catalogo fino alla fine dello slot, e chi scarica non deve aspettarlo ogni volta.
+pub const SILENT_SECS: u64 = 20 * 60;
 
 /// Vero se la route non ha risposto dopo `since` (secondi Unix).
 pub fn dead_since(route: &[u8], since: u64) -> bool {

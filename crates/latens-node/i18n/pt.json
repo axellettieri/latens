@@ -433,6 +433,7 @@
  "gui.st.cat_fail": "{0} listas de outros utilizadores não transferidas",
  "gui.st.cat_groups": "{0} grupos da rede não responderam",
  "gui.st.cat_new": ", {0} novas listas transferidas",
+ "gui.st.cat_hidden": "os teus ficheiros ficarão visíveis para os outros até às {0} (espera intencional: protege o teu IP)",
  "gui.st.cat_own": "as tuas partilhas estão no catálogo da rede (atualizadas {0})",
  "gui.st.cat_own_err": "as tuas partilhas ainda não estão no catálogo da rede: {0}",
  "gui.st.cat_own_none": "as tuas partilhas ainda não estão no catálogo da rede",

@@ -59,7 +59,12 @@ async fn caso(table: bool) {
     let dir = tempfile::tempdir().unwrap();
     let ib = Arc::new(Inbox::load_or_create(dir.path()).unwrap());
     let public = ib.public();
-    let run = tokio::spawn(ib.run(control.clone()));
+    let (visible, rx) = tokio::sync::watch::channel(false);
+    let run = tokio::spawn(ib.run(control.clone(), rx));
+    // A3: finché il nodo non può mostrarsi, la casella non è in rete.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(inbox::lookup(&control, &public).await.is_none());
+    visible.send_replace(true);
     let mut route = None;
     for _ in 0..50 {
         route = inbox::lookup(&control, &public).await;

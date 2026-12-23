@@ -48,8 +48,9 @@ pub fn inbox_in(ext: &[(u16, Vec<u8>)]) -> Option<Bytes32> {
 pub const HEAD_SHARDS: u16 = 8;
 /// Una testa più vecchia di così non conta più: la sua casella si può riusare.
 pub const HEAD_MAX_AGE_SECS: u64 = 7 * 24 * 3600;
-/// Ogni quanto si riscrive la testa anche senza modifiche (segnale di vita).
-pub const HEARTBEAT_SECS: u64 = 3 * 3600;
+/// Ogni quanto riscrive la testa chi non segue gli slot (comandi `share` e `publish`): almeno
+/// una volta per slot.
+pub const HEARTBEAT_SECS: u64 = crate::presence::SLOT_SECS * 3 / 4;
 
 /// La testa del registro di un pubblicatore.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

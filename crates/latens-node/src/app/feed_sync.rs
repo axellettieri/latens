@@ -14,7 +14,8 @@ use serde::{Deserialize, Serialize};
 use super::{now_secs, App};
 use crate::catalog_db::Applied;
 use crate::feed::{build_blocks, Block, Op, MAX_BLOCK_BYTES};
-use crate::heads::{self, Head, HEARTBEAT_SECS};
+use crate::heads::{self, Head};
+use crate::presence;
 use crate::session::{fetch, FetchOptions};
 
 /// File con lo stato del nostro registro.
@@ -23,6 +24,10 @@ pub(super) const FEED_FILE: &str = "registro.json";
 pub(super) const CATALOG_DB_FILE: &str = "catalogo.sqlite";
 /// Ogni quanto si leggono le teste degli altri.
 const SYNC_EVERY: Duration = Duration::from_secs(10 * 60);
+/// Passo con cui si guarda l'orologio di sistema (che va avanti anche a computer sospeso).
+const CLOCK_STEP: Duration = Duration::from_secs(30);
+/// Quanto si aspetta per sapere se questo nodo fa da relay.
+const RELAY_DECISION: Duration = Duration::from_secs(10 * 60);
 /// Registri copiati in parallelo.
 const FETCH_PARALLEL: usize = 4;
 /// Byte di blocchi al massimo per un registro (tetto contro lo spam).
@@ -35,6 +40,9 @@ const SNAPSHOT_AFTER_BLOCKS: u64 = 100;
 pub struct CatalogStatus {
     /// Sequenza del nostro registro.
     pub own_seq: u64,
+    /// La nostra testa non è ancora in rete: comparirà al più tardi a quest'ora (unix). Vedi
+    /// [`crate::presence`].
+    pub hidden_until: Option<u64>,
     /// Ultima pubblicazione della nostra testa riuscita (unix) e ultimo errore.
     pub head_published: Option<u64>,
     pub head_error: Option<String>,
@@ -85,6 +93,9 @@ pub struct LocalFeed {
     pub removed_since_snapshot: u64,
     /// Casella della nostra testa nella directory.
     pub head_slot: Option<(u16, u16)>,
+    /// Ora (inizio dello slot) e sequenza dell'ultima testa scritta.
+    #[serde(default)]
+    pub last_head: Option<(u64, u64)>,
     /// SHA-256 annunciato per ciascuna voce (hash esadecimale → SHA-256 esadecimale).
     #[serde(default)]
     pub sha: BTreeMap<String, String>,
@@ -108,6 +119,17 @@ impl LocalFeed {
         if let Ok(b) = serde_json::to_vec(self) {
             let _ = std::fs::write(dir.join(FEED_FILE), b);
         }
+    }
+}
+
+/// Aspetta un'ora dell'orologio di sistema.
+async fn sleep_until(t: u64) {
+    loop {
+        let left = t.saturating_sub(now_secs());
+        if left == 0 {
+            return;
+        }
+        tokio::time::sleep(CLOCK_STEP.min(Duration::from_secs(left))).await;
     }
 }
 
@@ -238,7 +260,14 @@ impl App {
             ops
         };
         let prev = if snapshot { None } else { feed.last_block };
-        let blocks = build_blocks(&self.identity, feed.seq + 1, prev, now, snapshot, ops)?;
+        let blocks = build_blocks(
+            &self.identity,
+            feed.seq + 1,
+            prev,
+            presence::slot_start(now),
+            snapshot,
+            ops,
+        )?;
         if snapshot {
             // I blocchi vecchi non servono più a nessuno.
             for old in std::mem::take(&mut feed.blocks) {
@@ -280,14 +309,18 @@ impl App {
         feed.flags = flag_map;
         feed.save(&self.data_dir);
         *self.feed.lock().unwrap() = feed;
-        self.publish_own_head(true).await
+        self.publish_own_head().await
     }
 
-    /// Scrive la nostra testa (segnale di vita incluso).
-    pub(super) async fn publish_own_head(&self, online: bool) -> Result<()> {
+    /// Scrive la nostra testa (segnale di vita incluso). Finché il nodo non può ancora
+    /// mostrarsi non fa nulla: la testa parte quando compare.
+    pub(super) async fn publish_own_head(&self) -> Result<()> {
         let Some(control) = self.control.get().cloned() else {
             return Ok(());
         };
+        if !*self.visible.borrow() {
+            return Ok(());
+        }
         let feed = self.feed.lock().unwrap().clone();
         let now = now_secs();
         let head = Head::with_ext(
@@ -295,8 +328,8 @@ impl App {
             feed.seq,
             feed.last_block,
             feed.snapshot,
-            now,
-            online,
+            presence::slot_start(now),
+            true,
             {
                 let mut ext = self.list_pointers_ext();
                 ext.push((heads::HEAD_EXT_INBOX, self.inbox.public().to_vec()));
@@ -317,8 +350,10 @@ impl App {
         }
         let slot = res?;
         let mut f = self.feed.lock().unwrap();
-        if f.head_slot != Some(slot) {
+        let written = Some((head.time, head.seq));
+        if f.head_slot != Some(slot) || f.last_head != written {
             f.head_slot = Some(slot);
+            f.last_head = written;
             f.save(&self.data_dir);
         }
         Ok(())
@@ -340,6 +375,74 @@ impl App {
         st.available_bytes = avail_bytes;
         st.live_publishers = live_publishers;
         st.version = env!("CARGO_PKG_VERSION").to_string();
+    }
+
+    /// Decide quando il nodo può mostrarsi nel catalogo (testa e casella postale). Cercare e
+    /// scaricare funzionano da subito. Vedi [`crate::presence`]. Non termina.
+    pub(super) async fn appear(self: Arc<Self>) {
+        while self.control.get().is_none() {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        loop {
+            if crate::control::diag_env("LATENS_APPEAR_NOW").is_ok_and(|v| v == "1") {
+                // Banco di prova: subito.
+            } else {
+                self.wait_to_appear().await;
+            }
+            self.catalog_status.lock().unwrap().hidden_until = None;
+            self.visible.send_replace(true);
+            // Un computer sospeso per ore si riaccende con il relay: è come un avvio.
+            loop {
+                let before = now_secs();
+                tokio::time::sleep(CLOCK_STEP).await;
+                let now = now_secs();
+                if now.saturating_sub(before) > 10 * CLOCK_STEP.as_secs() && !self.head_alive(now) {
+                    break;
+                }
+            }
+            self.visible.send_replace(false);
+        }
+    }
+
+    /// La nostra ultima testa è ancora valida per gli altri.
+    fn head_alive(&self, now: u64) -> bool {
+        let last = self.feed.lock().unwrap().last_head;
+        last.is_some_and(|(t, _)| t >= presence::alive_since(now))
+    }
+
+    async fn wait_to_appear(&self) {
+        let hide = |until: u64| {
+            self.catalog_status.lock().unwrap().hidden_until = Some(until);
+        };
+        // Solo chi fa da relay mostra il proprio IP; nel dubbio si aspetta.
+        let mut relay = self.relay_public.subscribe();
+        let known = tokio::time::timeout(RELAY_DECISION, relay.wait_for(|r| r.is_some())).await;
+        if matches!(known.map(|r| r.map(|v| *v)), Ok(Ok(Some(false)))) {
+            return;
+        }
+        let now = now_secs();
+        if self.head_alive(now) {
+            // Riavvio breve: la testa è ancora valida, gli altri non hanno visto nulla.
+            hide(now + presence::RESTART_SPREAD.as_secs());
+            sleep_until(now + presence::random_up_to(presence::RESTART_SPREAD).as_secs()).await;
+            return;
+        }
+        let nodes = || -> std::collections::HashSet<Bytes32> {
+            self.relays.announces().iter().map(|a| a.node).collect()
+        };
+        let before = nodes();
+        let mut slot = presence::slot_start(now) + presence::SLOT_SECS;
+        for last_try in [false, true] {
+            let spread = presence::APPEAR_SPREAD;
+            hide(slot + spread.as_secs());
+            sleep_until(slot + presence::random_up_to(spread).as_secs()).await;
+            let live = nodes();
+            let fresh = live.difference(&before).count();
+            if last_try || presence::enough_company(fresh, live.len()) {
+                return;
+            }
+            slot += presence::SLOT_SECS;
+        }
     }
 
     pub(super) async fn feed_loop(self: Arc<Self>) {
@@ -373,25 +476,42 @@ impl App {
         while self.control.get().is_none() {
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
-        let mut last_heartbeat = 0u64;
+        let key = super::random_key();
+        let mut visible = self.visible.subscribe();
         loop {
             if self.control.get().is_some() {
+                // Una testa per slot, in un momento casuale; subito se la nostra è scaduta o se
+                // il registro è cambiato mentre il nodo non era ancora visibile.
                 let now = now_secs();
-                if now.saturating_sub(last_heartbeat) >= HEARTBEAT_SECS
-                    && self.publish_own_head(true).await.is_ok()
-                {
-                    last_heartbeat = now;
+                let slot = presence::slot_start(now);
+                let (last, seq) = {
+                    let f = self.feed.lock().unwrap();
+                    (f.last_head, f.seq)
+                };
+                let due = match last {
+                    Some((t, s)) => {
+                        s != seq
+                            || t < presence::alive_since(now)
+                            || (t < slot && now >= presence::write_at(&key, slot))
+                    }
+                    None => true,
+                };
+                if due {
+                    let _ = self.publish_own_head().await;
                 }
                 // La nostra testa non c'è più, o è una superata (casella sovrascritta da qualcun
                 // altro, anche apposta): si riscrive subito invece di aspettare il segnale di vita.
-                if self.sync_catalog().await
-                    && now_secs().saturating_sub(last_heartbeat) > 120
-                    && self.publish_own_head(true).await.is_ok()
-                {
-                    last_heartbeat = now_secs();
+                if self.sync_catalog().await {
+                    let wrote = self.catalog_status.lock().unwrap().head_published;
+                    if wrote.is_none_or(|t| now_secs().saturating_sub(t) > 120) {
+                        let _ = self.publish_own_head().await;
+                    }
                 }
             }
-            tokio::time::sleep(SYNC_EVERY).await;
+            tokio::select! {
+                _ = tokio::time::sleep(SYNC_EVERY) => {}
+                _ = visible.changed() => {}
+            }
         }
     }
 
@@ -402,7 +522,7 @@ impl App {
             return false;
         };
         let now = now_secs();
-        let own_time = self.catalog_status.lock().unwrap().head_published;
+        let own_head = self.feed.lock().unwrap().last_head;
         let (all, failed, foreign) = heads::read_all(&control, now, 8).await;
         let seen = all.len();
         let me = self.identity.public();
@@ -411,7 +531,7 @@ impl App {
         let own_missing = failed == 0
             && !all
                 .iter()
-                .any(|h| h.publisher == me && own_time.is_none_or(|t| h.time >= t));
+                .any(|h| h.publisher == me && own_head.is_none_or(|w| (h.time, h.seq) >= w));
         // Le teste superate degli altri si ignorano: vale l'ultima già vista.
         let (all, stale): (Vec<Head>, Vec<Head>) = {
             let db = self.catalog_db.lock().unwrap();

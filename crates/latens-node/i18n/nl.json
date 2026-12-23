@@ -433,6 +433,7 @@
  "gui.st.cat_fail": "{0} lijsten van andere gebruikers niet gedownload",
  "gui.st.cat_groups": "{0} netwerkgroepen hebben niet geantwoord",
  "gui.st.cat_new": ", {0} nieuwe lijsten gedownload",
+ "gui.st.cat_hidden": "je bestanden zijn uiterlijk om {0} zichtbaar voor anderen (bewuste wachttijd: beschermt je IP)",
  "gui.st.cat_own": "je gedeelde bestanden staan in de netwerkcatalogus (bijgewerkt {0})",
  "gui.st.cat_own_err": "je gedeelde bestanden staan nog niet in de netwerkcatalogus: {0}",
  "gui.st.cat_own_none": "je gedeelde bestanden staan nog niet in de netwerkcatalogus",

@@ -433,6 +433,7 @@
  "gui.st.cat_fail": "{0} listas de otros usuarios no descargadas",
  "gui.st.cat_groups": "{0} grupos de la red no respondieron",
  "gui.st.cat_new": ", {0} listas nuevas descargadas",
+ "gui.st.cat_hidden": "tus archivos serán visibles para los demás antes de las {0} (espera intencionada: protege tu IP)",
  "gui.st.cat_own": "tus archivos compartidos están en el catálogo de la red (actualizados {0})",
  "gui.st.cat_own_err": "tus archivos compartidos aún no están en el catálogo de la red: {0}",
  "gui.st.cat_own_none": "tus archivos compartidos aún no están en el catálogo de la red",

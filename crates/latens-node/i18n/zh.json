@@ -433,6 +433,7 @@
  "gui.st.cat_fail": "{0} 个其他用户的列表未能下载",
  "gui.st.cat_groups": "{0} 个网络组没有响应",
  "gui.st.cat_new": "，下载了 {0} 个新列表",
+ "gui.st.cat_hidden": "您的文件最迟将于 {0} 对其他人可见（有意等待：保护您的 IP）",
  "gui.st.cat_own": "你的共享已在网络目录中（{0} 更新）",
  "gui.st.cat_own_err": "你的共享尚未进入网络目录：{0}",
  "gui.st.cat_own_none": "你的共享尚未进入网络目录",

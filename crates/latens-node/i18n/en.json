@@ -433,6 +433,7 @@
  "gui.st.cat_fail": "{0} lists of other users not downloaded",
  "gui.st.cat_groups": "{0} network groups did not answer",
  "gui.st.cat_new": ", {0} new lists downloaded",
+ "gui.st.cat_hidden": "your files will be visible to others by {0} (deliberate wait: it protects your IP)",
  "gui.st.cat_own": "your shares are in the network catalog (updated {0})",
  "gui.st.cat_own_err": "your shares are not in the network catalog yet: {0}",
  "gui.st.cat_own_none": "your shares are not in the network catalog yet",
