@@ -473,7 +473,15 @@ pub fn decode_token(b: &[u8]) -> Option<Token> {
 /// le richieste aspettano: prima quelle con un gettone valido, poi le altre.
 pub struct UploadSlots {
     state: Mutex<SlotState>,
+    /// Trattative aperte senza ancora una connessione: contate a parte, perché una richiesta
+    /// non costa nulla e chi non si presenta non deve occupare i posti in upload.
+    talks: Arc<tokio::sync::Semaphore>,
 }
+
+/// Trattative contemporanee senza connessione al massimo.
+const MAX_TALKS: usize = 32;
+/// Richieste in coda senza gettone al massimo.
+const MAX_QUEUE: usize = 64;
 
 struct SlotState {
     free: usize,
@@ -503,7 +511,23 @@ impl UploadSlots {
                 priority: VecDeque::new(),
                 normal: VecDeque::new(),
             }),
+            talks: Arc::new(tokio::sync::Semaphore::new(MAX_TALKS)),
         })
+    }
+
+    /// Permesso di aprire una trattativa; `None` = ce ne sono già troppe.
+    pub fn try_talk(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.talks.clone().try_acquire_owned().ok()
+    }
+
+    pub fn full(&self) -> bool {
+        self.state.lock().unwrap().free == 0
+    }
+
+    /// La coda di chi non ha un gettone è già troppo lunga.
+    pub fn queue_full(&self) -> bool {
+        let st = self.state.lock().unwrap();
+        st.normal.iter().filter(|tx| !tx.is_closed()).count() >= MAX_QUEUE
     }
 
     pub fn try_acquire(self: &Arc<Self>) -> Option<SlotPermit> {

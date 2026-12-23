@@ -55,6 +55,18 @@ const REQUEST_MAX_AGE: Duration = Duration::from_secs(180);
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(3 * 60 * 60);
 /// Quanto il fornitore aspetta il richiedente su un relay prima di passare al successivo.
 const CONNECT_WAIT: Duration = Duration::from_secs(45);
+/// Quanto il richiedente cerca il fornitore sul relay estratto.
+const PEER_WAIT: Duration = Duration::from_secs(60);
+/// Il fornitore segue una richiesta di cambio solo dopo questo tempo dalla connessione: un
+/// richiedente onesto cambia quando un pezzo resta fermo ([`PIECE_STALL`]), uno che vuole solo
+/// portarlo su altri relay lo chiede subito.
+const MIN_BEFORE_SWITCH: Duration = Duration::from_secs(30);
+/// Quanto un'offerta accettata può restare senza rivelazione.
+const REVEAL_WAIT: Duration = Duration::from_secs(30);
+/// Offerte accettate oltre i posti liberi, e offerte in coda, al massimo: chi offre senza poi
+/// presentarsi non deve chiudere la porta agli altri.
+const SPARE_OFFERS: usize = 8;
+const MAX_QUEUED_OFFERS: usize = 16;
 /// Un pezzo fermo per più di così = relay bloccato o troppo lento: si cambia relay.
 const PIECE_STALL: Duration = Duration::from_secs(45);
 /// Quanto un'offerta può restare in coda presso un fornitore con i posti pieni.
@@ -164,6 +176,9 @@ impl Provider {
     }
 
     async fn handle(&self, req: Request, allowed: Arc<HashSet<Hash>>) -> Result<Option<String>> {
+        let Some(talk) = self.slots.try_talk() else {
+            return Ok(None);
+        };
         let session = req.session;
         let offer: OfferId = random16();
         let ctx = pair_context(&session, &offer);
@@ -185,8 +200,9 @@ impl Provider {
         //    impegno e la lista comune.
         let my_relays = self.relays.current();
         // Posti in upload pieni: l'offerta va in coda, e chi ha un gettone passa davanti.
-        let mut permit = self.slots.try_acquire();
-        let queued = permit.is_none();
+        // Il posto si prende solo a connessione avvenuta: una richiesta non costa nulla.
+        let mut permit = None;
+        let queued = self.slots.full();
         let msg = encode(&Call::Offer {
             session,
             offer,
@@ -238,7 +254,8 @@ impl Provider {
                 )
             );
         }
-        if permit.is_none() {
+        if queued {
+            drop(talk);
             let priority = match token.as_deref().and_then(decode_token) {
                 None => false,
                 Some(t) => match self.relays.verifier.spend(&self.control, &t).await {
@@ -252,6 +269,9 @@ impl Provider {
                     }
                 },
             };
+            if !priority && self.slots.queue_full() {
+                return Ok(None);
+            }
             let (busy, total, _, _) = self.slots.status();
             println!(
                 "{}",
@@ -273,7 +293,6 @@ impl Provider {
                     .with_context(|| crate::tr!("cli.session.coda_troppo_lunga"))?,
             );
         }
-        let _permit = permit;
 
         // 2. Entrambi impegnati: riveliamo, A rivela a sua volta.
         let msg = Call::Reveal {
@@ -290,6 +309,7 @@ impl Provider {
             })?;
         let reveal_a = match reply {
             Reply::Revealed { reveal_a } => reveal_a,
+            Reply::Busy => return Ok(None),
             Reply::Error(e) => bail!("{}", crate::tr!("cli.session.rivelazione_rifiutata", e)),
             other => bail!(
                 "{}",
@@ -381,23 +401,33 @@ impl Provider {
             let router = Router::builder(ep).accept(iroh_blobs::ALPN, gate).spawn();
             let t = Instant::now();
             let outcome = match tokio::time::timeout(CONNECT_WAIT, connected).await {
-                Ok(Ok(())) => match tokio::time::timeout(TRANSFER_TIMEOUT, done).await {
-                    Ok(Ok(o)) => o,
-                    Ok(Err(_)) => ServeOutcome::Done,
-                    Err(_) => {
+                Ok(Ok(())) => {
+                    permit = permit.take().or_else(|| self.slots.try_acquire());
+                    if permit.is_none() {
+                        // I posti si sono riempiti durante la trattativa.
                         router.shutdown().await.ok();
-                        bail!(
-                            "{}",
-                            crate::tr!("cli.session.trasferimento_oltre_il_tempo_massimo")
-                        );
+                        return Ok(None);
                     }
-                },
+                    match tokio::time::timeout(TRANSFER_TIMEOUT, done).await {
+                        Ok(Ok(o)) => o,
+                        Ok(Err(_)) => ServeOutcome::Done,
+                        Err(_) => {
+                            router.shutdown().await.ok();
+                            bail!(
+                                "{}",
+                                crate::tr!("cli.session.trasferimento_oltre_il_tempo_massimo")
+                            );
+                        }
+                    }
+                }
+                // Il relay funziona ma il richiedente non c'è: fine. Provarne altri vorrebbe dire
+                // farsi portare di relay in relay da chi non si presenta mai.
                 _ => {
-                    println!(
+                    router.shutdown().await.ok();
+                    bail!(
                         "{}",
                         crate::tr!("cli.session.il_richiedente_non_e_arrivato", tag, relay)
                     );
-                    ServeOutcome::Switch
                 }
             };
             router.shutdown().await.ok();
@@ -406,6 +436,9 @@ impl Provider {
                     "{:.1} s via {relay}",
                     t.elapsed().as_secs_f64()
                 )));
+            }
+            if t.elapsed() < MIN_BEFORE_SWITCH && !crate::data::relay_unusable(&relay).await {
+                break;
             }
         }
         bail!(
@@ -793,7 +826,10 @@ pub async fn fetch(
                 }
                 ok += crate::inbox::send(control, &route, bucket, sealed.clone()).await as usize;
             }
-            println!("{}", crate::tr!("cli.session.richiesta_diretta", opts.direct.len(), ok));
+            println!(
+                "{}",
+                crate::tr!("cli.session.richiesta_diretta", opts.direct.len(), ok)
+            );
             ok
         } else {
             0
@@ -833,12 +869,14 @@ pub async fn fetch(
                     < if p.queued {
                         QUEUE_WAIT + Duration::from_secs(60)
                     } else {
-                        Duration::from_secs(60)
+                        REVEAL_WAIT
                     }
             });
-            let active = workers.len() + pending.len();
+            // Le offerte in coda non occupano il posto di chi può servire subito.
+            let waiting = pending.values().filter(|p| p.queued).count();
+            let active = workers.len() + pending.len() - waiting;
             let wait = round_timeout.saturating_sub(idle_since.elapsed());
-            if active == 0 && wait.is_zero() {
+            if active == 0 && waiting == 0 && wait.is_zero() {
                 break; // nessun fornitore da troppo: si ripubblica
             }
             tokio::select! {
@@ -854,7 +892,10 @@ pub async fn fetch(
                                 Reply::Error(crate::tr!("cli.session.offer_too_big", size))
                             } else if !acceptable(&theirs, &common) || common.len() * 2 < mine.len() {
                                 Reply::Error(crate::tr!("cli.session.troppo_pochi_relay_in_comune", common.len(), mine.len(), theirs.len()))
-                            } else if active >= opts.max_sources || (queued && !workers.is_empty()) {
+                            } else if workers.len() >= opts.max_sources
+                                || active >= opts.max_sources + SPARE_OFFERS
+                                || (queued && (!workers.is_empty() || waiting >= MAX_QUEUED_OFFERS))
+                            {
                                 // Un fornitore in coda serve solo se non stiamo già scaricando.
                                 Reply::Busy
                             } else {
@@ -872,7 +913,9 @@ pub async fn fetch(
                                 let endpoint_a = *secret.public().as_bytes();
                                 let commit_a = commit(&reveal_a, Role::Requester, &pair_context(&session, &offer));
                                 let enough_relays = relays.directory_len() >= opts.min_relays_to_spend;
-                                let token = if queued && enough_relays { opts.wallet.as_ref().and_then(|w| w.take()).map(|t| encode_token(&t)) } else { None };
+                                // Solo a una fonte contattata direttamente: nella tabella della rete
+                                // chiunque legge la richiesta, si dice in coda e incassa.
+                                let token = if queued && enough_relays && direct_accepted > 0 { opts.wallet.as_ref().and_then(|w| w.take()).map(|t| encode_token(&t)) } else { None };
                                 if queued {
                                     let why = if token.is_some() {
                                         crate::tr!("cli.session.spending_token")
@@ -890,6 +933,7 @@ pub async fn fetch(
                         Some(Call::Reveal { session: s, offer, reveal_b, endpoint_b }) if s == session => {
                             match pending.remove(&offer) {
                                 None => Reply::Error("offerta sconosciuta".into()),
+                                Some(_) if workers.len() >= opts.max_sources => Reply::Busy,
                                 Some(p) => {
                                     let ctx = pair_context(&session, &offer);
                                     if commit(&reveal_b, Role::Provider, &ctx) != p.commit_b {
@@ -1066,8 +1110,12 @@ async fn source_worker(
     let mut attempt = 0usize;
     let mut error = None;
     let mut relay_down = false;
+    // Relay di riserva annunciato dal fornitore: si segue solo se quello in uso non va anche per
+    // noi. Altrimenti un fornitore malevolo ci porterebbe di relay in relay fino al suo.
+    let mut announced: Option<usize> = None;
     loop {
         let relay = relays[attempt].clone();
+        let before = bytes.load(Ordering::Relaxed);
         let run = attempt_source(
             &store,
             &relay,
@@ -1077,22 +1125,35 @@ async fn source_worker(
             &progress,
             &bytes,
         );
-        let announced = tokio::select! {
-            r = run => match r {
-                Ok(()) => {
-                    error = None;
-                    relay_down = false;
-                    break;
+        tokio::pin!(run);
+        let follow = loop {
+            tokio::select! {
+                r = &mut run => match r {
+                    Ok(()) => {
+                        error = None;
+                        relay_down = false;
+                        break None;
+                    }
+                    Err(e) => {
+                        relay_down = is_error::<RelayDown>(&e);
+                        error = Some(format!("{e:#}"));
+                        // Relay guasto, o trasferimento cominciato e poi fermo.
+                        break Some(relay_down || bytes.load(Ordering::Relaxed) > before);
+                    }
+                },
+                Ok(()) = switch.changed() => {
+                    announced = Some(*switch.borrow_and_update());
+                    if crate::data::relay_unusable(&relay).await {
+                        break Some(true);
+                    }
                 }
-                Err(e) => {
-                    relay_down = is_error::<RelayDown>(&e);
-                    error = Some(format!("{e:#}"));
-                    None
-                }
-            },
-            Ok(()) = switch.changed() => Some(*switch.borrow_and_update()),
+            }
         };
-        let next = match announced {
+        match follow {
+            Some(true) => {}
+            _ => break,
+        }
+        let next = match announced.take().filter(|n| *n > attempt) {
             Some(n) => n,
             None if attempt + 1 >= relays.len() => break,
             // File già completo grazie alle altre fonti: inutile aspettare un nuovo relay.
@@ -1145,17 +1206,16 @@ async fn attempt_source(
     let peer = EndpointId::from_bytes(endpoint_b)
         .with_context(|| crate::tr!("cli.session.endpoint_del_fornitore_non_valido"))?;
     let addr = EndpointAddr::from_parts(peer, [TransportAddr::Relay(crate::data::dial_url(relay))]);
-    let mut conn = None;
-    for _ in 0..20 {
-        match ep.connect(addr.clone(), iroh_blobs::ALPN).await {
-            Ok(c) => {
-                conn = Some(c);
-                break;
+    let conn = tokio::time::timeout(PEER_WAIT, async {
+        loop {
+            match ep.connect(addr.clone(), iroh_blobs::ALPN).await {
+                Ok(c) => break c,
+                Err(_) => tokio::time::sleep(Duration::from_secs(1)).await,
             }
-            Err(_) => tokio::time::sleep(Duration::from_secs(1)).await,
         }
-    }
-    let conn = conn.ok_or_else(|| {
+    })
+    .await
+    .map_err(|_| {
         anyhow!(crate::tr!(
             "cli.session.fornitore_non_raggiungibile_su",
             relay

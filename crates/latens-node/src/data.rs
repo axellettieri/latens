@@ -532,7 +532,10 @@ async fn answer_local(
     if !seen.starts_with(LOCAL_PREFIX) || !seen.contains(&b'\n') {
         return false;
     }
-    let line = seen.split(|b| *b == b'\r' || *b == b'\n').next().unwrap_or(&[]);
+    let line = seen
+        .split(|b| *b == b'\r' || *b == b'\n')
+        .next()
+        .unwrap_or(&[]);
     let path = line[4..].split(|b| *b == b' ').next().unwrap_or(&[]);
     let id_path = RELAY_ID_PATH.as_bytes();
     enum Ask {
@@ -707,9 +710,20 @@ pub fn bind_tcp(addr: SocketAddr) -> std::io::Result<std::net::TcpListener> {
 /// [`RelayLimits::total`]); qualunque altra risposta, o nessuna, lascia decidere al
 /// collegamento vero.
 pub async fn relay_full(relay: &RelayUrl) -> bool {
+    matches!(admission(relay).await, Some(true))
+}
+
+/// Il relay è pieno o non risponde, visto da noi: l'unica ragione per seguire l'altra parte su
+/// un relay di riserva.
+pub async fn relay_unusable(relay: &RelayUrl) -> bool {
+    !matches!(admission(relay).await, Some(false))
+}
+
+/// Pieno (`Some(true)`), libero (`Some(false)`) o irraggiungibile (`None`).
+async fn admission(relay: &RelayUrl) -> Option<bool> {
     let dial = dial_url(relay);
     let (Some(host), Some(port)) = (dial.host_str(), dial.port_or_known_default()) else {
-        return false;
+        return None;
     };
     let host = host
         .trim_start_matches('[')
@@ -722,12 +736,13 @@ pub async fn relay_full(relay: &RelayUrl) -> bool {
             .await?;
         let mut buf = [0u8; 16];
         let n = s.read(&mut buf).await?;
+        anyhow::ensure!(n > 0, "nessuna risposta");
         anyhow::Ok(buf[..n].starts_with(b"HTTP/1.1 503"))
     };
-    matches!(
-        tokio::time::timeout(Duration::from_secs(5), fut).await,
-        Ok(Ok(true))
-    )
+    tokio::time::timeout(Duration::from_secs(5), fut)
+        .await
+        .ok()?
+        .ok()
 }
 
 /// Endpoint che comunica SOLO tramite il relay indicato: nessun socket diretto,
