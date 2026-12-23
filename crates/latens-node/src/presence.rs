@@ -3,8 +3,12 @@
 //! Il relay di un nodo ha un IP pubblico e si vede subito quando si accende o si spegne. Se lo
 //! pseudonimo facesse lo stesso negli stessi momenti, bastano pochi giorni di osservazione per
 //! abbinarli. Per questo il tempo è diviso in slot uguali per tutti: le teste portano solo
-//! l'inizio dello slot, chi si spegne sparisce insieme a tutti gli altri alla fine dello slot
-//! successivo all'ultima testa, e chi fa da relay compare solo all'inizio di uno slot.
+//! l'inizio dello slot, e chi fa da relay compare solo all'inizio di uno slot.
+//!
+//! La chiusura invece si annuncia subito. Nasconderla fino a fine slot serviva a poco, perché
+//! chi interroga la casella postale vede comunque quando smette di rispondere, e costava molto:
+//! nel banco di prova un download su quattro partiva verso un nodo già spento. Chi si spegne
+//! senza chiudere il programma sparisce alla fine dello slot successivo all'ultima testa.
 
 use std::time::Duration;
 
@@ -22,6 +26,17 @@ pub const RESTART_SPREAD: Duration = Duration::from_secs(20 * 60);
 /// Inizio dello slot che contiene `t`.
 pub fn slot_start(t: u64) -> u64 {
     t - t % SLOT_SECS
+}
+
+/// Ora da scrivere in una testa: l'inizio dello slot, più un secondo per ogni riscrittura nello
+/// stesso slot. Così l'ultima vince sempre, e chi rimette in rete la nostra chiusura dopo che ci
+/// siamo riaccesi non ci fa sembrare spenti.
+pub fn head_time(now: u64, last: Option<u64>) -> u64 {
+    let slot = slot_start(now);
+    match last {
+        Some(t) if t >= slot && t <= now => t + 1,
+        _ => slot,
+    }
 }
 
 /// Una testa vale nel suo slot e nel successivo (chi è acceso la riscrive una volta per slot,
@@ -64,6 +79,18 @@ mod tests {
             assert!(head >= alive_since(slot + 2 * SLOT_SECS - 1));
             assert!(head < alive_since(slot + 2 * SLOT_SECS));
         }
+    }
+
+    #[test]
+    fn l_ultima_testa_vince_nello_stesso_slot() {
+        let slot = slot_start(1_800_000_000);
+        let first = head_time(slot + 100, None);
+        let closed = head_time(slot + 200, Some(first));
+        let again = head_time(slot + 300, Some(closed));
+        assert_eq!((first, closed, again), (slot, slot + 1, slot + 2));
+        // Slot nuovo, o orologio tornato indietro: si riparte dall'inizio dello slot.
+        assert_eq!(head_time(slot + SLOT_SECS, Some(again)), slot + SLOT_SECS);
+        assert_eq!(head_time(slot + 5, Some(slot + 9000)), slot);
     }
 
     #[test]

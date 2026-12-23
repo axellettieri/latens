@@ -98,6 +98,9 @@ pub struct LocalFeed {
     /// Ora (inizio dello slot) e sequenza dell'ultima testa scritta.
     #[serde(default)]
     pub last_head: Option<(u64, u64)>,
+    /// L'ultima testa scritta è quella di chiusura.
+    #[serde(default)]
+    pub closed: bool,
     /// SHA-256 annunciato per ciascuna voce (hash esadecimale → SHA-256 esadecimale).
     #[serde(default)]
     pub sha: BTreeMap<String, String>,
@@ -326,6 +329,26 @@ impl App {
         if !*self.visible.borrow() {
             return Ok(());
         }
+        self.write_head(&control, true).await
+    }
+
+    /// Alla chiusura: segna spento il nodo, se gli altri lo vedono acceso.
+    pub(super) async fn publish_closing(&self, control: &crate::control::Control) -> Result<()> {
+        // Da qui in poi nessun altro compito riscrive la testa.
+        self.visible.send_replace(false);
+        let seen = self.head_alive(now_secs()) && !self.feed.lock().unwrap().closed;
+        if !seen {
+            return Ok(());
+        }
+        self.write_head(control, false).await
+    }
+
+    async fn write_head(&self, control: &crate::control::Control, online: bool) -> Result<()> {
+        let _one = self.head_lock.lock().await;
+        // Un'altra scrittura era in corso mentre il programma si chiudeva: vale la chiusura.
+        if online && !*self.visible.borrow() {
+            return Ok(());
+        }
         let feed = self.feed.lock().unwrap().clone();
         let now = now_secs();
         let head = Head::with_ext(
@@ -333,15 +356,15 @@ impl App {
             feed.seq,
             feed.last_block,
             feed.snapshot,
-            presence::slot_start(now),
-            true,
+            presence::head_time(now, feed.last_head.map(|h| h.0)),
+            online,
             {
                 let mut ext = self.list_pointers_ext();
                 ext.push((heads::HEAD_EXT_INBOX, self.inbox.public().to_vec()));
                 ext
             },
         );
-        let res = heads::publish_head(&control, &head, feed.head_slot, now).await;
+        let res = heads::publish_head(control, &head, feed.head_slot, now).await;
         {
             let mut st = self.catalog_status.lock().unwrap();
             st.own_seq = feed.seq;
@@ -356,9 +379,10 @@ impl App {
         let slot = res?;
         let mut f = self.feed.lock().unwrap();
         let written = Some((head.time, head.seq));
-        if f.head_slot != Some(slot) || f.last_head != written {
+        if f.head_slot != Some(slot) || f.last_head != written || f.closed == online {
             f.head_slot = Some(slot);
             f.last_head = written;
+            f.closed = !online;
             f.save(&self.data_dir);
         }
         Ok(())
@@ -438,7 +462,7 @@ impl App {
         }
         let now = now_secs();
         if self.head_alive(now) {
-            // Riavvio breve: la testa è ancora valida, gli altri non hanno visto nulla.
+            // Riavvio breve (aggiornamento, computer riacceso subito): basta un ritardo casuale.
             hide(now + presence::RESTART_SPREAD.as_secs());
             sleep_until(now + presence::random_up_to(presence::RESTART_SPREAD).as_secs()).await;
             return;
@@ -496,17 +520,19 @@ impl App {
         let mut visible = self.visible.subscribe();
         loop {
             if self.control.get().is_some() {
-                // Una testa per slot, in un momento casuale; subito se la nostra è scaduta o se
+                // Una testa per slot, in un momento casuale; subito se la nostra è scaduta, se è
+                // quella di chiusura o se
                 // il registro è cambiato mentre il nodo non era ancora visibile.
                 let now = now_secs();
                 let slot = presence::slot_start(now);
-                let (last, seq) = {
+                let (last, seq, closed) = {
                     let f = self.feed.lock().unwrap();
-                    (f.last_head, f.seq)
+                    (f.last_head, f.seq, f.closed)
                 };
                 let due = match last {
                     Some((t, s)) => {
-                        s != seq
+                        closed
+                            || s != seq
                             || t < presence::alive_since(now)
                             || (t < slot && now >= presence::write_at(&key, slot))
                     }

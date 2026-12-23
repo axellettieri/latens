@@ -375,6 +375,8 @@ pub struct App {
     inbox_routes: Mutex<HashMap<Bytes32, (Vec<u8>, u64)>>,
     /// Caselle che non hanno risposto da poco, con l'ora: si provano per ultime.
     silent_boxes: Mutex<HashMap<Bytes32, u64>>,
+    /// Una scrittura della nostra testa alla volta.
+    head_lock: tokio::sync::Mutex<()>,
     /// Il nodo può mostrarsi nel catalogo (vedi [`crate::presence`]).
     visible: tokio::sync::watch::Sender<bool>,
     /// Il nostro relay è annunciato in rete; `None` finché non si sa.
@@ -506,6 +508,7 @@ impl App {
             inboxes: Mutex::new(HashMap::new()),
             inbox_routes: Mutex::new(HashMap::new()),
             silent_boxes: Mutex::new(HashMap::new()),
+            head_lock: Default::default(),
             visible: tokio::sync::watch::Sender::new(false),
             relay_public: tokio::sync::watch::Sender::new(None),
             online_publishers: Mutex::new(Vec::new()),
@@ -988,9 +991,8 @@ impl App {
         let Some(control) = self.control.get().cloned() else {
             return;
         };
-        // Nessun segnale "spento": comparirebbe nello stesso momento in cui sparisce il relay,
-        // e legherebbe lo pseudonimo al suo IP. La testa scade da sola, insieme a quelle di
-        // tutti gli altri che si sono spenti nello stesso slot (vedi `crate::presence`).
+        // Segnale "spento": le nostre release risultano subito non scaricabili.
+        let _ = tokio::time::timeout(Duration::from_secs(10), self.publish_closing(&control)).await;
         let all: Vec<Announced> = self
             .announced
             .lock()
