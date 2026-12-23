@@ -136,6 +136,7 @@ impl App {
         let h = Hash::from_bytes(p.blob);
         let opts = FetchOptions {
                 direct: Vec::new(),
+                direct_only: false,
             max_sources: 1,
             max_rounds: 2,
             max_size: Some(lists::MAX_LIST_BYTES as u64),

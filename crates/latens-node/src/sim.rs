@@ -269,6 +269,7 @@ pub async fn simulate(cfg: SimConfig) -> Result<()> {
             let store = MemStore::new();
             let opts = FetchOptions {
                 direct: Vec::new(),
+                direct_only: false,
                 max_sources: 3,
                 max_rounds: 3,
                 max_size: None,
@@ -328,6 +329,7 @@ pub async fn simulate(cfg: SimConfig) -> Result<()> {
                 checks.spawn(async move {
                     let opts = FetchOptions {
                 direct: Vec::new(),
+                direct_only: false,
                         max_sources: 3,
                         max_rounds: 1,
                         max_size: None,

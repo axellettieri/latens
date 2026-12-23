@@ -71,6 +71,7 @@ async fn campione_di_un_zip_cifrato_via_relay() {
         hide_sizes: false,
         ranges: Some(vec![(0, n), (size - n, size)]),
         direct: Vec::new(),
+        direct_only: false,
     };
     let book = RelayBook::new(vec![url]);
     let rep = fetch(&control, &mem, &book, hash, ContentKind::File, &opts, None)

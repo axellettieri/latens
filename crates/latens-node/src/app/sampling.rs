@@ -79,6 +79,7 @@ impl App {
         let h = Hash::from_bytes(hash);
         let opts = FetchOptions {
                 direct: Vec::new(),
+                direct_only: false,
             max_sources: 1,
             max_rounds: 1,
             max_size: Some(size),

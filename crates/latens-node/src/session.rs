@@ -693,6 +693,8 @@ pub struct FetchOptions {
     /// Percorsi delle caselle postali delle fonti note dal catalogo: il primo giro manda la
     /// richiesta direttamente a loro; se nessuno risponde si passa alla tabella del gruppo.
     pub direct: Vec<Vec<u8>>,
+    /// Niente tabella del gruppo: se nessuna delle fonti dirette accetta si rinuncia subito.
+    pub direct_only: bool,
 }
 
 /// Attesa di una risposta dalle fonti contattate direttamente, prima di usare la tabella.
@@ -753,6 +755,9 @@ pub async fn fetch(
     progress: Option<Arc<Progress>>,
 ) -> Result<FetchReport> {
     let progress = progress.unwrap_or_default();
+    if opts.direct_only && opts.direct.is_empty() {
+        return Err(anyhow::Error::new(NoProvider));
+    }
     let t0 = Instant::now();
     let file_hash: Bytes32 = *hash.as_bytes();
     let keys = table_keys(&file_hash);
@@ -795,6 +800,8 @@ pub async fn fetch(
         };
         let (slot, round_timeout) = if direct_accepted > 0 {
             (None, DIRECT_WAIT)
+        } else if opts.direct_only {
+            break;
         } else {
             let slot = control.publish_request(&file_hash, sealed).await?;
             println!(

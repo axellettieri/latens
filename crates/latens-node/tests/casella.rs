@@ -86,6 +86,7 @@ async fn caso(table: bool) {
         hide_sizes: false,
         ranges: None,
         direct: vec![route],
+        direct_only: false,
     };
     let book = RelayBook::new(vec![url]);
     let rep = fetch(&control, &mem, &book, hash, ContentKind::File, &opts, None)
@@ -95,6 +96,29 @@ async fn caso(table: bool) {
     let got = mem.blobs().get_bytes(hash).await.unwrap();
     assert_eq!(&got[..], &bytes[..]);
     assert_eq!(mem_control.table_len(hash.as_bytes()), 0, "richiesta finita nella tabella");
+
+    // Solo fonti dirette (blocchi dei registri): se rifiutano, o non ce ne sono, si rinuncia
+    // subito senza scrivere nella tabella.
+    let absent = iroh_blobs::Hash::from_bytes([0x5a; 32]);
+    let t0 = std::time::Instant::now();
+    for direct in [vec![opts.direct[0].clone()], Vec::new()] {
+        let o = FetchOptions {
+            max_sources: 1,
+            max_rounds: 2,
+            max_size: None,
+            expected_size: None,
+            wallet: None,
+            min_relays_to_spend: usize::MAX,
+            hide_sizes: false,
+            ranges: None,
+            direct,
+            direct_only: true,
+        };
+        let r = fetch(&control, &mem, &book, absent, ContentKind::File, &o, None).await;
+        assert!(r.is_err());
+    }
+    assert_eq!(mem_control.table_len(absent.as_bytes()), 0);
+    assert!(t0.elapsed() < Duration::from_secs(5));
 
     // Una casella che non serve file di quel gruppo risponde "sconosciuta", non accetta.
     let other = [0xffu8; 32];

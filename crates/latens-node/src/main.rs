@@ -842,6 +842,7 @@ async fn main() -> Result<()> {
             let book = relay_book(&net, &control).await?;
             let opts = FetchOptions {
                 direct: Vec::new(),
+                direct_only: false,
                 max_sources: 4,
                 max_rounds: 5,
                 max_size: None,
@@ -1100,6 +1101,7 @@ async fn main() -> Result<()> {
             let book = relay_book(&net, &control).await?;
             let opts = FetchOptions {
                 direct: Vec::new(),
+                direct_only: false,
                 max_sources,
                 max_rounds: 5,
                 max_size: None,
@@ -1445,6 +1447,7 @@ async fn demo(
     let book_a = RelayBook::new(relays.clone());
     let opts = FetchOptions {
                 direct: Vec::new(),
+                direct_only: false,
         max_sources: 4,
         max_rounds: 3,
         max_size: None,
@@ -1609,6 +1612,7 @@ async fn demo_content(
     let book = RelayBook::new(relays.clone());
     let opts = FetchOptions {
                 direct: Vec::new(),
+                direct_only: false,
         max_sources: 4,
         max_rounds: 3,
         max_size: None,
@@ -1803,6 +1807,7 @@ async fn demo_credits() -> Result<()> {
             // Rete di prova minuscola: soglia abbassata solo per far vedere la precedenza.
             let opts = FetchOptions {
                 direct: Vec::new(),
+                direct_only: false,
                 max_sources: 1,
                 max_rounds: 3,
                 max_size: None,

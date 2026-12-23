@@ -252,14 +252,14 @@ impl App {
             let bytes = b.encode();
             let tag = self.store.add_bytes(bytes.clone()).await?;
             anyhow::ensure!(*tag.hash.as_bytes() == b.hash(), "hash del blocco diverso");
-            // Blocco del proprio registro: pubblico, si serve da tabella e casella.
+            // Blocco del proprio registro: pubblico, si serve dalla casella postale.
             self.provide_with(
                 tag.hash,
                 bytes.len() as u64,
                 String::new(),
                 ContentKind::File,
                 false,
-                true,
+                false,
                 true,
             );
             feed.blocks.push(b.hash());
@@ -352,9 +352,8 @@ impl App {
             .unwrap()
             .kept_blocks()
             .unwrap_or_default();
-        // I blocchi propri si servono anche dalla tabella; quelli copiati da altri solo dalla
-        // casella postale, come quando li si copia (altrimenti a ogni riavvio si tornerebbe a
-        // osservare una tabella per ogni blocco copiato).
+        // I blocchi si servono solo dalla casella postale: chi copia un registro li chiede lì
+        // (vedi `get_block`), e osservare una tabella per blocco costerebbe traffico per nulla.
         let own_set: std::collections::HashSet<_> = own.iter().copied().collect();
         for h in own.into_iter().chain(kept.into_iter().filter(|h| !own_set.contains(h))) {
             let hash = Hash::from_bytes(h);
@@ -365,7 +364,7 @@ impl App {
                     String::new(),
                     ContentKind::File,
                     false,
-                    own_set.contains(&h),
+                    false,
                     true,
                 );
             }
@@ -582,8 +581,11 @@ impl App {
         let control = self.control.get().cloned().context("rete non pronta")?;
         let opts = FetchOptions {
             direct,
+            // I blocchi non passano dalle tabelle delle richieste: quasi nessuno le
+            // osserverebbe, e ogni tentativo costa scritture e letture in rete.
+            direct_only: true,
             max_sources: 1,
-            max_rounds: 2,
+            max_rounds: 1,
             max_size: Some(MAX_BLOCK_BYTES as u64),
             expected_size: None,
             wallet: None,
@@ -618,23 +620,44 @@ impl App {
             .head(&head.publisher)?
             .map(|(s, _)| s)
             .unwrap_or(0);
-        // I blocchi li ha di sicuro l'autore: la richiesta va prima alla sua casella postale.
-        // Se l'autore è spento rispondono gli altri nodi che l'hanno copiato.
-        let direct = match self.control.get() {
-            Some(c) => {
-                // La casella dell'autore solo se la sua testa lo dice acceso.
-                let author_box = heads::inbox_in(&head.ext).filter(|_| head.online);
-                let boxes = self.feed_boxes(&head.publisher, author_box);
-                self.inbox_routes_of(c, boxes).await
-            }
+        // I blocchi li ha di sicuro l'autore: si chiedono prima alla sua casella postale. Solo se
+        // è spento o non risponde si cercano le caselle di altri nodi che forse li hanno copiati:
+        // chiederli a tutti ogni volta costava una lettura in rete per casella e, quasi sempre,
+        // un rifiuto.
+        let control = self.control.get().cloned().context("rete non pronta")?;
+        let author: Vec<Vec<u8>> = match heads::inbox_in(&head.ext).filter(|_| head.online) {
+            Some(b) => self.inbox_routes_of(&control, vec![b]).await,
             None => Vec::new(),
         };
-        crate::control::count("direct_feed_routes", direct.len());
+        crate::control::count("direct_feed_routes", author.len());
+        let source = Arc::new(BlockSources {
+            author,
+            author_failed: std::sync::atomic::AtomicBool::new(false),
+            others: tokio::sync::OnceCell::new(),
+        });
+        let publisher = head.publisher;
         let me = self.clone();
         let chain = collect_chain(head, local, move |h| {
-            let me = me.clone();
-            let direct = direct.clone();
-            async move { me.get_block(h, direct).await }
+            let (me, source, control) = (me.clone(), source.clone(), control.clone());
+            async move {
+                use std::sync::atomic::Ordering::Relaxed;
+                if !source.author.is_empty() && !source.author_failed.load(Relaxed) {
+                    match me.get_block(h, source.author.clone()).await {
+                        Ok(b) => return Ok(b),
+                        Err(_) => source.author_failed.store(true, Relaxed),
+                    }
+                }
+                let others = source
+                    .others
+                    .get_or_init(|| async {
+                        crate::control::count("feed_copiers_asked", 0);
+                        let boxes = me.feed_copier_boxes(&publisher);
+                        me.inbox_routes_of(&control, boxes).await
+                    })
+                    .await
+                    .clone();
+                me.get_block(h, others).await
+            }
         })
         .await?;
         let now = now_secs();
@@ -663,6 +686,14 @@ impl App {
         }
         Ok(())
     }
+}
+
+/// A chi chiedere i blocchi di un registro durante una copia.
+struct BlockSources {
+    author: Vec<Vec<u8>>,
+    author_failed: std::sync::atomic::AtomicBool,
+    /// Percorsi di altri nodi, cercati solo se l'autore non basta.
+    others: tokio::sync::OnceCell<Vec<Vec<u8>>>,
 }
 
 /// Risale il registro dall'ultimo blocco della testa fino al primo che ci manca (quello dopo

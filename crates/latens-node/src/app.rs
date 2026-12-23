@@ -1707,9 +1707,10 @@ impl App {
         boxes.iter().filter_map(|b| found.remove(b)).collect()
     }
 
-    /// Caselle postali per i blocchi di un registro: quella dell'autore e quelle di qualche
-    /// altro nodo acceso a caso (chi ha copiato il registro lo serve).
-    pub(crate) fn feed_boxes(&self, author: &Bytes32, author_box: Option<Bytes32>) -> Vec<Bytes32> {
+    /// Caselle postali di qualche nodo acceso, a caso, a cui chiedere i blocchi di un registro
+    /// quando l'autore non risponde (chi ha copiato il registro lo serve). Prima quelle di
+    /// cui si ha già il percorso: non costano una lettura in rete.
+    pub(crate) fn feed_copier_boxes(&self, author: &Bytes32) -> Vec<Bytes32> {
         let me = self.identity.public();
         let mut others: Vec<Bytes32> = {
             let known = self.inboxes.lock().unwrap();
@@ -1721,9 +1722,22 @@ impl App {
                 .collect()
         };
         let k = random_key();
-        others.sort_by_key(|b| *blake3::keyed_hash(&k, b).as_bytes());
+        let ready: std::collections::HashSet<Bytes32> = {
+            let now = now_secs();
+            self.inbox_routes
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, (r, t))| {
+                    now.saturating_sub(*t) < INBOX_ROUTE_CACHE_SECS
+                        && !crate::inbox::dead_since(r, *t)
+                })
+                .map(|(b, _)| *b)
+                .collect()
+        };
+        others.sort_by_key(|b| (!ready.contains(b), *blake3::keyed_hash(&k, b).as_bytes()));
         others.truncate(FEED_COPIERS);
-        author_box.into_iter().chain(others).collect()
+        others
     }
 
     async fn run_download(self: Arc<Self>, hash: Hash, name: String, kind: DlKind) {
@@ -1754,7 +1768,8 @@ impl App {
             self.direct_routes(&control, hash.as_bytes()).await
         };
         let opts = FetchOptions {
-                direct,
+            direct,
+            direct_only: false,
             max_sources,
             max_rounds: 5,
             max_size: None,
