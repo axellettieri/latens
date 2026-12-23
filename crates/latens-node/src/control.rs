@@ -588,8 +588,19 @@ fn apply_veilid_tune(config: &mut VeilidConfig) {
 const PRIVATE_MAX_FIND_NODE_COUNT: u32 = 5;
 
 /// Con l'osservazione attiva, ogni quanto (s) si confronta comunque una tabella delle
-/// richieste con la rete, nel caso si perda una notifica.
-const WATCH_FALLBACK_SECS: u64 = 120;
+/// richieste con la rete, nel caso si perda una notifica. È una riserva della riserva: le
+/// richieste vanno prima alle caselle postali, e Veilid controlla già da solo le tabelle
+/// osservate (al più ogni 5 minuti). Diagnostica: LATENS_WATCH_FALLBACK.
+const WATCH_FALLBACK_SECS: u64 = 600;
+
+fn watch_fallback() -> Duration {
+    Duration::from_secs(
+        diag_env("LATENS_WATCH_FALLBACK")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(WATCH_FALLBACK_SECS),
+    )
+}
 
 /// Senza osservazione attiva (Veilid ne accetta al massimo 32 per record), ogni quanto (s) si
 /// confronta una tabella delle richieste con la rete. Una richiesta vale 3 minuti e il primo
@@ -1449,6 +1460,7 @@ impl VeilidControl {
             .unwrap()
             .watches
             .insert(id.clone(), change_tx);
+        self.fill_empty_table(&key).await;
         let mut watching = self.start_watch(&key).await;
         let mut seen: HashSet<Bytes32> = HashSet::new();
         let all: Vec<u32> = (0..REQUEST_SLOTS as u32).collect();
@@ -1547,7 +1559,7 @@ impl VeilidControl {
             // versione) resta come riserva: raro se le notifiche funzionano, frequente se
             // l'osservazione non è attiva. Con molte tabelle si dirada comunque.
             let fallback = if watching {
-                Duration::from_secs(WATCH_FALLBACK_SECS)
+                watch_fallback()
             } else {
                 // Veilid accetta pochi osservatori per record: chi resta fuori confronta la
                 // tabella con la rete, ma non più spesso di così.
@@ -1572,6 +1584,10 @@ impl VeilidControl {
                     None => next = Vec::new(),
                 },
                 _ = tokio::time::sleep(fallback) => {
+                    if watching {
+                        // I nodi che ne avevano una copia possono essersi spenti tutti.
+                        self.fill_empty_table(&key).await;
+                    }
                     if !watching {
                         watching = self.start_watch(&key).await;
                     }
@@ -1608,6 +1624,34 @@ impl VeilidControl {
                 Vec::new()
             }
         }
+    }
+
+    /// Se nessun nodo ha una copia della tabella, ci scrive una casella di riempimento.
+    ///
+    /// Veilid rifiuta l'osservazione di un record che nessuno conserva e la ritenta ogni
+    /// minuto, per sempre, con un giro completo sulla rete: con decine di tabelle quasi sempre
+    /// vuote era gran parte del traffico. Dopo una scrittura l'osservazione si rinnova da sola
+    /// ogni 10 minuti circa. Il riempimento è identico a quello di una richiesta ritirata.
+    async fn fill_empty_table(&self, key: &RecordKey) {
+        if diag_env("LATENS_TABLE_FILL").is_ok_and(|v| v == "0") {
+            return;
+        }
+        ops::add("dht_inspect_empty", 0);
+        // Se la lettura fallisce non si sa: non si scrive.
+        let Ok(report) = self
+            .rc
+            .inspect_dht_record(key.clone(), None, DHTReportScope::UpdateGet)
+            .await
+        else {
+            return;
+        };
+        // Una richiesta vera in rete non viene mai toccata.
+        if report.network_seqs().iter().any(|s| s.to_option().is_some()) {
+            return;
+        }
+        let slot = u16::from_le_bytes(random::<2>()) % REQUEST_SLOTS;
+        ops::add("dht_table_fill", 0);
+        let _ = self.set_checked(key, slot as u32, random::<16>().to_vec()).await;
     }
 
     /// Attiva (o rinnova) l'osservazione di una tabella; dice se è attiva.

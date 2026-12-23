@@ -52,7 +52,7 @@ while [ $# -gt 0 ]; do
     --solo-analisi) SOLO_ANALISI=1 ;;  # rifà solo i passi 4-6 sui risultati dell'ultima prova
     --commit) COMMIT=$2; shift ;;      # con --solo-analisi: versione di testbed.py per i riassunti
     --passi) PASSI=$2; shift ;;        # passi da stampare (4,5,6,7); predefinito tutti
-    --rivedi) RIVEDI=1 ;;              # prima di cominciare ristampa il passo 7 della prova precedente
+    --rivedi) RIVEDI=1 ;;              # prima di cominciare stampa le liste dei relay della prova precedente
   esac
   shift
 done
@@ -60,6 +60,23 @@ export LATENS_RELAY_PROBATION_SECS=${LATENS_RELAY_PROBATION_SECS:-1800}
 cd "$TB" || exit 1
 come_utente() { sudo -u "$U" -H bash -c "$1"; }
 passo() { [ -z "$PASSI" ] && return 0; case ",$PASSI," in *",$1,"*) return 0 ;; *) return 1 ;; esac; }
+# Lista di lavoro dei relay secondo da quanto è acceso il nodo, a fine prova: dice se le liste
+# diverse sono solo di chi è entrato da poco.
+liste_per_eta() {
+  python3 - "$OUT" <<'PY'
+import glob, json, os, sys
+for f in sorted(glob.glob(os.path.join(sys.argv[1], "**", "relay.json"), recursive=True)):
+    try: books = json.load(open(f))
+    except ValueError: continue
+    print("---", os.path.relpath(os.path.dirname(f), sys.argv[1]), "---")
+    print("  minuti acceso  nodi  lista med (min-max)  anziani med (min-max)")
+    for a, b in ((0,15),(15,30),(30,45),(45,60),(60,90),(90,1e9)):
+        g = [x for x in books.values() if a*60 <= x.get("acceso_da", 0) < b*60]
+        if not g: continue
+        q = lambda v: "%5d (%d-%d)" % (sorted(v)[len(v)//2], min(v), max(v))
+        print("  %5d-%-6s %6d  %19s  %s" % (a, "" if b > 1e6 else b, len(g), q([len(x["working"]) for x in g]), q([x.get("seniors", 0) for x in g])))
+PY
+}
 # Statistiche interne di Veilid (passo 7) per ogni prova trovata in "$OUT".
 statistiche_veilid() {
 for d in $(find "$OUT" -mindepth 1 -maxdepth 2 -type d -name '*_[0-9]*' | sort); do
@@ -134,8 +151,8 @@ if [ -n "$SOLO_ANALISI" ]; then
 fi
 if [ -z "$SOLO_ANALISI" ]; then
 if [ -n "$RIVEDI" ] && [ -d "$OUT" ]; then
-  echo "=== 0. statistiche interne di Veilid della prova precedente (per nome) ==="
-  statistiche_veilid
+  echo "=== 0. prova precedente: liste dei relay secondo da quanto è acceso il nodo ==="
+  liste_per_eta
 fi
 echo "=== 1. compilazione di fase-12 ==="
 come_utente "git -C $SRC fetch -q origin fase-12 && git -C $SRC checkout -q -B fase-12 origin/fase-12"
@@ -231,6 +248,7 @@ for d in sorted(glob.glob(os.path.join(root, "*_[0-9]*")) + glob.glob(os.path.jo
                   f"copertura mediana {rl['copertura_mediana_pct']}%, minima {rl['copertura_min_pct']}% "
                   f"({rl['nodi_accesi_da_poco']} nodi accesi da meno di 15 minuti non contati)")
 PY
+liste_per_eta
 fi
 if passo 5; then
 echo "=== 5. memoria per ruolo e contenuto di Veilid ==="
