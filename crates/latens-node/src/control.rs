@@ -649,6 +649,8 @@ pub fn bootstrap_entries_from_records(records: &[String]) -> Vec<String> {
 pub struct VeilidControl {
     api: VeilidAPI,
     rc: RoutingContext,
+    /// Salti delle route private (0 = il valore predefinito di Veilid).
+    hops: usize,
     state: Arc<Mutex<VeilidState>>,
 }
 
@@ -696,8 +698,19 @@ fn open_options() -> Option<veilid_core::OpenDHTRecordOptions> {
     })
 }
 
-/// Salti delle route private e di sicurezza nella rete privata di Latens.
+/// Salti delle route private e di sicurezza nella rete privata di Latens: esattamente due, sia
+/// per la DHT sia per le chiamate. Con uno solo il nodo intermedio di una route sa a quale nodo
+/// consegna (e la casella postale pubblica una route legata allo pseudonimo).
 const ROUTE_HOPS: u8 = 2;
+
+/// Diagnostica: LATENS_ROUTE_HOPS cambia il valore.
+fn route_hops() -> u8 {
+    diag_env("LATENS_ROUTE_HOPS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|n| (1..=4).contains(n))
+        .unwrap_or(ROUTE_HOPS)
+}
 
 /// Per quanto si riusa una route remota importata.
 const IMPORTED_ROUTE_TTL: Duration = Duration::from_secs(10 * 60);
@@ -802,13 +815,11 @@ impl VeilidControl {
             config.internal = Some(internal);
         }
         if private {
-            // Due salti per route private e di sicurezza: con uno solo il nodo intermedio di
-            // una route sa a quale nodo consegna (e la casella postale pubblica una route
-            // legata allo pseudonimo). Diagnostica: LATENS_ROUTE_HOPS cambia il valore.
-            config.network.rpc.default_route_hop_count = diag_env("LATENS_ROUTE_HOPS")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(ROUTE_HOPS);
+            // Il valore predefinito di Veilid resta 1: verso una destinazione che non è una route
+            // privata (cioè per tutta la DHT) Veilid usa il doppio dei salti, e con 2 qui
+            // diventavano 4: il doppio del traffico, e con meno di 6 nodi vicini nessuna
+            // operazione possibile. I salti si chiedono per ogni operazione: vedi `route_hops`.
+            config.network.rpc.default_route_hop_count = route_hops().div_ceil(2);
         }
         apply_veilid_tune(&mut config);
         if !settings.bootstrap.is_empty() {
@@ -961,6 +972,13 @@ impl VeilidControl {
                 if unsafe_routing {
                     eprintln!("ATTENZIONE: LATENS_UNSAFE_ROUTING=1, operazioni senza percorsi di sicurezza (solo prove)");
                     rc.with_safety(veilid_core::SafetySelection::Unsafe(veilid_core::Sequencing::PreferOrdered))
+                } else if private {
+                    rc.with_safety(veilid_core::SafetySelection::Safe(veilid_core::SafetySpec {
+                        preferred_route: None,
+                        hop_count: route_hops() as usize,
+                        stability: veilid_core::Stability::Reliable,
+                        sequencing: veilid_core::Sequencing::PreferOrdered,
+                    }))
                 } else {
                     rc.with_default_safety()
                 }
@@ -1066,12 +1084,24 @@ impl VeilidControl {
         });
 
         spawn_veilid_stats(api.clone());
-        Ok(Self { api, rc, state })
+        let hops = if private { route_hops() as usize } else { 0 };
+        Ok(Self {
+            api,
+            rc,
+            hops,
+            state,
+        })
     }
 
     async fn listen(&self) -> Result<Listener> {
         ops::add("route_new", 0);
-        let blob = retry(|| self.api.new_private_route())
+        let blob = retry(|| {
+            self.api
+                .new_custom_private_route(veilid_core::PrivateSpec {
+                    hop_count: self.hops,
+                    ..Default::default()
+                })
+        })
             .await
             .with_context(|| crate::tr!("cli.control.creazione_private_route"))?;
         let (tx, rx) = mpsc::channel(16);
