@@ -376,6 +376,8 @@ def env_for():
     # Le prove durano meno di uno slot: i nodi compaiono subito (vedi presence.rs). Attesa vera:
     # --varianti nome~LATENS_APPEAR_NOW=0
     env.setdefault("LATENS_APPEAR_NOW", "1")
+    # Centinaia di identità sullo stesso computer: prova di lavoro leggera (vedi pow.rs).
+    env.setdefault("LATENS_POW_BITS", "2")
     env["RUST_LOG"] = env.get("RUST_LOG", "warn")
     return env
 

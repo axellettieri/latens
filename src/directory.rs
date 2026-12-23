@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::proto::Bytes32;
 
-pub const DIRECTORY_VERSION: u8 = 4;
+pub const DIRECTORY_VERSION: u8 = 5;
 
 /// Caselle del record della directory.
 pub const DIRECTORY_SLOTS: u16 = 64;

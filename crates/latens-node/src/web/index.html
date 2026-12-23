@@ -600,7 +600,8 @@ function renderReview(rv) {
 function ago(now, t) { if (!t) return "—"; const m = Math.max(0, Math.round((now - t) / 60)); return T("gui.st.minutes_ago", m); }
 function catalogLine(st) {
   const c = st.catalog, parts = [];
-  if (c.hidden_until) parts.push(T("gui.st.cat_hidden", new Date(c.hidden_until * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })));
+  if (c.creating_identity) parts.push(T("gui.st.cat_identity"));
+  else if (c.hidden_until) parts.push(T("gui.st.cat_hidden", new Date(c.hidden_until * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })));
   else if (c.head_error) parts.push(T("gui.st.cat_own_err", c.head_error));
   else if (c.head_published) parts.push(T("gui.st.cat_own", ago(st.now, c.head_published)));
   else parts.push(T("gui.st.cat_own_none"));

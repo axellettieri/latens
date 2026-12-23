@@ -324,3 +324,19 @@ avvio sempre accesi, anzianità accorciata a 30 minuti; nei riassunti la dimensi
 di lavoro e la percentuale di coppie di nodi con liste compatibili.
 
 Da fare prima della release: prova al banco con 150 nodi e andirivieni; prova sui nodi veri.
+
+## Decisione su M8 (verifica dei relay a campione): non si fa
+
+La revisione propone di non far provare a ogni nodo tutti i relay, perché chi annuncia un relay
+riceve così l'IP di ogni nodo. Si è deciso di lasciare la prova diretta:
+
+- l'elenco degli IP si ottiene comunque: ogni nodo di Latens è anche un nodo Veilid, e chi
+  gestisce qualche nodo Veilid nella stessa rete vede gli indirizzi degli altri. Che un IP usi
+  Latens è già dichiarato non segreto nel modello delle minacce;
+- la prova diretta è ciò che impedisce a chiunque, relay di avvio compresi, di far entrare in
+  rubrica relay finti o spenti: delegarla riaprirebbe in parte C1;
+- sotto i 64 relay ogni nodo li usa comunque tutti, quindi non cambierebbe nulla.
+
+Contro l'uso dei nodi per colpire terzi restano i limiti già presenti (solo porte da 1024 in su,
+al più 16 relay per rete /16, attese crescenti, tetto per /24 ai suggerimenti), e da
+`fase-13` ogni identità costa minuti di calcolo invece di una frazione di secondo (M7).

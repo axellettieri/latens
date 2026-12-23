@@ -908,7 +908,7 @@ async fn main() -> Result<()> {
         Cmd::RelayId { data } => {
             // Solo la chiave pubblica: il file relay.key resta dov'è.
             let id =
-                tokio::task::spawn_blocking(move || PowIdentity::load_or_create(&data, "relay"))
+                tokio::task::spawn_blocking(move || PowIdentity::load_key(&data, "relay"))
                     .await??;
             println!("{}", latens_node::session::hex(&id.public()));
         }

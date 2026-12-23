@@ -12,7 +12,7 @@ use latens::{
         keyword_keys, normalize_keywords, size_mib, CatalogEntry, ContentKind, CATALOG_SHARDS,
         CATALOG_SLOTS, CATALOG_VERSION, ENTRY_MAX_AGE_SECS, MAX_KEYWORDS, MAX_PER_PUBLISHER,
     },
-    pow::{id_pow_ok, ID_POW_BITS},
+    pow::id_pow_ok,
     proto::{decode, encode, open, seal, Bytes32},
 };
 
@@ -39,13 +39,22 @@ impl Identity {
         Ok(Self(PowIdentity::load_or_create(data_dir, "pseudonimo")?))
     }
 
+    /// Senza calcolare la prova di lavoro, se manca (vedi [`PowIdentity::load_key`]).
+    pub fn load_key(data_dir: &Path) -> Result<Self> {
+        Ok(Self(PowIdentity::load_key(data_dir, "pseudonimo")?))
+    }
+
+    pub fn is_proven(&self) -> bool {
+        self.0.is_proven()
+    }
+
     pub fn public(&self) -> Bytes32 {
         self.0.public()
     }
 
     /// Prova di lavoro dello pseudonimo.
     pub fn pow(&self) -> u64 {
-        self.0.pow
+        self.0.pow()
     }
 
     /// Firma con lo pseudonimo.
@@ -73,7 +82,7 @@ fn read_entry(seal_key: &Bytes32, data: &[u8], now: u64) -> Option<CatalogEntry>
     {
         return None;
     }
-    if !id_pow_ok(&entry.publisher, entry.id_pow, ID_POW_BITS)
+    if !id_pow_ok(&entry.publisher, entry.id_pow)
         || !verify(&entry.publisher, &entry.signing_bytes(), &entry.signature)
     {
         return None;
@@ -272,7 +281,7 @@ pub async fn publish_hinted(
         keywords: keywords.clone(),
         created: now(),
         publisher: identity.public(),
-        id_pow: identity.0.pow,
+        id_pow: identity.0.pow(),
         signature: Vec::new(),
     };
     entry.signature = identity.0.sign(&entry.signing_bytes());
@@ -566,7 +575,7 @@ mod tests {
             keywords: vec!["casella".into(), "altro".into()],
             created: now(),
             publisher: b.public(),
-            id_pow: b.0.pow,
+            id_pow: b.0.pow(),
             signature: Vec::new(),
         };
         other.signature = b.0.sign(&other.signing_bytes());

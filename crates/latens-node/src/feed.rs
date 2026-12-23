@@ -11,7 +11,7 @@ use crate::catalog::Identity;
 use crate::relays::verify;
 
 /// Versione del formato dei blocchi.
-pub const FEED_VERSION: u8 = 3;
+pub const FEED_VERSION: u8 = 4;
 
 /// Dimensione massima di un blocco codificato.
 pub const MAX_BLOCK_BYTES: usize = 256 * 1024;
@@ -167,11 +167,11 @@ impl Block {
         if b.version != FEED_VERSION {
             bail!("versione del blocco sconosciuta");
         }
-        if !latens::pow::id_pow_ok(&b.publisher, b.id_pow, latens::pow::ID_POW_BITS) {
-            bail!("pseudonimo senza prova di lavoro");
-        }
         if !verify(&b.publisher, &b.signing_bytes(), &b.signature) {
             bail!("firma del blocco non valida");
+        }
+        if !latens::pow::id_pow_ok(&b.publisher, b.id_pow) {
+            bail!("pseudonimo senza prova di lavoro");
         }
         if ext_len(&b.ext) > MAX_BLOCK_EXT_BYTES {
             bail!("campi aggiuntivi del blocco oltre il limite");

@@ -14,7 +14,7 @@ use crate::shards::{pick_slot, read_chain, shard_seed};
 
 /// Formato della testa. Cambia solo se cambiano i campi fissi: le aggiunte vanno in `ext`,
 /// che le versioni precedenti conservano e ignorano.
-pub const HEAD_VERSION: u8 = 3;
+pub const HEAD_VERSION: u8 = 4;
 
 /// Versione dell'app che scrive la testa (dal Cargo.toml): serve all'avviso di aggiornamento.
 pub fn app_version() -> (u16, u16, u16) {
@@ -148,8 +148,8 @@ impl Head {
             && self.ext.iter().map(|(_, v)| 2 + v.len()).sum::<usize>() <= MAX_HEAD_EXT_BYTES
             && now.saturating_sub(self.time) <= HEAD_MAX_AGE_SECS
             && self.time <= now + 600 // niente teste dal futuro
-            && latens::pow::id_pow_ok(&self.publisher, self.id_pow, latens::pow::ID_POW_BITS)
             && verify(&self.publisher, &self.signing_bytes(), &self.signature)
+            && latens::pow::id_pow_ok(&self.publisher, self.id_pow)
     }
 }
 

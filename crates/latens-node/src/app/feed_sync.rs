@@ -40,6 +40,8 @@ const SNAPSHOT_AFTER_BLOCKS: u64 = 100;
 pub struct CatalogStatus {
     /// Sequenza del nostro registro.
     pub own_seq: u64,
+    /// La prova di lavoro dello pseudonimo è in corso (solo al primo avvio).
+    pub creating_identity: bool,
     /// La nostra testa non è ancora in rete: comparirà al più tardi a quest'ora (unix). Vedi
     /// [`crate::presence`].
     pub hidden_until: Option<u64>,
@@ -149,6 +151,9 @@ impl App {
     /// Aggiorna il nostro registro con ciò che serviamo e annunciamo adesso: aggiunge i
     /// contenuti nuovi, toglie quelli spariti, pubblica i blocchi e la testa.
     pub(super) async fn update_feed(self: &Arc<Self>) -> Result<()> {
+        if !self.identity.is_proven() {
+            return Ok(()); // riparte appena c'è la prova di lavoro (vedi `appear`)
+        }
         let wanted: BTreeMap<String, (u8, u64, String)> = self
             .provided
             .lock()
@@ -380,6 +385,17 @@ impl App {
     /// Decide quando il nodo può mostrarsi nel catalogo (testa e casella postale). Cercare e
     /// scaricare funzionano da subito. Vedi [`crate::presence`]. Non termina.
     pub(super) async fn appear(self: Arc<Self>) {
+        // Lo pseudonimo vale solo con la sua prova di lavoro: qualche minuto, una volta sola.
+        if !self.identity.is_proven() {
+            self.catalog_status.lock().unwrap().creating_identity = true;
+            let id = self.identity.clone();
+            crate::relays::long_work(move || {
+                id.pow();
+            })
+            .await;
+            self.catalog_status.lock().unwrap().creating_identity = false;
+            self.rescan_now();
+        }
         while self.control.get().is_none() {
             tokio::time::sleep(Duration::from_secs(1)).await;
         }

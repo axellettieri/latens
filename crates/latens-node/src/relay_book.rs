@@ -2659,7 +2659,7 @@ mod tests {
                 issuer_keys: vec![],
                 created,
                 node: id.public(),
-                id_pow: id.pow,
+                id_pow: id.pow(),
                 signature: vec![],
             };
             a.signature = id.sign(&a.signing_bytes());
@@ -2711,7 +2711,7 @@ mod tests {
                 issuer_keys: vec![],
                 created: t,
                 node: id.public(),
-                id_pow: id.pow,
+                id_pow: id.pow(),
                 signature: vec![],
             };
             a.signature = id.sign(&a.signing_bytes());

@@ -4,7 +4,7 @@
 
 use std::{
     net::{IpAddr, SocketAddr},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -17,7 +17,7 @@ use latens::{
         RelayAnnounce, RelayCard, ANNOUNCE_EVERY_SECS, ANNOUNCE_MAX_AGE_SECS, DIRECTORY_SHARDS,
         DIRECTORY_SLOTS, DIRECTORY_VERSION, MAX_PEERS, PEERS_VERSION, RELAY_RECORD_SLOTS,
     },
-    pow::{find_id_pow, id_pow_ok, ID_POW_BITS},
+    pow::{find_id_pow, id_pow_ok},
     proto::{decode, encode, open, seal, Bytes32},
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -47,18 +47,27 @@ fn random24() -> [u8; 24] {
 // Identità con proof-of-work
 // ---------------------------------------------------------------------------
 
-/// Chiave Ed25519 salvata su file, con il suo proof-of-work.
+/// Chiave Ed25519 salvata su file, con la sua prova di lavoro.
 /// Il nodo ne ha due distinte: lo pseudonimo del catalogo e l'identità di relay,
 /// così l'IP pubblico di un relay non si collega ai file che quel nodo condivide.
 pub struct PowIdentity {
     pub(crate) key: SigningKey,
-    pub pow: u64,
+    pow: std::sync::OnceLock<u64>,
+    pow_path: PathBuf,
 }
 
 impl PowIdentity {
-    /// Carica `<nome>.key` (e `<nome>.pow`) dalla cartella, o li crea. Il primo calcolo
-    /// del proof-of-work richiede qualche secondo.
+    /// Carica `<nome>.key` (e `<nome>.pow`) dalla cartella, o li crea. Se la prova di lavoro
+    /// manca la calcola: blocca per qualche minuto.
     pub fn load_or_create(data_dir: &Path, name: &str) -> Result<Self> {
+        let id = Self::load_key(data_dir, name)?;
+        id.pow();
+        Ok(id)
+    }
+
+    /// Come [`PowIdentity::load_or_create`], senza calcolare la prova se manca: la fa la prima
+    /// chiamata a [`PowIdentity::pow`].
+    pub fn load_key(data_dir: &Path, name: &str) -> Result<Self> {
         crate::config::ensure_data_dir(data_dir)?;
         let path = data_dir.join(format!("{name}.key"));
         let seed: [u8; 32] = match std::fs::read(&path) {
@@ -75,20 +84,34 @@ impl PowIdentity {
         let key = SigningKey::from_bytes(&seed);
         let public = key.verifying_key().to_bytes();
         let pow_path = data_dir.join(format!("{name}.pow"));
-        let cached = std::fs::read(&pow_path)
+        let pow = std::sync::OnceLock::new();
+        if let Some(n) = std::fs::read(&pow_path)
             .ok()
             .and_then(|b| <[u8; 8]>::try_from(b).ok())
             .map(u64::from_le_bytes)
-            .filter(|n| id_pow_ok(&public, *n, ID_POW_BITS));
-        let pow = match cached {
-            Some(n) => n,
-            None => {
-                let n = find_id_pow(&public, ID_POW_BITS);
-                std::fs::write(&pow_path, n.to_le_bytes()).ok();
-                n
-            }
-        };
-        Ok(Self { key, pow })
+            .filter(|n| id_pow_ok(&public, *n))
+        {
+            let _ = pow.set(n);
+        }
+        Ok(Self { key, pow, pow_path })
+    }
+
+    /// La prova di lavoro c'è già: [`PowIdentity::pow`] risponde subito.
+    pub fn is_proven(&self) -> bool {
+        self.pow.get().is_some()
+    }
+
+    /// Prova di lavoro dell'identità. Se manca la calcola con metà dei processori, una
+    /// identità alla volta: blocca per qualche minuto.
+    pub fn pow(&self) -> u64 {
+        *self.pow.get_or_init(|| {
+            static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+            let threads = std::thread::available_parallelism().map_or(1, |n| n.get() / 2);
+            let n = find_id_pow(&self.public(), threads);
+            std::fs::write(&self.pow_path, n.to_le_bytes()).ok();
+            n
+        })
     }
 
     pub fn public(&self) -> Bytes32 {
@@ -103,6 +126,17 @@ impl PowIdentity {
     pub(crate) fn seed(&self) -> Bytes32 {
         self.key.to_bytes()
     }
+}
+
+/// Esegue un calcolo di minuti in un thread a parte. Non `spawn_blocking`: alla chiusura il
+/// programma aspetterebbe la fine del calcolo.
+pub(crate) async fn long_work(f: impl FnOnce() + Send + 'static) {
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    std::thread::spawn(move || {
+        f();
+        let _ = tx.send(());
+    });
+    let _ = rx.await;
 }
 
 /// Verifica Ed25519 "strict": rifiuta chiavi deboli (di ordine piccolo, con cui esistono
@@ -154,9 +188,10 @@ pub fn valid_announce(a: &RelayAnnounce, t: u64) -> bool {
         && a.probe_route.len() <= 8192
         && a.issuer_keys.len() <= 4
         && a.issuer_keys.iter().all(|k| k.der.len() <= 1024)
-        && id_pow_ok(&a.node, a.id_pow, ID_POW_BITS)
         && verify(&a.node, &a.signing_bytes(), &a.signature)
         && relay_socket(&a.url).is_ok()
+        // Per ultima: è il controllo più costoso.
+        && id_pow_ok(&a.node, a.id_pow)
 }
 
 /// Firma un annuncio per `url`.
@@ -175,7 +210,7 @@ pub fn sign_announce(
         issuer_keys,
         created: now(),
         node: identity.public(),
-        id_pow: identity.pow,
+        id_pow: identity.pow(),
         signature: Vec::new(),
     };
     a.signature = identity.sign(&a.signing_bytes());
@@ -961,8 +996,8 @@ mod tests {
         assert_eq!(
             PowIdentity::load_or_create(dir.path(), "relay")
                 .unwrap()
-                .pow,
-            id.pow
+                .pow(),
+            id.pow()
         );
 
         announce(

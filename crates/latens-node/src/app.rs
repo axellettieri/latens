@@ -464,6 +464,12 @@ impl App {
     }
 
     pub async fn start(data_dir: PathBuf) -> Result<Arc<App>> {
+        if let Some(bits) = crate::control::diag_env("LATENS_POW_BITS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+        {
+            latens::pow::set_work_bits_for_testbed(bits);
+        }
         crate::config::ensure_data_dir(&data_dir)?;
         let config = Config::load_or_default(&data_dir)?;
         crate::i18n::set_language(config.language.as_deref());
@@ -471,7 +477,7 @@ impl App {
         let fs = FsStore::load(data_dir.join("blobs")).await?;
         let data_dir2 = data_dir.clone();
         let identity = Arc::new(
-            tokio::task::spawn_blocking(move || Identity::load_or_create(&data_dir2)).await??,
+            tokio::task::spawn_blocking(move || Identity::load_key(&data_dir2)).await??,
         );
         let inbox = Arc::new(crate::inbox::Inbox::load_or_create(&data_dir)?);
         let relays = RelayBook::open(
@@ -645,7 +651,7 @@ impl App {
     async fn reachability_loop(self: Arc<Self>) {
         let dir = self.data_dir.clone();
         let relay_id =
-            match tokio::task::spawn_blocking(move || PowIdentity::load_or_create(&dir, "relay"))
+            match tokio::task::spawn_blocking(move || PowIdentity::load_key(&dir, "relay"))
                 .await
             {
                 Ok(Ok(id)) => Arc::new(id),
@@ -673,6 +679,15 @@ impl App {
         let id_hex = hex(&relay_id.public());
         println!("{}", crate::tr!("cli.app.relay_identity", id_hex));
         let _ = self.relay_id.set(id_hex);
+        // Senza prova di lavoro gli altri nodi non accettano l'annuncio.
+        if !relay_id.is_proven() {
+            self.set_relay(false, None, crate::tr!("cli.app.creating_identity"));
+            let id = relay_id.clone();
+            relays::long_work(move || {
+                id.pow();
+            })
+            .await;
+        }
         let publisher =
             relays::RelayPublisher::new(relay_id.clone(), self.relay_pages.clone());
         let mut probes: Option<relays::ProbeService> = None;
