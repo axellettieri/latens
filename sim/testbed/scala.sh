@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Prove a scala crescente nel banco di prova (ai-one): compila fase-12 se serve, poi fa girare
+# Prove a scala crescente nel banco di prova (ai-one): compila il ramo di sviluppo se serve, poi fa girare
 # reti di 20, 50 e 100 nodi app una dopo l'altra e alla fine stampa un confronto.
 #
 # Uso: bash scala.sh [--dimensioni 20,50,100] [--ore 1] [--arene N] [--modi app,idle]
@@ -8,6 +8,7 @@
 #   d'ambiente per i nodi (niente spazi né virgolette; "base" senza variabili).
 # --misto F: rete mista, la frazione F dei nodi app gira la release --vecchia (predefinita
 #   v0.2.3, scaricata da GitHub); nei riassunti hanno il ruolo "<ruolo>-vecchio".
+# --ramo R: ramo da compilare (predefinito fase-13).
 # --churn: i nodi si spengono e si riaccendono come nel modello.
 # --solo-analisi: rifà solo i riassunti (passi 4-7) sui risultati dell'ultima prova;
 #   --passi 6,7 ne stampa solo alcuni; --commit dice quale testbed.py usare.
@@ -37,7 +38,8 @@ EXTRA=
 SOLO_ANALISI=
 RIVEDI=
 PASSI=
-COMMIT=fase-12
+COMMIT=
+RAMO=fase-13
 while [ $# -gt 0 ]; do
   case "$1" in
     --dimensioni) DIM=$2; shift ;;
@@ -51,11 +53,13 @@ while [ $# -gt 0 ]; do
     --semi) EXTRA="$EXTRA --relay-seeds $2"; shift ;;
     --solo-analisi) SOLO_ANALISI=1 ;;  # rifà solo i passi 4-6 sui risultati dell'ultima prova
     --commit) COMMIT=$2; shift ;;      # con --solo-analisi: versione di testbed.py per i riassunti
+    --ramo) RAMO=$2; shift ;;
     --passi) PASSI=$2; shift ;;        # passi da stampare (4,5,6,7); predefinito tutti
     --rivedi) RIVEDI=1 ;;              # prima di cominciare stampa le liste dei relay della prova precedente
   esac
   shift
 done
+COMMIT=${COMMIT:-$RAMO}
 export LATENS_RELAY_PROBATION_SECS=${LATENS_RELAY_PROBATION_SECS:-1800}
 cd "$TB" || exit 1
 come_utente() { sudo -u "$U" -H bash -c "$1"; }
@@ -154,8 +158,9 @@ if [ -n "$RIVEDI" ] && [ -d "$OUT" ]; then
   echo "=== 0. prova precedente: liste dei relay secondo da quanto è acceso il nodo ==="
   liste_per_eta
 fi
-echo "=== 1. compilazione di fase-12 ==="
-come_utente "git -C $SRC fetch -q origin fase-12 && git -C $SRC checkout -q -B fase-12 origin/fase-12"
+echo "=== 1. compilazione di $RAMO ==="
+come_utente "git -C $SRC fetch -q origin $RAMO && git -C $SRC checkout -q -B $RAMO origin/$RAMO" \
+  || { echo "SCARICAMENTO DI $RAMO FALLITO"; exit 1; }
 come_utente ". ~/.cargo/env; cd $SRC && cargo build --release -q -p latens-node --bin latens --features diagnostica 2>&1 | grep -E '^error'; test -x target/release/latens" \
   || { echo "COMPILAZIONE FALLITA"; exit 1; }
 git -C "$SRC" log -1 --format='commit %h %s'
