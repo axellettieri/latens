@@ -636,3 +636,35 @@ async fn relay_gia_spenti_non_sono_una_linea_caduta() {
     assert!(book.current().is_empty());
     assert_eq!(book.remembered_len(), 4);
 }
+
+/// Un nodo entrato quando il relay di avvio non conosceva ancora nessun anziano: riletto
+/// l'elenco, li riconosce senza aspettare di averli visti lui stesso per tre giorni.
+#[tokio::test(flavor = "multi_thread")]
+async fn nodo_nuovo_impara_chi_e_diventato_anziano() {
+    relays::allow_loopback_relays_for_simulation();
+    let control = Control::Mem(MemControl::default());
+    let mut all = Vec::new();
+    for i in 0..5 {
+        all.push(Relay::start(identity(i).await).await);
+    }
+    let seed = all[0].seed();
+    for r in &all {
+        r.book.set_seeds(vec![seed.clone()]);
+        r.publish(&control).await;
+    }
+    all[0].book.refresh(&control).await.unwrap();
+    all[0].publisher.update_peers(&all[0].book);
+
+    let dir = tempfile::tempdir().unwrap();
+    let node = RelayBook::open(vec![], vec![seed.clone()], dir.path());
+    round(&node, &control).await;
+    assert_eq!((node.verified_len(), node.seniors()), (5, 1));
+
+    all[0].book.age_for_test(4 * DAY);
+    round(&all[0].book, &control).await;
+    // Pagina nuova: un publisher appena creato la firma subito.
+    let publisher = RelayPublisher::new(all[0].id.clone(), all[0].pages.clone());
+    publisher.update_peers(&all[0].book);
+    round(&node, &control).await;
+    assert_eq!(node.seniors(), 5);
+}

@@ -98,6 +98,9 @@ const KNOWN_PER_WIDE: usize = 16;
 const CARD_EVERY: Duration = Duration::from_secs(6 * 3600);
 /// Ogni quanto si rilegge l'elenco dei pari di uno stesso relay.
 const PEERS_EVERY: Duration = Duration::from_secs(6 * 3600);
+/// Un nodo che si sta mettendo in pari dipende dalla parola dei relay di avvio per sapere chi è
+/// anziano, e intanto i relay lo diventano: rilegge i loro elenchi più spesso.
+const PEERS_EVERY_CATCHING_UP: Duration = Duration::from_secs(20 * 60);
 /// Elenchi dei pari letti per giro: di più finché la rubrica è piccola.
 const PEER_LISTS_PER_REFRESH: usize = 3;
 const PEER_LISTS_AT_START: usize = 8;
@@ -1032,13 +1035,20 @@ impl RelayBook {
             // porta la lista di lavoro del turno, che con molti relay cambia ogni volta.
             let epoch = current_epoch();
             let active: HashSet<Bytes32> = st.active.iter().map(|s| s.node).collect();
+            let seed_every = if t.saturating_sub(st.catch_up_from) < CATCH_UP_SECS {
+                PEERS_EVERY_CATCHING_UP
+            } else {
+                PEERS_EVERY
+            };
             let mut v: Vec<((Bytes32, bool), String)> = st
                 .known
                 .iter()
                 .filter(|(key, k)| {
                     k.ok()
                         && (k.peers_at.is_none_or(|p| p.elapsed() >= PEERS_EVERY)
-                            || (k.peers_epoch != epoch && active.contains(&key.0)))
+                            || (active.contains(&key.0)
+                                && (k.peers_epoch != epoch
+                                    || k.peers_at.is_none_or(|p| p.elapsed() >= seed_every))))
                 })
                 .map(|(key, k)| (*key, k.url.clone()))
                 .collect();

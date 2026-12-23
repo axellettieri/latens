@@ -758,6 +758,8 @@ pub(crate) fn own_side(url: &str, addr: SocketAddr) -> SocketAddr {
 /// due versioni dell'elenco dei pari: chi sovrascrive di continuo non ci fa scrivere di
 /// continuo.
 const REWRITE_MIN: Duration = Duration::from_secs(30 * 60);
+/// Lo stesso per l'elenco dei pari di un relay di avvio.
+const SEED_PEERS_MIN: Duration = Duration::from_secs(5 * 60);
 /// L'annuncio nell'indice si rinnova quando è più vecchio di così (vale 3 giorni).
 const INDEX_REWRITE_SECS: u64 = 86_400;
 
@@ -894,17 +896,20 @@ impl RelayPublisher {
     }
 
     /// Aggiorna la pagina con l'elenco dei pari: i relay verificati dalla rubrica. Si
-    /// rifirma quando l'elenco cambia (non più di una volta ogni mezz'ora) e comunque ogni
+    /// rifirma quando l'elenco cambia (non più di una volta ogni mezz'ora; un relay di avvio,
+    /// da cui i nodi nuovi imparano chi è anziano, ogni 5 minuti) e comunque ogni
     /// tanto, perché un elenco troppo vecchio non viene accettato.
     pub fn update_peers(&self, book: &RelayBook) {
         // Solo un relay di avvio dice anche da quanto conosce gli altri relay.
-        let peers = book.peer_entries(book.is_seed(&self.identity.public()));
+        let seed = book.is_seed(&self.identity.public());
+        let min = if seed { SEED_PEERS_MIN } else { REWRITE_MIN };
+        let peers = book.peer_entries(seed);
         let digest = *blake3::hash(&encode(&peers)).as_bytes();
         let mut st = self.state.lock().unwrap();
         let due = match st.peers {
             None => true,
             Some((d, at)) => {
-                (d != digest && at.elapsed() >= REWRITE_MIN)
+                (d != digest && at.elapsed() >= min)
                     || at.elapsed().as_secs() >= ANNOUNCE_EVERY_SECS
             }
         };

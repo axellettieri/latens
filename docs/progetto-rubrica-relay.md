@@ -283,7 +283,7 @@ vedono i relay gli uni degli altri. I nodi vanno aggiornati tutti insieme.
 | Rinnovo dell'annuncio nell'indice | quando ha più di un giorno, o manca, o l'indirizzo è cambiato |
 | Quota dei nuovi | un terzo della lista, almeno 2, con almeno 3 anziani |
 | Tetti per rete | 2 per /24 (o /48), 4 per /16 (o /32) |
-| Elenco dei pari | al massimo 256 voci; riletto ogni 6 ore per relay |
+| Elenco dei pari | al massimo 256 voci; riletto ogni 6 ore per relay (quello di un relay di avvio ogni 20 minuti finché il nodo si mette in pari; lui lo aggiorna al più ogni 5 minuti) |
 | Suggerimenti | 512 in coda, 32 per elenco (tutti da un relay di avvio), 64 prove per passata, 2 per /24, 10 s per prova, 2 tentativi (3 da un relay di avvio) |
 | Relay in memoria | 2048 in tutto, 16 per rete /16 (o /32) |
 | Prove dei relay mai verificati | 8 s per prova, 60 s per giro |
