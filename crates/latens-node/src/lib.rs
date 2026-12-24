@@ -20,13 +20,14 @@ pub mod foreground;
 #[cfg(test)]
 mod fuzz_decoders;
 pub mod heads;
-pub mod inbox;
 pub mod i18n;
+pub mod inbox;
 pub mod lists;
 pub mod load;
 pub mod presence;
 pub mod protect;
 pub mod relay_book;
+pub mod relay_tls;
 pub mod relays;
 pub mod reputation;
 pub mod secret;

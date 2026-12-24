@@ -127,10 +127,7 @@ pub async fn simulate(cfg: SimConfig) -> Result<()> {
     let mut servers: Vec<Option<RelayHandle>> = Vec::new();
     let mut urls = Vec::new();
     for id in &relay_ids {
-        let signer: data::RelaySigner = {
-            let id = id.clone();
-            std::sync::Arc::new(move |m: &[u8]| id.sign(m))
-        };
+        let signer = data::RelaySigner::new(id.clone());
         let limits = RelayLimits {
             signer: Some(signer),
             ..Default::default()
@@ -329,8 +326,8 @@ pub async fn simulate(cfg: SimConfig) -> Result<()> {
                 let (control, book, rep) = (control.clone(), book.clone(), rep.clone());
                 checks.spawn(async move {
                     let opts = FetchOptions {
-                direct: Vec::new(),
-                direct_only: false,
+                        direct: Vec::new(),
+                        direct_only: false,
                         max_sources: 3,
                         max_rounds: 1,
                         max_size: None,

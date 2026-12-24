@@ -9,6 +9,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use crate::relay_tls::Who;
 use anyhow::{anyhow, bail, Context, Result};
 use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 use latens::{
@@ -350,11 +351,8 @@ pub async fn write_record(
 
 /// Annunci validi nel record di proprietà del relay `node` (vuoto se il record non c'è).
 pub async fn read_record(control: &Control, node: &Bytes32) -> Result<Vec<RelayAnnounce>> {
-    let raw = crate::control::tagged(
-        "relay",
-        control.read_by_owner(node, RELAY_RECORD_SLOTS, 0),
-    )
-    .await?;
+    let raw =
+        crate::control::tagged("relay", control.read_by_owner(node, RELAY_RECORD_SLOTS, 0)).await?;
     Ok(raw
         .and_then(|d| open(&relay_record_seal(), &d))
         .and_then(|d| decode::<RelayCard>(&d))
@@ -439,11 +437,12 @@ pub fn public_socket(url: &str) -> Result<SocketAddr> {
 }
 
 /// Controlla che all'indirizzo risponda davvero un relay iroh (GET /ping → 200).
-pub async fn check_relay(addr: SocketAddr) -> Result<()> {
+pub async fn check_relay(addr: SocketAddr, who: &Who) -> Result<()> {
     let fut = async {
-        let mut s = tokio::net::TcpStream::connect(addr).await?;
+        let mut s = crate::relay_tls::connect(addr, who).await?;
         let req = format!("GET /ping HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
         s.write_all(req.as_bytes()).await?;
+        s.flush().await?;
         let mut buf = [0u8; 64];
         let n = s.read(&mut buf).await?;
         anyhow::Ok(String::from_utf8_lossy(&buf[..n]).starts_with("HTTP/1.1 200"))
@@ -462,14 +461,16 @@ pub async fn check_relay(addr: SocketAddr) -> Result<()> {
 /// che il relay serve ora, se la dichiara (vedi [`crate::data::RELAY_ANN_TAG_HEADER`]).
 pub async fn check_identity(addr: SocketAddr, node: &Bytes32) -> Result<Option<String>> {
     let nonce = crate::data::random32();
+    let who = &Who::Node(*node);
     let hexn: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
     let fut = async {
-        let mut s = tokio::net::TcpStream::connect(addr).await?;
+        let mut s = crate::relay_tls::connect(addr, who).await?;
         let req = format!(
             "GET {}{hexn} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n",
             crate::data::RELAY_ID_PATH
         );
         s.write_all(req.as_bytes()).await?;
+        s.flush().await?;
         let mut buf = Vec::with_capacity(512);
         let mut chunk = [0u8; 512];
         while buf.len() < 1024 {
@@ -501,7 +502,8 @@ pub async fn check_identity(addr: SocketAddr, node: &Bytes32) -> Result<Option<S
     let tag = head.lines().find_map(|l| {
         let (k, v) = l.split_once(':')?;
         let v = v.trim();
-        (k.trim().eq_ignore_ascii_case(crate::data::RELAY_ANN_TAG_HEADER)
+        (k.trim()
+            .eq_ignore_ascii_case(crate::data::RELAY_ANN_TAG_HEADER)
             && v.len() == 16
             && v.bytes().all(|b| b.is_ascii_hexdigit()))
         .then(|| v.to_ascii_lowercase())
@@ -511,11 +513,12 @@ pub async fn check_identity(addr: SocketAddr, node: &Bytes32) -> Result<Option<S
 
 /// Legge una pagina servita dal relay stesso (`/latens-ann`, `/latens-peers`): al massimo
 /// `max` byte di contenuto.
-pub async fn fetch_page(addr: SocketAddr, path: &str, max: usize) -> Result<Vec<u8>> {
+pub async fn fetch_page(addr: SocketAddr, who: &Who, path: &str, max: usize) -> Result<Vec<u8>> {
     let fut = async {
-        let mut s = tokio::net::TcpStream::connect(addr).await?;
+        let mut s = crate::relay_tls::connect(addr, who).await?;
         let req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
         s.write_all(req.as_bytes()).await?;
+        s.flush().await?;
         let mut buf = Vec::with_capacity(2048);
         let mut chunk = [0u8; 4096];
         loop {
@@ -565,7 +568,7 @@ fn content_length(head: &[u8]) -> Option<usize> {
 /// quelli validi. Chi chiama controlla che l'identità sia quella attesa e fa la prova
 /// d'identità: da sola, questa pagina dice solo cosa il relay dichiara.
 pub async fn fetch_card(addr: SocketAddr, t: u64) -> Result<Vec<RelayAnnounce>> {
-    let raw = fetch_page(addr, crate::data::RELAY_ANN_PATH, 16 * 1024).await?;
+    let raw = fetch_page(addr, &Who::Any, crate::data::RELAY_ANN_PATH, 16 * 1024).await?;
     let card: RelayCard =
         decode(&raw).ok_or_else(|| anyhow!(crate::tr!("cli.relays.risponde_ma_non_e_un")))?;
     Ok(card_announces(card, None, t))
@@ -573,7 +576,13 @@ pub async fn fetch_card(addr: SocketAddr, t: u64) -> Result<Vec<RelayAnnounce>> 
 
 /// Elenco dei pari del relay `node` (`GET /latens-peers`), se firmato da lui e recente.
 pub async fn fetch_peers(addr: SocketAddr, node: &Bytes32, t: u64) -> Result<PeerList> {
-    let raw = fetch_page(addr, crate::data::RELAY_PEERS_PATH, 32 * 1024).await?;
+    let raw = fetch_page(
+        addr,
+        &Who::Node(*node),
+        crate::data::RELAY_PEERS_PATH,
+        32 * 1024,
+    )
+    .await?;
     let list: PeerList =
         decode(&raw).ok_or_else(|| anyhow!(crate::tr!("cli.relays.risponde_ma_non_e_un")))?;
     anyhow::ensure!(
@@ -642,7 +651,7 @@ pub async fn serve_probes(
                             unreachable()
                         }
                         Ok(addr) => match async {
-                            check_relay(addr).await?;
+                            check_relay(addr, &Who::Node(p.node)).await?;
                             check_identity(addr, &p.node).await
                         }
                         .await
@@ -658,15 +667,14 @@ pub async fn serve_probes(
                                 // d'identità.)
                                 let mut sigs = Vec::new();
                                 if !p.blinded.is_empty() {
-                                    let announced = book
-                                        .as_ref()
-                                        .is_some_and(|b| b.knows(&p.node, &p.url))
-                                        || fetch_card(addr, now()).await.is_ok_and(|c| {
-                                            c.iter().any(|a| {
-                                                a.node == p.node
-                                                    && canonical(&a.url) == canonical(&p.url)
-                                            })
-                                        });
+                                    let announced =
+                                        book.as_ref().is_some_and(|b| b.knows(&p.node, &p.url))
+                                            || fetch_card(addr, now()).await.is_ok_and(|c| {
+                                                c.iter().any(|a| {
+                                                    a.node == p.node
+                                                        && canonical(&a.url) == canonical(&p.url)
+                                                })
+                                            });
                                     if announced {
                                         sigs = issuer
                                             .issue(addr.ip(), &p.node, p.period, &p.blinded)
@@ -838,8 +846,8 @@ impl RelayPublisher {
         probe_route: &[u8],
         issuer_keys: &[latens::credits::IssuerKey],
     ) -> Vec<RelayAnnounce> {
-        let content = *blake3::hash(&encode(&(urls, limit_mbit, probe_route, issuer_keys)))
-            .as_bytes();
+        let content =
+            *blake3::hash(&encode(&(urls, limit_mbit, probe_route, issuer_keys))).as_bytes();
         let mut st = self.state.lock().unwrap();
         let fresh = st.content == Some(content)
             && st
@@ -904,9 +912,11 @@ impl RelayPublisher {
                 && match book.index_entry(&a.node, v6) {
                     IndexEntry::Unknown => false,
                     IndexEntry::Missing => !recent,
-                    IndexEntry::Present { url: there, created } => {
-                        there != url
-                            || (!recent && t.saturating_sub(created) >= INDEX_REWRITE_SECS)
+                    IndexEntry::Present {
+                        url: there,
+                        created,
+                    } => {
+                        there != url || (!recent && t.saturating_sub(created) >= INDEX_REWRITE_SECS)
                     }
                 };
             if due {

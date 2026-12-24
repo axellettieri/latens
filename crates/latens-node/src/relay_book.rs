@@ -13,6 +13,7 @@
 //! - l'anzianità è di un'identità in una rete, e non la dichiara il relay: la stabiliscono
 //!   ciò che il nodo ha visto e, per chi non ha storia, i relay di avvio.
 
+use crate::relay_tls::Who;
 use std::{
     collections::{HashMap, HashSet},
     net::SocketAddr,
@@ -159,7 +160,10 @@ pub enum IndexEntry {
     Unknown,
     /// Non c'è: mai scritto, scaduto, o tolto da qualcuno.
     Missing,
-    Present { url: String, created: u64 },
+    Present {
+        url: String,
+        created: u64,
+    },
 }
 
 /// Un relay di avvio: identità fissata, indirizzo solo come suggerimento.
@@ -191,7 +195,11 @@ pub fn parse_seed(s: &str) -> Option<Seed> {
 
 /// Seed da usare: quelli inclusi (solo per la rete di Latens) più quelli della configurazione.
 pub fn effective_seeds(latens_network: bool, extra: &[String]) -> Vec<Seed> {
-    let builtin = if latens_network { LATENS_RELAY_SEEDS } else { &[] };
+    let builtin = if latens_network {
+        LATENS_RELAY_SEEDS
+    } else {
+        &[]
+    };
     let mut out: Vec<Seed> = Vec::new();
     let mut seen = HashSet::new();
     for s in builtin
@@ -475,7 +483,11 @@ impl RelayBook {
     }
 
     /// Rubrica con la memoria su file nella cartella dati e i relay di avvio.
-    pub fn open(configured: Vec<String>, seeds: Vec<Seed>, data_dir: &std::path::Path) -> Arc<Self> {
+    pub fn open(
+        configured: Vec<String>,
+        seeds: Vec<Seed>,
+        data_dir: &std::path::Path,
+    ) -> Arc<Self> {
         let path = data_dir.join(BOOK_FILE);
         let mut state = BookState::default();
         let mut keep: Vec<Bytes32> = Vec::new();
@@ -680,6 +692,17 @@ impl RelayBook {
             .is_some_and(|k| k.url == url)
     }
 
+    /// Identità del relay verificato a questo URL: chi si collega la pretende (vedi
+    /// [`crate::relay_tls`]).
+    pub fn node_of(&self, url: &str) -> Option<Bytes32> {
+        let url = canonical(url);
+        let st = self.state.lock().unwrap();
+        st.known
+            .values()
+            .find(|k| k.url == url && k.ok())
+            .map(|k| k.node)
+    }
+
     /// Com'era nell'indice condiviso, all'ultima lettura, l'annuncio di questa identità per
     /// questa famiglia di indirizzi: chi pubblica decide da qui se riscriverlo.
     pub fn index_entry(&self, node: &Bytes32, v6: bool) -> IndexEntry {
@@ -759,7 +782,12 @@ impl RelayBook {
         let mut out = Vec::new();
         if let Some((at, added, removed, total)) = st.alarm_changed {
             if t.saturating_sub(at) <= ALARM_SHOWN_SECS {
-                out.push(crate::tr!("cli.relays.alarm_changed", added, removed, total));
+                out.push(crate::tr!(
+                    "cli.relays.alarm_changed",
+                    added,
+                    removed,
+                    total
+                ));
             }
         }
         if let Some((at, n)) = st.alarm_flood {
@@ -861,7 +889,8 @@ impl RelayBook {
                 .any(|v6| st.known.get(&(*node, *v6)).is_some_and(|k| k.ok()))
         };
         // Finché nessuno risponde e in elenco ce ne sono altri si insiste a ogni giro.
-        let hurry = seeds.len() > st.active.len() && !st.active.iter().any(|s| verified(&st, &s.node));
+        let hurry =
+            seeds.len() > st.active.len() && !st.active.iter().any(|s| verified(&st, &s.node));
         let seeds_due = hurry || st.seeds_at.is_none_or(|t| t.elapsed() >= SEED_EVERY);
         if seeds_due {
             st.seeds_at = Some(Instant::now());
@@ -875,7 +904,8 @@ impl RelayBook {
             }
             // Chi non risponde da più tentativi si sostituisce con un altro dell'elenco, ma
             // solo se la linea funziona: altrimenti sembrerebbero spenti tutti.
-            let online = st.known.values().any(|k| k.ok()) || st.known.values().all(|k| k.last_ok == 0);
+            let online =
+                st.known.values().any(|k| k.ok()) || st.known.values().all(|k| k.last_ok == 0);
             let gone: HashSet<Bytes32> = st
                 .seed_fails
                 .iter()
@@ -1228,10 +1258,7 @@ impl RelayBook {
                 }
                 None => {
                     crate::control::count("relay_hint_fail", 0);
-                    let e = st
-                        .target_fail
-                        .entry(url)
-                        .or_insert((Instant::now(), 0));
+                    let e = st.target_fail.entry(url).or_insert((Instant::now(), 0));
                     e.0 = Instant::now();
                     e.1 = (e.1 + 1).min(8);
                     if let Some(h) = st
@@ -1350,7 +1377,7 @@ impl RelayBook {
                     (base.len() >= ALARM_MIN
                         && (removed * 2 > old.len()
                             || (added * 2 > new.len() && !flood && settled)))
-                    .then_some((added, removed, new.len()))
+                        .then_some((added, removed, new.len()))
                 });
                 if let Some((added, removed, total)) = changed {
                     st.alarm_changed = Some((t, added, removed, total));
@@ -1838,7 +1865,12 @@ async fn probe(
     // prova d'identità e pagine al proxy che gli sta davanti.
     let target = crate::relays::own_local(url).unwrap_or(addr);
     let side = own_side(url, addr);
-    if check_relay(target).await.is_err() {
+    let who = if target == addr {
+        Who::Node(*node)
+    } else {
+        Who::Plain
+    };
+    if check_relay(target, &who).await.is_err() {
         return (false, None, None);
     }
     let Ok(tag) = check_identity(side, node).await else {
@@ -1860,7 +1892,7 @@ async fn probe_hint(
     addr: SocketAddr,
     t: u64,
 ) -> Option<(Vec<RelayAnnounce>, Option<String>)> {
-    check_relay(addr).await.ok()?;
+    check_relay(addr, &Who::Node(*node)).await.ok()?;
     let card = fetch_card(addr, t).await.ok()?;
     card.iter()
         .any(|a| a.node == *node && relay_socket(&a.url).ok() == Some(addr))
@@ -1903,9 +1935,7 @@ fn standing(
     let own_week = first / WEEK_SECS;
     Cand {
         url,
-        senior: seed
-            || t.saturating_sub(first) >= probation
-            || vouched.is_some_and(|v| v.senior),
+        senior: seed || t.saturating_sub(first) >= probation || vouched.is_some_and(|v| v.senior),
         week: if seed {
             0
         } else {
@@ -1966,12 +1996,17 @@ pub(crate) fn cap_networks(urls: Vec<String>, simulation: bool) -> Vec<String> {
             if !seen.insert(u.clone()) {
                 return false;
             }
-            let n = narrow.get(&crate::credits::network_prefix(a.ip())).copied().unwrap_or(0);
+            let n = narrow
+                .get(&crate::credits::network_prefix(a.ip()))
+                .copied()
+                .unwrap_or(0);
             let w = wide.get(&wide_prefix(a.ip())).copied().unwrap_or(0);
             if n >= RELAYS_PER_NETWORK || w >= RELAYS_PER_WIDE_NETWORK {
                 return false;
             }
-            *narrow.entry(crate::credits::network_prefix(a.ip())).or_default() += 1;
+            *narrow
+                .entry(crate::credits::network_prefix(a.ip()))
+                .or_default() += 1;
             *wide.entry(wide_prefix(a.ip())).or_default() += 1;
             true
         })
@@ -2074,7 +2109,10 @@ mod tests {
 
     fn cand(i: usize, age_days: u64) -> Cand {
         // Ognuno in una rete /16 diversa.
-        seen(format!("http://{}.{}.0.1:3340", 20 + i / 250, i % 250), age_days)
+        seen(
+            format!("http://{}.{}.0.1:3340", 20 + i / 250, i % 250),
+            age_days,
+        )
     }
 
     #[test]
@@ -2128,7 +2166,11 @@ mod tests {
             assert_eq!(a.working.len(), MAX_RELAYS);
             // Qualunque sia l'ordine del turno, ai nuovi va al massimo un terzo dei posti:
             // nessuno di loro prende la lista capitando (o mettendosi) in testa all'ordine.
-            assert_eq!(count(&a.working), MAX_RELAYS - MAX_RELAYS / 3, "turno {epoch}");
+            assert_eq!(
+                count(&a.working),
+                MAX_RELAYS - MAX_RELAYS / 3,
+                "turno {epoch}"
+            );
             // Un nodo che conosce altri relay nuovi (nessuno in comune) sceglie gli stessi
             // anziani: le due liste si coprono per due terzi e la trattativa si fa.
             let b = select(with(600..1100), epoch, false);
@@ -2177,10 +2219,21 @@ mod tests {
             let b = select(subset(90), round % 7, false).working;
             let common = latens::directory::intersect(&a, &b);
             worst = worst.min(common.len());
-            assert!(latens::directory::acceptable(&a, &common), "{}", common.len());
-            assert!(latens::directory::acceptable(&b, &common), "{}", common.len());
+            assert!(
+                latens::directory::acceptable(&a, &common),
+                "{}",
+                common.len()
+            );
+            assert!(
+                latens::directory::acceptable(&b, &common),
+                "{}",
+                common.len()
+            );
         }
-        assert!(worst >= MAX_RELAYS * 2 / 3, "copertura minima {worst} su {MAX_RELAYS}");
+        assert!(
+            worst >= MAX_RELAYS * 2 / 3,
+            "copertura minima {worst} su {MAX_RELAYS}"
+        );
     }
 
     #[test]
@@ -2218,7 +2271,10 @@ mod tests {
             7,
             false,
         );
-        assert_eq!(s.kept, vec![honest.clone(), "http://50.60.5.1:3340".to_string()]);
+        assert_eq!(
+            s.kept,
+            vec![honest.clone(), "http://50.60.5.1:3340".to_string()]
+        );
         // ...e dalla sua /16 nemmeno da quattro relay più giovani sparsi in altre /24.
         let mut all = vec![mk(5, 200, 60)];
         all.extend((10..14).map(|c| mk(c, 1, 20)));
@@ -2227,7 +2283,11 @@ mod tests {
         assert!(s.kept.contains(&honest));
         // Tra relay nuovi vale lo stesso: chi è arrivato prima (qui, il giorno prima)
         // tiene il posto.
-        let s = select(vec![mk(6, 9, 2), mk(6, 1, 1), mk(6, 2, 1), mk(6, 3, 0)], 7, false);
+        let s = select(
+            vec![mk(6, 9, 2), mk(6, 1, 1), mk(6, 2, 1), mk(6, 3, 0)],
+            7,
+            false,
+        );
         assert_eq!(s.kept[0], "http://50.60.6.9:3340");
         assert_eq!(s.kept.len(), 2);
     }
@@ -2398,7 +2458,13 @@ mod tests {
             };
             for i in 0..40u16 {
                 let vouched = (i % 2 == 0).then_some(new);
-                known(&mut st, 100 + i, &format!("http://42.{i}.0.1:3340"), first, vouched);
+                known(
+                    &mut st,
+                    100 + i,
+                    &format!("http://42.{i}.0.1:3340"),
+                    first,
+                    vouched,
+                );
             }
         }
         book.rebuild(t, false);
@@ -2413,7 +2479,10 @@ mod tests {
         // per cui l'app deve avere dei relay di avvio inclusi.
         book.set_seeds(vec![]);
         book.rebuild(t, false);
-        assert_eq!((book.current().len(), book.seniors(), book.waiting()), (46, 0, 0));
+        assert_eq!(
+            (book.current().len(), book.seniors(), book.waiting()),
+            (46, 0, 0)
+        );
     }
 
     #[test]
@@ -2435,11 +2504,23 @@ mod tests {
                 st.voters.insert(id(200));
                 // Il nodo conosce da un mese il relay di avvio e altri cinque relay.
                 for i in 0..5u16 {
-                    known(&mut st, i, &format!("http://41.{i}.0.1:3340"), t - 30 * DAY, None);
+                    known(
+                        &mut st,
+                        i,
+                        &format!("http://41.{i}.0.1:3340"),
+                        t - 30 * DAY,
+                        None,
+                    );
                 }
                 known(&mut st, 200, "http://40.0.0.1:3340", t - 30 * DAY, None);
                 for i in 100..140u16 {
-                    known(&mut st, i, &format!("http://42.{i}.0.1:3340"), t - 60, Some(lie));
+                    known(
+                        &mut st,
+                        i,
+                        &format!("http://42.{i}.0.1:3340"),
+                        t - 60,
+                        Some(lie),
+                    );
                     st.known.get_mut(&(id(i), false)).unwrap().caught_up = caught_up;
                 }
             }
@@ -2598,7 +2679,11 @@ mod tests {
         book.rebuild(t, false);
         assert_eq!(book.alarms().len(), 1);
         assert_eq!(
-            book.state.lock().unwrap().alarm_changed.map(|a| (a.1, a.2, a.3)),
+            book.state
+                .lock()
+                .unwrap()
+                .alarm_changed
+                .map(|a| (a.1, a.2, a.3)),
             Some((0, 5, 3))
         );
         // Se è la nostra linea a essere caduta non è un allarme.
@@ -2686,7 +2771,10 @@ mod tests {
         let k = &st.known[&key];
         assert_eq!(k.url, "http://50.60.200.7:3340");
         assert!(k.check.is_none());
-        assert_eq!((k.first_seen, k.vouched.clone()), (t - 10 * DAY, vec![([9; 32], vouch)]));
+        assert_eq!(
+            (k.first_seen, k.vouched.clone()),
+            (t - 10 * DAY, vec![([9; 32], vouch)])
+        );
         // Un annuncio più vecchio (replica) non riporta indietro l'indirizzo.
         st.absorb(signed("http://50.60.1.1:3340", t - 300), t, false);
         assert_eq!(st.known[&key].url, "http://50.60.200.7:3340");
@@ -2722,7 +2810,13 @@ mod tests {
         // quella rete non entra, in un'altra rete sì.
         let mut st = BookState::default();
         for i in 0..KNOWN_PER_WIDE as u16 {
-            known(&mut st, i, &format!("http://50.60.{i}.1:{}", 2000 + i), t - 60, None);
+            known(
+                &mut st,
+                i,
+                &format!("http://50.60.{i}.1:{}", 2000 + i),
+                t - 60,
+                None,
+            );
         }
         st.absorb(signed(&newcomer, "http://50.60.99.1:3340"), t, false);
         assert_eq!(st.known.len(), KNOWN_PER_WIDE);
@@ -2751,7 +2845,11 @@ mod tests {
         // Uno su tre mente: né l'anzianità né la settimana passano.
         let one: Votes = vec![(id(1), v(true, 1))];
         assert_eq!(verdict(&one, &voters), None);
-        let one: Votes = vec![(id(1), v(true, 1)), (id(2), v(false, 90)), (id(3), v(false, 91))];
+        let one: Votes = vec![
+            (id(1), v(true, 1)),
+            (id(2), v(false, 90)),
+            (id(3), v(false, 91)),
+        ];
         assert_eq!(verdict(&one, &voters), Some(v(false, 90)));
         // Due su tre concordano.
         let two: Votes = vec![(id(1), v(true, 50)), (id(2), v(true, 60))];
@@ -2776,13 +2874,18 @@ mod tests {
         let seeds: Vec<Seed> = (0..5000u16)
             .map(|i| Seed {
                 node: id(i),
-                addr: format!("{}.{}.{}.1:3340", 60 + i % 5, i / 5 % 200, i / 1000).parse().ok(),
+                addr: format!("{}.{}.{}.1:3340", 60 + i % 5, i / 5 % 200, i / 1000)
+                    .parse()
+                    .ok(),
             })
             .collect();
         let none = HashSet::new();
         let a = choose_seeds(&seeds, &[], &none);
         assert_eq!(a.len(), ACTIVE_SEEDS);
-        let nets: HashSet<String> = a.iter().map(|s| wide_prefix(s.addr.unwrap().ip())).collect();
+        let nets: HashSet<String> = a
+            .iter()
+            .map(|s| wide_prefix(s.addr.unwrap().ip()))
+            .collect();
         assert_eq!(nets.len(), ACTIVE_SEEDS);
         // Sempre gli stessi finché ci sono; un altro nodo ne sceglie altri.
         let keep: Vec<Bytes32> = a.iter().map(|s| s.node).collect();
@@ -2792,7 +2895,9 @@ mod tests {
         let same: Vec<Seed> = (0..1000u16)
             .map(|i| Seed {
                 node: id(i),
-                addr: format!("60.1.{}.{}:3340", i / 250, i % 250 + 1).parse().ok(),
+                addr: format!("60.1.{}.{}:3340", i / 250, i % 250 + 1)
+                    .parse()
+                    .ok(),
             })
             .collect();
         assert_eq!(choose_seeds(&same, &[], &none).len(), 1);
@@ -2804,7 +2909,13 @@ mod tests {
             let mut st = book.state.lock().unwrap();
             let s = st.active[0].clone();
             let n = u16::from_le_bytes([s.node[0], s.node[1]]);
-            known(&mut st, n, &format!("http://{}", s.addr.unwrap()), now(), None);
+            known(
+                &mut st,
+                n,
+                &format!("http://{}", s.addr.unwrap()),
+                now(),
+                None,
+            );
             s
         };
         let before = book.state.lock().unwrap().active.clone();
@@ -2822,7 +2933,9 @@ mod tests {
     fn coda_dei_suggerimenti_piena() {
         let mut st = BookState::default();
         let addr = |i: usize| -> SocketAddr {
-            format!("60.{}.{}.1:3340", i / 250, i % 250).parse().unwrap()
+            format!("60.{}.{}.1:3340", i / 250, i % 250)
+                .parse()
+                .unwrap()
         };
         let v = |week| ([8; 32], Vouch { senior: true, week });
         for i in 0..MAX_HINTS {
@@ -2838,7 +2951,10 @@ mod tests {
         let failed = st.hints[7].addr;
         assert!(st.add_hint([2; 32], addr(MAX_HINTS), false, None));
         assert!(st.hints.iter().all(|h| h.addr != failed));
-        assert!(st.hints.iter().any(|h| h.trusted && h.vouched == vec![v(5)]));
+        assert!(st
+            .hints
+            .iter()
+            .any(|h| h.trusted && h.vouched == vec![v(5)]));
         // Lo stesso suggerimento ripetuto da un relay di avvio diventa fidato.
         assert!(!st.add_hint([2; 32], addr(MAX_HINTS), true, Some(v(9))));
         let h = st.hints.iter().find(|h| h.node == [2; 32]).unwrap();

@@ -103,10 +103,7 @@ impl Relay {
 }
 
 async fn spawn(id: &Arc<PowIdentity>, pages: &Arc<RelayPages>) -> (RelayHandle, String) {
-    let signer: RelaySigner = {
-        let id = id.clone();
-        Arc::new(move |m: &[u8]| id.sign(m))
-    };
+    let signer = RelaySigner::new(id.clone());
     let limits = RelayLimits {
         signer: Some(signer),
         pages: Some(pages.clone()),
@@ -180,8 +177,14 @@ async fn il_vandalo_dell_indice_non_conquista_la_rubrica() {
         latens::proto::decode::<latens::directory::PeerList>(&raw).unwrap()
     };
     assert_eq!(served(&honest[0]).peers.len(), 4);
-    assert!(served(&honest[0]).peers.iter().all(|p| p.senior && p.week > 0));
-    assert!(served(&honest[1]).peers.iter().all(|p| !p.senior && p.week == 0));
+    assert!(served(&honest[0])
+        .peers
+        .iter()
+        .all(|p| p.senior && p.week > 0));
+    assert!(served(&honest[1])
+        .peers
+        .iter()
+        .all(|p| !p.senior && p.week == 0));
     let honest_urls = sorted(honest.iter().map(|r| r.url.clone()).collect());
 
     // Un nodo acceso da dieci giorni.
@@ -215,7 +218,11 @@ async fn il_vandalo_dell_indice_non_conquista_la_rubrica() {
     );
     let mut expected = attacker_urls.clone();
     expected.push(honest[0].url.clone());
-    assert_eq!(in_index, sorted(expected), "nell'indice restano solo gli annunci dell'attaccante");
+    assert_eq!(
+        in_index,
+        sorted(expected),
+        "nell'indice restano solo gli annunci dell'attaccante"
+    );
 
     // Il nodo con storia: i relay onesti restano tutti, perché rispondono alla prova diretta;
     // i relay dell'attaccante sono nuovi e ne entrano due su tre; l'annuncio con
@@ -272,7 +279,10 @@ async fn il_vandalo_dell_indice_non_conquista_la_rubrica() {
     // (qui dopo un riavvio: tra due scritture passa almeno mezz'ora).
     let r = &honest[1];
     round(&r.book, &control).await;
-    assert_eq!(r.book.index_entry(&r.id.public(), false), IndexEntry::Missing);
+    assert_eq!(
+        r.book.index_entry(&r.id.public(), false),
+        IndexEntry::Missing
+    );
     let restarted = RelayPublisher::new(r.id.clone(), r.pages.clone());
     restarted.prepare(std::slice::from_ref(&r.url), 0, &[], &[]);
     restarted.publish(&control, &r.book).await.unwrap();
@@ -348,7 +358,11 @@ async fn riavvio_di_un_relay_senza_passare_dall_indice() {
     let relay = Relay::start(identity(0).await).await;
     relay.sign(b"route di prima");
     relay.book.refresh(&control).await.unwrap();
-    relay.publisher.publish(&control, &relay.book).await.unwrap();
+    relay
+        .publisher
+        .publish(&control, &relay.book)
+        .await
+        .unwrap();
     let in_index = || async {
         let mut d = relays::read_directory(&control).await.unwrap();
         assert_eq!(d.len(), 1);
@@ -374,7 +388,9 @@ async fn riavvio_di_un_relay_senza_passare_dall_indice() {
     // Nell'indice c'è ancora l'annuncio di prima; nel record di proprietà quello nuovo.
     assert_eq!(in_index().await, first);
     assert_eq!(
-        relays::read_record(&control, &relay.id.public()).await.unwrap(),
+        relays::read_record(&control, &relay.id.public())
+            .await
+            .unwrap(),
         vec![second.clone()]
     );
 
@@ -546,7 +562,10 @@ async fn elenco_dei_pari_con_voci_false() {
     assert!(!nodes.contains(&fake.public()));
     // Nemmeno l'anzianità che l'elenco dichiara conta: il bugiardo non è un relay di avvio.
     assert_eq!(node.seniors(), 0);
-    assert!(node.peer_entries(true).iter().all(|p| !p.senior && p.week > 1));
+    assert!(node
+        .peer_entries(true)
+        .iter()
+        .all(|p| !p.senior && p.week > 1));
 }
 
 /// Quando cade la linea del nodo tutti i relay smettono di rispondere insieme: la rubrica
@@ -587,10 +606,7 @@ async fn linea_caduta_e_tornata() {
     // I relay tornano agli stessi indirizzi: al giro dopo la lista è quella di prima,
     // senza bisogno dell'indice.
     for (r, addr) in all.iter_mut().zip(addrs) {
-        let signer: RelaySigner = {
-            let id = r.id.clone();
-            Arc::new(move |m: &[u8]| id.sign(m))
-        };
+        let signer = RelaySigner::new(r.id.clone());
         let limits = RelayLimits {
             signer: Some(signer),
             pages: Some(r.pages.clone()),

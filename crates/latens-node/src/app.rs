@@ -478,15 +478,10 @@ impl App {
         config.save(&data_dir)?;
         let fs = FsStore::load(data_dir.join("blobs")).await?;
         let data_dir2 = data_dir.clone();
-        let identity = Arc::new(
-            tokio::task::spawn_blocking(move || Identity::load_key(&data_dir2)).await??,
-        );
+        let identity =
+            Arc::new(tokio::task::spawn_blocking(move || Identity::load_key(&data_dir2)).await??);
         let inbox = Arc::new(crate::inbox::Inbox::load_or_create(&data_dir)?);
-        let relays = RelayBook::open(
-            config.relays.clone(),
-            config_seeds(&config),
-            &data_dir,
-        );
+        let relays = RelayBook::open(config.relays.clone(), config_seeds(&config), &data_dir);
         let data_dir_for_private = data_dir.clone();
         let wallet = Wallet::load(&data_dir);
         let issuer = Issuer::new(&data_dir);
@@ -627,7 +622,11 @@ impl App {
                 let control = Control::Veilid(c);
                 self.relays
                     .spawn_refresh(control.clone(), DIRECTORY_REFRESH_EVERY);
-                tokio::spawn(self.inbox.clone().run(control.clone(), self.visible.subscribe()));
+                tokio::spawn(
+                    self.inbox
+                        .clone()
+                        .run(control.clone(), self.visible.subscribe()),
+                );
                 let _ = self.control.set(control);
                 // Appena connessi: ritira le voci rimaste da un avvio precedente che non
                 // corrispondono più a file condivisi (attende la prima scansione).
@@ -654,9 +653,7 @@ impl App {
     async fn reachability_loop(self: Arc<Self>) {
         let dir = self.data_dir.clone();
         let relay_id =
-            match tokio::task::spawn_blocking(move || PowIdentity::load_key(&dir, "relay"))
-                .await
-            {
+            match tokio::task::spawn_blocking(move || PowIdentity::load_key(&dir, "relay")).await {
                 Ok(Ok(id)) => Arc::new(id),
                 Ok(Err(e)) => {
                     self.relay_public.send_replace(Some(false));
@@ -667,7 +664,7 @@ impl App {
                             "cli.app.identita_del_relay_non_disponibile",
                             format!("{e:#}")
                         ),
-                    )
+                    );
                 }
                 Err(e) => {
                     self.relay_public.send_replace(Some(false));
@@ -675,7 +672,7 @@ impl App {
                         false,
                         None,
                         crate::tr!("cli.app.identita_del_relay_non_disponibile", e),
-                    )
+                    );
                 }
             };
         // Serve per fissare questo relay come relay di avvio (`relay_seeds`) su altri nodi.
@@ -691,8 +688,7 @@ impl App {
             })
             .await;
         }
-        let publisher =
-            relays::RelayPublisher::new(relay_id.clone(), self.relay_pages.clone());
+        let publisher = relays::RelayPublisher::new(relay_id.clone(), self.relay_pages.clone());
         let mut probes: Option<relays::ProbeService> = None;
         let mut verified: Option<(String, std::time::Instant)> = None;
         loop {
@@ -724,10 +720,7 @@ impl App {
             };
 
             // Relay integrato in ascolto con l'URL attuale (riparte se l'IP è cambiato).
-            let signer: data::RelaySigner = {
-                let id = relay_id.clone();
-                Arc::new(move |m: &[u8]| id.sign(m))
-            };
+            let signer = data::RelaySigner::new(relay_id.clone());
             if let Err(e) = self.ensure_relay(port, limit, total, &url, signer).await {
                 self.relay_public.send_replace(Some(false));
                 self.set_relay(
@@ -747,13 +740,10 @@ impl App {
 
             // Servizio di verifica per gli altri relay: si ricrea se la sua route è morta.
             if probes.as_ref().is_none_or(|p| !p.alive()) {
-                probes = relays::serve_probes(
-                    &control,
-                    self.issuer.clone(),
-                    Some(self.relays.clone()),
-                )
-                .await
-                .ok();
+                probes =
+                    relays::serve_probes(&control, self.issuer.clone(), Some(self.relays.clone()))
+                        .await
+                        .ok();
             }
             // L'annuncio firmato è pronto (e servito dal relay stesso) già prima della
             // verifica: chi ci verifica lo legge lì e ci presenta agli altri relay.
@@ -811,8 +801,7 @@ impl App {
             self.relay_public.send_replace(Some(reachable));
             if reachable {
                 verified = Some((url.clone(), std::time::Instant::now()));
-                if let Err(e) = publisher.publish(&control, &self.relays).await
-                {
+                if let Err(e) = publisher.publish(&control, &self.relays).await {
                     println!(
                         "{}",
                         crate::tr!("cli.app.annuncio_del_relay_fallito", format!("{e:#}"))
@@ -1732,12 +1721,7 @@ impl App {
         let k = random_key();
         // Chi non ha risposto da poco (spento, ma nel catalogo fino a fine slot) va in fondo.
         let silent = self.silent_now();
-        boxes.sort_by_key(|(_, b)| {
-            (
-                silent.contains(b),
-                *blake3::keyed_hash(&k, b).as_bytes(),
-            )
-        });
+        boxes.sort_by_key(|(_, b)| (silent.contains(b), *blake3::keyed_hash(&k, b).as_bytes()));
         boxes.truncate(DIRECT_SOURCES);
         let keys = boxes.iter().map(|(_, b)| *b).collect();
         let found = self.find_inbox_routes(control, keys).await;
@@ -2308,7 +2292,9 @@ impl App {
                 .any(|d| &d.hash == h && d.state == DlState::Scarica)
         });
         for d in views.iter_mut().filter(|d| d.state == DlState::Scarica) {
-            let e = rates.entry(d.hash.clone()).or_insert((t, d.session_bytes, 0.0));
+            let e = rates
+                .entry(d.hash.clone())
+                .or_insert((t, d.session_bytes, 0.0));
             let dt = t.duration_since(e.0).as_secs_f64();
             if dt >= 1.0 {
                 let now_rate = d.session_bytes.saturating_sub(e.1) as f64 / dt;

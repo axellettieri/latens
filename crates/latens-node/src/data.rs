@@ -25,6 +25,7 @@ use iroh_blobs::{
     BlobsProtocol, Hash,
 };
 use iroh_relay::server::{RelayConfig, RelayUrls, Server, ServerConfig};
+use latens::proto::Bytes32;
 use tokio::sync::oneshot;
 
 /// Limiti di banda di un relay.
@@ -61,8 +62,7 @@ pub const RELAY_ANN_PATH: &str = "/latens-ann";
 /// Percorso dell'elenco dei pari del relay.
 pub const RELAY_PEERS_PATH: &str = "/latens-peers";
 
-/// Firma con l'identità di un relay.
-pub type RelaySigner = Arc<dyn Fn(&[u8]) -> Vec<u8> + Send + Sync>;
+pub use crate::relay_tls::{RelaySigner, Who};
 
 /// Prefisso dei messaggi firmati dalla prova d'identità del relay.
 pub const RELAY_ID_DOMAIN: &[u8] = b"latens v1 relay identity";
@@ -105,7 +105,8 @@ impl RelayHandle {
     }
 }
 
-/// Avvia un relay. Solo HTTP per ora: il contenuto è comunque cifrato end-to-end da QUIC.
+/// Avvia un relay. Con un'identità (`limits.signer`) la porta accetta TLS, vedi
+/// [`crate::relay_tls`]; il contenuto è comunque cifrato end-to-end da QUIC.
 /// Con un tetto totale il relay ascolta su localhost e davanti c'è un proxy TCP che divide
 /// un'unica quota di banda tra tutte le connessioni.
 /// Più URL pubblici (es. uno IPv4 e uno IPv6) servono lo stesso relay; il primo è quello
@@ -135,6 +136,11 @@ pub async fn spawn_relay(
     // Il proxy davanti al relay serve per il tetto totale, per la prova d'identità e per le
     // pagine del relay.
     let bps = limits.total.unwrap_or(0);
+    let tls = limits
+        .signer
+        .clone()
+        .map(crate::relay_tls::server_config)
+        .transpose()?;
     let (listener, proxy) = if bps == 0 && limits.signer.is_none() && limits.pages.is_none() {
         (outer, None)
     } else {
@@ -162,6 +168,7 @@ pub async fn spawn_relay(
                 load,
                 limits.signer.clone(),
                 limits.pages.clone(),
+                tls,
             ))),
         )
     };
@@ -173,11 +180,14 @@ pub async fn spawn_relay(
     let local: RelayUrl = format!("http://127.0.0.1:{local_port}").parse()?;
     if has_public && local != url {
         let mut all = publics.clone();
+        all.extend(publics.iter().filter_map(tls_url));
         all.push(local.clone());
         relay.relay_urls = Some(RelayUrls::new(all)?);
         set_local_alias(Some((publics, local)));
     } else {
-        relay.relay_urls = Some(RelayUrls::new([url.clone()])?);
+        relay.relay_urls = Some(RelayUrls::new(
+            [Some(url.clone()), tls_url(&url)].into_iter().flatten(),
+        )?);
     }
     if let Some(bps) = limits.per_client.and_then(std::num::NonZeroU32::new) {
         let mut rate = iroh_relay::server::ClientRateLimit::new(bps);
@@ -384,7 +394,9 @@ async fn throttled_proxy(
     load: Option<Arc<crate::load::NetLoad>>,
     signer: Option<RelaySigner>,
     pages: Option<Arc<RelayPages>>,
+    tls: Option<Arc<rustls::ServerConfig>>,
 ) {
+    let tls = tls.map(tokio_rustls::TlsAcceptor::from);
     let (up, down) = if bps > 0 {
         (
             Some(Arc::new(Bucket::new(bps))),
@@ -398,7 +410,7 @@ async fn throttled_proxy(
     let per_ip: Arc<Mutex<HashMap<std::net::IpAddr, usize>>> = Default::default();
     let local_rate: Arc<LocalRate> = Arc::default();
     loop {
-        let (mut client, peer) = match outer.accept().await {
+        let (client, peer) = match outer.accept().await {
             Ok(c) => c,
             Err(_) => {
                 // Per esempio troppi file aperti: si aspetta invece di girare a vuoto.
@@ -420,20 +432,28 @@ async fn throttled_proxy(
             }
         };
         let (up, down, load, signer) = (up.clone(), down.clone(), load.clone(), signer.clone());
-        let pages = pages.clone();
+        let (pages, tls) = (pages.clone(), tls.clone());
         let local_rate = local_rate.clone();
         tokio::spawn(async move {
             let _permit = permit;
             let _ip = ip_guard;
-            if (signer.is_some() || pages.is_some())
-                && answer_local(
-                    &mut client,
-                    signer.as_ref(),
-                    pages.as_deref(),
-                    &local_rate,
-                    peer.ip(),
-                )
-                .await
+            client.set_nodelay(true).ok();
+            let Some(mut client) = unwrap_tls(client, tls).await else {
+                return;
+            };
+            let head = read_head(&mut client).await;
+            if head.is_empty() {
+                return;
+            }
+            if answer_local(
+                &mut client,
+                &head,
+                signer.as_ref(),
+                pages.as_deref(),
+                &local_rate,
+                peer.ip(),
+            )
+            .await
             {
                 return;
             }
@@ -442,28 +462,26 @@ async fn throttled_proxy(
             if load
                 .as_ref()
                 .is_some_and(|l| crate::load::saturated(l.bytes_per_sec(), bps))
+                && !head.starts_with(b"GET /ping")
             {
-                let mut head = [0u8; 16];
-                let n = match tokio::time::timeout(Duration::from_secs(5), client.peek(&mut head))
-                    .await
-                {
-                    Ok(Ok(n)) => n,
-                    _ => return,
-                };
-                if !head[..n].starts_with(b"GET /ping") {
-                    use tokio::io::AsyncWriteExt;
-                    let _ = client
-                        .write_all(b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 60\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                        .await;
+                use tokio::io::AsyncWriteExt;
+                let _ = client
+                    .write_all(b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 60\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+                let _ = client.shutdown().await;
+                return;
+            }
+            let Ok(mut server) = tokio::net::TcpStream::connect(inner).await else {
+                return;
+            };
+            server.set_nodelay(true).ok();
+            {
+                use tokio::io::AsyncWriteExt;
+                if server.write_all(&head).await.is_err() {
                     return;
                 }
             }
-            let Ok(server) = tokio::net::TcpStream::connect(inner).await else {
-                return;
-            };
-            client.set_nodelay(true).ok();
-            server.set_nodelay(true).ok();
-            let (cr, cw) = client.into_split();
+            let (cr, cw) = tokio::io::split(client);
             let (sr, sw) = server.into_split();
             let activity = Arc::new(std::sync::atomic::AtomicU64::new(0));
             let idle = {
@@ -492,43 +510,66 @@ async fn throttled_proxy(
 /// Inizio comune delle richieste a cui risponde il proxy stesso.
 const LOCAL_PREFIX: &[u8] = b"GET /latens-";
 
+/// Tempo massimo per l'inizio della richiesta, handshake TLS escluso.
+const HEAD_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Se il primo byte è quello di TLS completa l'handshake; altrimenti la connessione resta
+/// com'è. `None` se non arriva niente o l'handshake fallisce.
+async fn unwrap_tls(
+    client: tokio::net::TcpStream,
+    tls: Option<tokio_rustls::TlsAcceptor>,
+) -> Option<crate::relay_tls::BoxIo> {
+    let Some(tls) = tls else {
+        return Some(Box::new(client));
+    };
+    let mut first = [0u8; 1];
+    match tokio::time::timeout(HEAD_TIMEOUT, client.peek(&mut first)).await {
+        Ok(Ok(1)) => {}
+        _ => return None,
+    }
+    if first[0] != crate::relay_tls::TLS_FIRST_BYTE {
+        return Some(Box::new(client));
+    }
+    match tokio::time::timeout(crate::relay_tls::HANDSHAKE, tls.accept(client)).await {
+        Ok(Ok(s)) => Some(Box::new(s)),
+        _ => None,
+    }
+}
+
+/// Legge l'inizio della richiesta: tutta l'intestazione se è per il proxy, altrimenti quanto
+/// basta per capire che non lo è. Quello che si è letto va poi passato al relay.
+async fn read_head(client: &mut crate::relay_tls::BoxIo) -> Vec<u8> {
+    use tokio::io::AsyncReadExt;
+    let mut head = Vec::with_capacity(512);
+    let mut buf = [0u8; 512];
+    let read = async {
+        while head.len() < 2048 {
+            match client.read(&mut buf).await {
+                Ok(n) if n > 0 => head.extend_from_slice(&buf[..n]),
+                _ => return,
+            }
+            let k = head.len().min(LOCAL_PREFIX.len());
+            let ours = head[..k] == LOCAL_PREFIX[..k];
+            if !ours || head.windows(4).any(|w| w == b"\r\n\r\n") {
+                return;
+            }
+        }
+    };
+    let _ = tokio::time::timeout(HEAD_TIMEOUT, read).await;
+    head
+}
+
 /// Se la connessione chiede la prova d'identità o una pagina del relay, risponde e
-/// restituisce `true`. Le altre richieste passano al relay senza essere consumate.
+/// restituisce `true`. `seen` è l'inizio della richiesta, già letto.
 async fn answer_local(
-    client: &mut tokio::net::TcpStream,
+    client: &mut crate::relay_tls::BoxIo,
+    seen: &[u8],
     signer: Option<&RelaySigner>,
     pages: Option<&RelayPages>,
     rate: &LocalRate,
     peer: std::net::IpAddr,
 ) -> bool {
     use tokio::io::AsyncWriteExt;
-    let mut head = [0u8; 160];
-    let mut n = 0;
-    for _ in 0..20 {
-        n = match tokio::time::timeout(Duration::from_secs(2), client.peek(&mut head)).await {
-            Ok(Ok(n)) => n,
-            _ => return false,
-        };
-        if n == 0 {
-            return false;
-        }
-        let seen = &head[..n];
-        // Non è per noi: lo si capisce dai primi byte, senza aspettare altro.
-        let ours = if n >= LOCAL_PREFIX.len() {
-            seen.starts_with(LOCAL_PREFIX)
-        } else {
-            LOCAL_PREFIX.starts_with(seen)
-        };
-        if !ours {
-            return false;
-        }
-        // Per decidere serve la riga di richiesta intera.
-        if n >= LOCAL_PREFIX.len() && (seen.contains(&b'\n') || n == head.len()) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    let seen = &head[..n];
     if !seen.starts_with(LOCAL_PREFIX) || !seen.contains(&b'\n') {
         return false;
     }
@@ -572,29 +613,17 @@ async fn answer_local(
         Ask::Page(_) if peers_page && !rate.allow_peer_list() => Ask::TooMany,
         ask => ask,
     };
-    // Si consuma la richiesta prima di rispondere: chiudere con byte non letti nel buffer
-    // farebbe arrivare un reset invece della risposta.
-    {
-        use tokio::io::AsyncReadExt;
-        let mut sink = vec![0u8; n];
-        if client.read_exact(&mut sink).await.is_err() {
-            return true;
-        }
-        let mut rest = [0u8; 512];
-        while !sink.windows(4).any(|w| w == b"\r\n\r\n") && sink.len() < 2048 {
-            match tokio::time::timeout(Duration::from_millis(500), client.read(&mut rest)).await {
-                Ok(Ok(k)) if k > 0 => sink.extend_from_slice(&rest[..k]),
-                _ => break,
-            }
-        }
-    }
     let mut extra = String::new();
     let (status, kind, body): (&str, &str, Vec<u8>) = match ask {
         Ask::Identity(nonce) => {
             let mut msg = RELAY_ID_DOMAIN.to_vec();
             msg.extend_from_slice(&nonce);
             let signer = signer.expect("controllato sopra");
-            let sig: String = signer(&msg).iter().map(|b| format!("{b:02x}")).collect();
+            let sig: String = signer
+                .sign(&msg)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
             if let Some(p) = pages {
                 let card = p.ann.lock().unwrap();
                 if !card.is_empty() {
@@ -634,8 +663,8 @@ fn unhex32(s: &str) -> Option<[u8; 32]> {
 }
 
 async fn pump(
-    mut from: tokio::net::tcp::OwnedReadHalf,
-    mut to: tokio::net::tcp::OwnedWriteHalf,
+    mut from: impl tokio::io::AsyncRead + Unpin,
+    mut to: impl tokio::io::AsyncWrite + Unpin,
     bucket: Option<Arc<Bucket>>,
     activity: Arc<std::sync::atomic::AtomicU64>,
 ) {
@@ -650,7 +679,8 @@ async fn pump(
         if let Some(b) = &bucket {
             b.take(n).await;
         }
-        if to.write_all(&buf[..n]).await.is_err() {
+        // Con TLS il flush serve: senza, l'ultimo record può restare in memoria.
+        if to.write_all(&buf[..n]).await.is_err() || to.flush().await.is_err() {
             return;
         }
     }
@@ -682,6 +712,47 @@ pub fn dial_url(relay: &RelayUrl) -> RelayUrl {
     }
 }
 
+/// Lo stesso indirizzo con lo schema di TLS. Negli annunci e nelle liste l'URL di un relay
+/// resta `http://IP:porta`, che lì è solo un nome: il collegamento si fa con questo.
+fn tls_url(relay: &RelayUrl) -> Option<RelayUrl> {
+    let s = relay.as_str().strip_prefix("http://")?;
+    let v6 = relay
+        .host_str()
+        .and_then(|h| h.strip_prefix('[')?.strip_suffix(']')?.parse().ok());
+    match v6 {
+        Some(ip) => format!(
+            "https://{}:{}",
+            crate::relay_tls::v6_name(ip),
+            relay.port_or_known_default()?
+        ),
+        None => format!("https://{s}"),
+    }
+    .parse()
+    .ok()
+}
+
+/// Come collegarsi davvero a un relay: indirizzo da comporre e chi deve rispondere. `node` è
+/// l'identità che ha in rubrica.
+pub fn dial(relay: &RelayUrl, node: Option<Bytes32>) -> (RelayUrl, Who) {
+    let url = dial_url(relay);
+    if url != *relay {
+        return (url, Who::Plain); // il nostro, da localhost
+    }
+    let loopback = relay
+        .host_str()
+        .and_then(|h| h.parse::<std::net::IpAddr>().ok())
+        .is_some_and(|ip| ip.is_loopback());
+    let who = match node {
+        Some(n) => Who::Node(n),
+        None if loopback => Who::Plain,
+        None => Who::Any,
+    };
+    match tls_url(relay) {
+        Some(t) if who != Who::Plain => (t, who),
+        _ => (url, Who::Plain),
+    }
+}
+
 /// Ascolto TCP. Su un indirizzo "tutti" (0.0.0.0 o ::) prova prima un socket doppio
 /// IPv6+IPv4 (anche su Windows, dove di norma un socket IPv6 non accetta IPv4); se il
 /// sistema non ha IPv6 ripiega su IPv4.
@@ -709,19 +780,25 @@ pub fn bind_tcp(addr: SocketAddr) -> std::io::Result<std::net::TcpListener> {
 /// Il relay accetta connessioni nuove? Un relay saturo risponde subito 503 (vedi
 /// [`RelayLimits::total`]); qualunque altra risposta, o nessuna, lascia decidere al
 /// collegamento vero.
-pub async fn relay_full(relay: &RelayUrl) -> bool {
-    matches!(admission(relay).await, Some(true))
+pub async fn relay_full(relay: &RelayUrl, node: Option<Bytes32>) -> bool {
+    matches!(admission(relay, node).await, Some(true))
 }
 
 /// Il relay è pieno o non risponde, visto da noi: l'unica ragione per seguire l'altra parte su
 /// un relay di riserva.
-pub async fn relay_unusable(relay: &RelayUrl) -> bool {
-    !matches!(admission(relay).await, Some(false))
+pub async fn relay_unusable(relay: &RelayUrl, node: Option<Bytes32>) -> bool {
+    !matches!(admission(relay, node).await, Some(false))
 }
 
 /// Pieno (`Some(true)`), libero (`Some(false)`) o irraggiungibile (`None`).
-async fn admission(relay: &RelayUrl) -> Option<bool> {
-    let dial = dial_url(relay);
+async fn admission(relay: &RelayUrl, node: Option<Bytes32>) -> Option<bool> {
+    let (dial, who) = dial(relay, node);
+    // L'URL per iroh può avere un nome al posto dell'indirizzo: qui serve l'indirizzo.
+    let dial = if who == Who::Plain {
+        dial
+    } else {
+        relay.clone()
+    };
     let (Some(host), Some(port)) = (dial.host_str(), dial.port_or_known_default()) else {
         return None;
     };
@@ -731,9 +808,14 @@ async fn admission(relay: &RelayUrl) -> Option<bool> {
         .to_string();
     let fut = async move {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let mut s = tokio::net::TcpStream::connect((host.as_str(), port)).await?;
+        let addr = tokio::net::lookup_host((host.as_str(), port))
+            .await?
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("nessun indirizzo"))?;
+        let mut s = crate::relay_tls::connect(addr, &who).await?;
         s.write_all(b"GET /latens-ammissione HTTP/1.1\r\nHost: relay\r\nConnection: close\r\n\r\n")
             .await?;
+        s.flush().await?;
         let mut buf = [0u8; 16];
         let n = s.read(&mut buf).await?;
         anyhow::ensure!(n > 0, "nessuna risposta");
@@ -747,15 +829,19 @@ async fn admission(relay: &RelayUrl) -> Option<bool> {
 
 /// Endpoint che comunica SOLO tramite il relay indicato: nessun socket diretto,
 /// nessun relay di terzi, nessun indirizzo IP pubblicato. Chiave effimera passata dal chiamante.
+/// `node`: identità del relay, che il collegamento TLS pretende.
 pub async fn relay_only_endpoint(
     secret: SecretKey,
     relay: RelayUrl,
+    node: Option<Bytes32>,
     alpns: Vec<Vec<u8>>,
 ) -> Result<Endpoint> {
-    let relay = dial_url(&relay);
+    let (relay, who) = dial(&relay, node);
     let ep = Endpoint::builder(presets::Minimal)
         .secret_key(secret)
         .relay_mode(RelayMode::Custom(RelayMap::from(relay)))
+        .ca_tls_config(crate::relay_tls::iroh_tls(&who))
+        .dns_resolver(crate::relay_tls::local_names())
         .clear_ip_transports()
         .addr_filter(AddrFilter::relay_only())
         .alpns(alpns)
@@ -985,10 +1071,7 @@ mod gate_tests {
         let dir = tempfile::tempdir().unwrap();
         let id = Arc::new(crate::relays::PowIdentity::load_or_create(dir.path(), "relay").unwrap());
         let other = crate::relays::PowIdentity::load_or_create(dir.path(), "altro").unwrap();
-        let signer: RelaySigner = {
-            let id = id.clone();
-            Arc::new(move |m: &[u8]| id.sign(m))
-        };
+        let signer = RelaySigner::new(id.clone());
         let limits = RelayLimits {
             signer: Some(signer),
             ..Default::default()
@@ -1001,7 +1084,7 @@ mod gate_tests {
             .trim_end_matches('/')
             .parse()
             .unwrap();
-        crate::relays::check_relay(addr).await.unwrap();
+        crate::relays::check_relay(addr, &Who::Plain).await.unwrap();
         crate::relays::check_identity(addr, &id.public())
             .await
             .unwrap();
@@ -1018,10 +1101,7 @@ mod gate_tests {
         use crate::relays::{check_identity, check_relay, fetch_page};
         let dir = tempfile::tempdir().unwrap();
         let id = Arc::new(crate::relays::PowIdentity::load_or_create(dir.path(), "relay").unwrap());
-        let signer: RelaySigner = {
-            let id = id.clone();
-            Arc::new(move |m: &[u8]| id.sign(m))
-        };
+        let signer = RelaySigner::new(id.clone());
         let pages: Arc<RelayPages> = Arc::default();
         let limits = RelayLimits {
             signer: Some(signer),
@@ -1038,20 +1118,28 @@ mod gate_tests {
             .parse()
             .unwrap();
         // Niente da servire ancora: nessuna pagina e nessuna impronta.
-        assert!(fetch_page(addr, RELAY_ANN_PATH, 1000).await.is_err());
+        assert!(fetch_page(addr, &Who::Any, RELAY_ANN_PATH, 1000)
+            .await
+            .is_err());
         assert_eq!(check_identity(addr, &id.public()).await.unwrap(), None);
         *pages.ann.lock().unwrap() = b"annuncio".to_vec();
         *pages.peers.lock().unwrap() = vec![7u8; 20_000];
         assert_eq!(
-            fetch_page(addr, RELAY_ANN_PATH, 1000).await.unwrap(),
+            fetch_page(addr, &Who::Any, RELAY_ANN_PATH, 1000)
+                .await
+                .unwrap(),
             b"annuncio"
         );
         assert_eq!(
-            fetch_page(addr, RELAY_PEERS_PATH, 32 * 1024).await.unwrap(),
+            fetch_page(addr, &Who::Any, RELAY_PEERS_PATH, 32 * 1024)
+                .await
+                .unwrap(),
             vec![7u8; 20_000]
         );
         // Più lunga di quanto chi chiede è disposto a leggere.
-        assert!(fetch_page(addr, RELAY_PEERS_PATH, 1000).await.is_err());
+        assert!(fetch_page(addr, &Who::Any, RELAY_PEERS_PATH, 1000)
+            .await
+            .is_err());
         // La prova d'identità dice quale annuncio il relay sta servendo.
         assert_eq!(
             check_identity(addr, &id.public()).await.unwrap(),
@@ -1063,7 +1151,7 @@ mod gate_tests {
             Some(ann_tag(b"annuncio nuovo"))
         );
         // Dietro il proxy il relay vero risponde come sempre.
-        check_relay(addr).await.unwrap();
+        check_relay(addr, &Who::Plain).await.unwrap();
         // Indirizzi IPv6 della stessa /64 contano come uno; l'elenco dei pari ha anche un
         // tetto complessivo.
         let rate = LocalRate::default();
@@ -1081,12 +1169,14 @@ mod gate_tests {
         assert!(!rate.allow_peer_list());
         // Oltre il tetto di richieste al minuto il proxy non serve più quell'indirizzo...
         for _ in 0..LOCAL_REQUESTS_PER_MIN {
-            let _ = fetch_page(addr, RELAY_ANN_PATH, 1000).await;
+            let _ = fetch_page(addr, &Who::Any, RELAY_ANN_PATH, 1000).await;
         }
-        assert!(fetch_page(addr, RELAY_ANN_PATH, 1000).await.is_err());
+        assert!(fetch_page(addr, &Who::Any, RELAY_ANN_PATH, 1000)
+            .await
+            .is_err());
         assert!(check_identity(addr, &id.public()).await.is_err());
         // ...ma il relay resta raggiungibile: il /ping non passa di lì.
-        check_relay(addr).await.unwrap();
+        check_relay(addr, &Who::Plain).await.unwrap();
         relay.shutdown().await;
     }
 
@@ -1108,7 +1198,7 @@ mod gate_tests {
             .trim_end_matches('/')
             .parse()
             .unwrap();
-        crate::relays::check_relay(addr).await.unwrap();
+        crate::relays::check_relay(addr, &Who::Plain).await.unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         assert!(a.http_connections() > a0);
         assert_eq!(b.http_connections(), b0);
@@ -1160,9 +1250,14 @@ mod gate_tests {
         ensure_padding(&provider_store).await.unwrap();
 
         let a_secret = new_secret();
-        let b = relay_only_endpoint(new_secret(), url.clone(), vec![iroh_blobs::ALPN.to_vec()])
-            .await
-            .unwrap();
+        let b = relay_only_endpoint(
+            new_secret(),
+            url.clone(),
+            None,
+            vec![iroh_blobs::ALPN.to_vec()],
+        )
+        .await
+        .unwrap();
         let b_id = b.id();
         let (gate, _c, _d) = GatedBlobs::new(
             &provider_store,
@@ -1171,7 +1266,7 @@ mod gate_tests {
         );
         let _router = Router::builder(b).accept(iroh_blobs::ALPN, gate).spawn();
 
-        let a = relay_only_endpoint(a_secret, url.clone(), vec![])
+        let a = relay_only_endpoint(a_secret, url.clone(), None, vec![])
             .await
             .unwrap();
         let addr = EndpointAddr::from_parts(b_id, [TransportAddr::Relay(dial_url(&url))]);
@@ -1198,6 +1293,124 @@ mod gate_tests {
                 .execute_get(conn.clone(), get(padding_hash()))
                 .await;
             assert_eq!(r.is_ok(), n < 2, "riempimento {n}: {r:?}");
+        }
+        relay.shutdown().await;
+    }
+
+    /// M9: verso un relay con identità si passa da TLS, e chi non ha quella chiave non entra
+    /// nel mezzo. I trasferimenti funzionano anche così.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn relay_con_tls_e_chiave_fissata() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = tempfile::tempdir().unwrap();
+        let id = Arc::new(crate::relays::PowIdentity::load_or_create(dir.path(), "relay").unwrap());
+        let limits = RelayLimits {
+            signer: Some(RelaySigner::new(id.clone())),
+            ..Default::default()
+        };
+        // L'osservatore sta davanti al relay: l'URL pubblico è il suo.
+        let tap = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tap_addr = tap.local_addr().unwrap();
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = free.local_addr().unwrap();
+        drop(free);
+        // Anche nella forma di un IPv6, che per iroh ha bisogno di un nome (qui è un IPv4
+        // travestito: non tutte le macchine di prova hanno IPv6).
+        let via6: RelayUrl = format!("http://[::ffff:127.0.0.1]:{}", tap_addr.port())
+            .parse()
+            .unwrap();
+        let publics = vec![
+            format!("https://{tap_addr}"),
+            tls_url(&via6).unwrap().to_string(),
+        ];
+        let (relay, _) = spawn_relay(addr, publics, limits).await.unwrap();
+        let url: RelayUrl = format!("http://{addr}").parse().unwrap();
+        let node = id.public();
+        let (dialed, who) = dial(&url, Some(node));
+        assert_eq!((dialed.scheme(), who), ("https", Who::Node(node)));
+
+        // Chiave giusta, qualunque chiave, chiave sbagliata.
+        for (who, ok) in [
+            (Who::Node(node), true),
+            (Who::Any, true),
+            (Who::Node([9; 32]), false),
+        ] {
+            assert_eq!(
+                crate::relays::check_relay(addr, &who).await.is_ok(),
+                ok,
+                "{who:?}"
+            );
+        }
+        assert!(!relay_unusable(&url, Some(node)).await);
+        assert!(relay_unusable(&url, Some([9; 32])).await);
+
+        // Chi osserva la linea non legge né la richiesta né gli endpoint.
+        let seen: Arc<Mutex<Vec<u8>>> = Default::default();
+        let seen2 = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((mut c, _)) = tap.accept().await {
+                let seen = seen2.clone();
+                tokio::spawn(async move {
+                    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+                    let (mut a, mut b) = (vec![0u8; 16384], vec![0u8; 16384]);
+                    loop {
+                        tokio::select! {
+                            n = c.read(&mut a) => match n {
+                                Ok(n) if n > 0 => {
+                                    seen.lock().unwrap().extend_from_slice(&a[..n]);
+                                    s.write_all(&a[..n]).await.unwrap();
+                                }
+                                _ => return,
+                            },
+                            n = s.read(&mut b) => match n {
+                                Ok(n) if n > 0 => {
+                                    seen.lock().unwrap().extend_from_slice(&b[..n]);
+                                    if c.write_all(&b[..n]).await.is_err() { return }
+                                }
+                                _ => return,
+                            },
+                        }
+                    }
+                });
+            }
+        });
+        let via: RelayUrl = format!("http://{tap_addr}").parse().unwrap();
+        let echo = b"latens/prova".to_vec();
+        for via in [via, via6] {
+            seen.lock().unwrap().clear();
+            let (via, echo) = (&via, &echo);
+            let b = relay_only_endpoint(new_secret(), via.clone(), Some(node), vec![echo.clone()])
+                .await
+                .unwrap();
+            let a = relay_only_endpoint(new_secret(), via.clone(), Some(node), vec![])
+                .await
+                .unwrap();
+            let b_id = b.id();
+            let server = tokio::spawn(async move {
+                let conn = b.accept().await.unwrap().await.unwrap();
+                let mut r = conn.accept_uni().await.unwrap();
+                r.read_to_end(100).await.unwrap()
+            });
+            let to = iroh::EndpointAddr::from_parts(
+                b_id,
+                [iroh::TransportAddr::Relay(dial(via, Some(node)).0)],
+            );
+            let conn = tokio::time::timeout(Duration::from_secs(20), a.connect(to, echo))
+                .await
+                .unwrap()
+                .unwrap();
+            let mut w = conn.open_uni().await.unwrap();
+            w.write_all(b"ciao").await.unwrap();
+            w.finish().unwrap();
+            assert_eq!(server.await.unwrap(), b"ciao");
+            let seen = seen.lock().unwrap().clone();
+            let has = |x: &[u8]| seen.windows(x.len()).any(|w| w == x);
+            assert!(seen.len() > 1000);
+            assert!(!has(b"GET ") && !has(b"HTTP/1.1"), "HTTP in chiaro");
+            assert!(
+                !has(b_id.as_bytes()) && !has(a.id().as_bytes()),
+                "endpoint in chiaro"
+            );
         }
         relay.shutdown().await;
     }

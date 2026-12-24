@@ -32,6 +32,8 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["e
 latens = { path = "../.." }
 iroh = "1.7"
 iroh-relay = { version = "1.7", features = ["server"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 iroh-blobs = "0.105"
 # footgun-config: senza, Veilid 0.6 ignora le impostazioni interne (consenso DHT a 3/2 nodi
 # della rete privata) e usa 5/3, troppi per una rete piccola.

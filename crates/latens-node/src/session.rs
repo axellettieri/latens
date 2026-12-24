@@ -371,13 +371,15 @@ impl Provider {
                     ),
                 }
             }
-            if crate::data::relay_full(&relay).await {
+            let relay_node = self.relays.node_of(relay.as_str());
+            if crate::data::relay_full(&relay, relay_node).await {
                 println!("{}", crate::tr!("cli.session.relay_saturo", tag, relay));
                 continue;
             }
             let ep = match relay_only_endpoint(
                 secret.clone(),
                 relay.clone(),
+                relay_node,
                 vec![iroh_blobs::ALPN.to_vec()],
             )
             .await
@@ -437,7 +439,9 @@ impl Provider {
                     t.elapsed().as_secs_f64()
                 )));
             }
-            if t.elapsed() < MIN_BEFORE_SWITCH && !crate::data::relay_unusable(&relay).await {
+            if t.elapsed() < MIN_BEFORE_SWITCH
+                && !crate::data::relay_unusable(&relay, relay_node).await
+            {
                 break;
             }
         }
@@ -999,7 +1003,8 @@ pub async fn fetch(
                                         first_negotiation.get_or_insert(t0.elapsed());
                                         transfer_start.get_or_insert_with(Instant::now);
                                         println!("{}", crate::tr!("cli.session.fornitore_su_s", hex(&offer[..3]), order[0], format!("{:.1}", t0.elapsed().as_secs_f64())));
-                                        let pieces = Source { queue: queue.clone(), root: hash, kind, pad_scale: opts.hide_sizes, max_size: opts.max_size.unwrap_or(MAX_OFFER_SIZE), expected_size: opts.expected_size, ranges: opts.ranges.clone(), admit: opts.admit.clone(), refused: refused.clone() };
+                                        let nodes = order.iter().map(|r| (r.clone(), relays.node_of(r.as_str()))).collect();
+                                        let pieces = Source { nodes, queue: queue.clone(), root: hash, kind, pad_scale: opts.hide_sizes, max_size: opts.max_size.unwrap_or(MAX_OFFER_SIZE), expected_size: opts.expected_size, ranges: opts.ranges.clone(), admit: opts.admit.clone(), refused: refused.clone() };
                                         progress.active_sources.fetch_add(1, Ordering::Relaxed);
                                         let (tx, rx) = tokio::sync::watch::channel(0usize);
                                         switchers.insert(offer, tx);
@@ -1129,6 +1134,8 @@ pub async fn fetch(
 /// collega, se è una cartella).
 #[derive(Clone)]
 struct Source {
+    /// Identità dei relay estratti, dalla rubrica (vedi [`crate::relay_tls`]).
+    nodes: std::collections::HashMap<RelayUrl, Option<Bytes32>>,
     queue: Arc<tokio::sync::OnceCell<Arc<Mutex<Pieces>>>>,
     root: Hash,
     kind: ContentKind,
@@ -1143,6 +1150,10 @@ struct Source {
 }
 
 impl Source {
+    fn node_of(&self, relay: &RelayUrl) -> Option<Bytes32> {
+        self.nodes.get(relay).copied().flatten()
+    }
+
     /// Prepara la coda dei pezzi con i dati veri, presi e verificati da questo fornitore.
     /// Ognuno lo fa per sé e vale il primo che riesce: chi si blocca o mente non ferma gli altri.
     async fn prepare(&self, store: &Store, conn: &Connection) -> Result<Pieces> {
@@ -1235,7 +1246,7 @@ async fn source_worker(
                 },
                 Ok(()) = switch.changed() => {
                     announced = Some(*switch.borrow_and_update());
-                    if crate::data::relay_unusable(&relay).await {
+                    if crate::data::relay_unusable(&relay, source.node_of(&relay)).await {
                         break Some(true);
                     }
                 }
@@ -1294,10 +1305,14 @@ async fn attempt_source(
     progress: &Arc<Progress>,
     bytes: &AtomicU64,
 ) -> Result<()> {
-    let ep = relay_only_endpoint(secret, relay.clone(), vec![]).await?;
+    let node = source.node_of(relay);
+    let ep = relay_only_endpoint(secret, relay.clone(), node, vec![]).await?;
     let peer = EndpointId::from_bytes(endpoint_b)
         .with_context(|| crate::tr!("cli.session.endpoint_del_fornitore_non_valido"))?;
-    let addr = EndpointAddr::from_parts(peer, [TransportAddr::Relay(crate::data::dial_url(relay))]);
+    let addr = EndpointAddr::from_parts(
+        peer,
+        [TransportAddr::Relay(crate::data::dial(relay, node).0)],
+    );
     let conn = tokio::time::timeout(PEER_WAIT, async {
         loop {
             match ep.connect(addr.clone(), iroh_blobs::ALPN).await {

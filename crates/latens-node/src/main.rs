@@ -513,10 +513,7 @@ async fn main() -> Result<()> {
                 tokio::task::spawn_blocking(move || PowIdentity::load_or_create(&dir, "relay"))
                     .await??,
             );
-            let signer: data::RelaySigner = {
-                let id = id.clone();
-                Arc::new(move |m: &[u8]| id.sign(m))
-            };
+            let signer = data::RelaySigner::new(id.clone());
             // Pagine servite dal relay stesso: annuncio firmato ed elenco dei pari.
             let pages: Arc<data::RelayPages> = Arc::default();
             let limits = data::RelayLimits {
@@ -585,8 +582,7 @@ async fn main() -> Result<()> {
                 // altro: si annuncia senza verifiche e riprova al giro dopo. Una route morta
                 // si sostituisce (e l'annuncio si rifirma con quella nuova).
                 if probes.as_ref().is_none_or(|p| !p.alive()) {
-                    match relays::serve_probes(&control, issuer.clone(), Some(book.clone())).await
-                    {
+                    match relays::serve_probes(&control, issuer.clone(), Some(book.clone())).await {
                         Ok(p) => {
                             println!(
                                 "{}",
@@ -907,9 +903,8 @@ async fn main() -> Result<()> {
         }
         Cmd::RelayId { data } => {
             // Solo la chiave pubblica: il file relay.key resta dov'è.
-            let id =
-                tokio::task::spawn_blocking(move || PowIdentity::load_key(&data, "relay"))
-                    .await??;
+            let id = tokio::task::spawn_blocking(move || PowIdentity::load_key(&data, "relay"))
+                .await??;
             println!("{}", latens_node::session::hex(&id.public()));
         }
         Cmd::ListKey { out } => {
@@ -1014,7 +1009,11 @@ async fn main() -> Result<()> {
                 );
             }
         }
-        Cmd::Idle { net, veilid_port, public_host } => {
+        Cmd::Idle {
+            net,
+            veilid_port,
+            public_host,
+        } => {
             let control = start_control_on(&net, veilid_port, false, public_host, false).await?;
             tokio::signal::ctrl_c().await.ok();
             control.shutdown().await;
@@ -1448,8 +1447,8 @@ async fn demo(
     let store_a = FsStore::load(tmp.join("a")).await?;
     let book_a = RelayBook::new(relays.clone());
     let opts = FetchOptions {
-                direct: Vec::new(),
-                direct_only: false,
+        direct: Vec::new(),
+        direct_only: false,
         max_sources: 4,
         max_rounds: 3,
         max_size: None,
@@ -1614,8 +1613,8 @@ async fn demo_content(
     let store_a = FsStore::load(tmp.join("a")).await?;
     let book = RelayBook::new(relays.clone());
     let opts = FetchOptions {
-                direct: Vec::new(),
-                direct_only: false,
+        direct: Vec::new(),
+        direct_only: false,
         max_sources: 4,
         max_rounds: 3,
         max_size: None,
