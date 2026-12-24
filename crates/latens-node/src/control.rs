@@ -554,7 +554,7 @@ fn spawn_veilid_stats(api: VeilidAPI) {
 }
 
 /// Diagnostica (solo prove): LATENS_VEILID_TUNE="chiave=valore,..." cambia alcuni parametri
-/// interni della DHT di Veilid, per misurarne l'effetto sul traffico.
+/// di Veilid, per misurarne l'effetto sul traffico.
 fn apply_veilid_tune(config: &mut VeilidConfig) {
     let Ok(spec) = diag_env("LATENS_VEILID_TUNE") else {
         return;
@@ -565,6 +565,7 @@ fn apply_veilid_tune(config: &mut VeilidConfig) {
         let Ok(v) = v.trim().parse::<u32>() else { continue };
         let d = &mut internal.network.dht;
         let slot = match k.trim() {
+            "max_connections" => &mut config.network.max_connections,
             "max_find_node_count" => &mut d.max_find_node_count,
             "resolve_node_fanout" => &mut d.resolve_node_fanout,
             "get_value_fanout" => &mut d.get_value_fanout,
