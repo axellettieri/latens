@@ -734,6 +734,8 @@ pub struct VeilidTraffic {
     pub total_up: u64,
     /// Secondi coperti dai totali.
     pub seconds: u64,
+    #[serde(skip)]
+    elapsed: f64,
     /// Nodi con cui si è parlato di recente.
     pub peers: usize,
     /// Stima di Veilid dei nodi raggiungibili nella rete intera.
@@ -1053,7 +1055,11 @@ impl VeilidControl {
                             let dt = last.elapsed().as_secs_f64();
                             t.total_down += (down as f64 * dt) as u64;
                             t.total_up += (up as f64 * dt) as u64;
-                            t.seconds += dt as u64;
+                            // Le misure arrivano ogni secondo e poco più: sommando solo i secondi
+                            // interi se ne perdeva quasi un terzo, e il traffico al giorno
+                            // risultava più alto del vero.
+                            t.elapsed += dt;
+                            t.seconds = t.elapsed as u64;
                         }
                         t.last = Some(std::time::Instant::now());
                         t.bps_down = down;
