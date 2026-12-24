@@ -1,6 +1,18 @@
 Latens è sperimentale: la rete è appena nata. / Latens is experimental: the network has just been born.
 
-**0.2.4 — not compatible with 0.2.3 and earlier: update every node.** Security and network release, after two internal reviews.
+**0.3.0 — not compatible with earlier versions: update every node.** Includes everything prepared as 0.2.4, which was never published. Your pseudonym, shares and settings are kept.
+
+- **First start takes a few minutes longer.** Creating identities in bulk used to be almost free; each identity now needs a memory-hard proof of work (Argon2id), computed once in the background. Searching and downloading work meanwhile.
+- **Connections to relays are encrypted** (TLS 1.3, same port, no certificates to manage): the relay must prove its identity in the handshake. An observer of a relay's line can no longer read which endpoints it connects, but can still compare times and volumes.
+- **False catalogue data hurts only its author.** Size, type and SHA-256 now belong to the source that declares them, and downloads use the size verified on the content. If you searched by SHA-256 and the file differs, it is discarded; otherwise it is kept with a warning.
+- **Fake requests and offers no longer block transfers:** an upload slot is taken only once the other side has connected, and a party that does not show up cannot make you move to another relay.
+- **Harder to link a pseudonym to an IP address:** a node acting as a relay appears in the catalogue at the start of a two-hour slot together with others, not the moment it starts (your files may take up to 4 hours to be visible after a cold start; the Status tab says when). Closing the program is still visible at once.
+- **Nobody can make you look offline** by putting back an old message of yours.
+- Resumed downloads show the right amount, total and time left. Up to 128 open connections between nodes instead of 32, easier on home routers.
+
+Known limits: an organisation running many relays can still discover IP addresses by repeating requests, and Latens gives no guarantee against a State (`docs/modello-minacce.md`).
+
+Prepared as 0.2.4, first published here (after two internal reviews):
 
 - **Relays can no longer be captured.** Until 0.2.3 anyone could overwrite the shared list of relays and remain the only relays of the network. Each node now keeps its own memory of the relays it has verified; the shared list is only a hint. New relays take at most a third of the list for their first 3 days, at most 4 relays per /16 network are used, and the Status tab warns about sudden changes (`docs/progetto-rubrica-relay.md`).
 - **Nobody owns Latens: entry servers are yours to choose.** Settings has a new "Entry servers" field with the nodes used to join the network for the first time. The default list is a convenience and can be replaced entirely; a node that can be an entry server shows the lines to share. A new node asks a few entry relays at random, even from very long lists, and believes only what more than half of them agree on.

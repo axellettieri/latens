@@ -1,6 +1,6 @@
 # Proposta: richieste che arrivano solo a chi ha il file
 
-Stato: **approvata il 20/12/2026**; B e A applicati il 22/12/2026 (A dalla 0.2.4: i nodi 0.2.3 e precedenti non vedono più le richieste dei nuovi).
+Stato: **approvata il 20/12/2026**; B e A applicati il 22/12/2026 (A dalla 0.2.4: pubblicata con la 0.3.0; i nodi 0.2.3 e precedenti non vedono più le richieste dei nuovi).
 B è implementata nella fase 12: `crates/latens-node/src/inbox.rs`, campo `ext` 2 della testa,
 primo giro diretto in `session::fetch` (fino a 5 fonti, 15 s di attesa poi la tabella).
 
