@@ -585,6 +585,11 @@ fn apply_veilid_tune(config: &mut VeilidConfig) {
     config.internal = Some(internal);
 }
 
+/// Connessioni aperte al massimo verso gli altri nodi (Veilid: 32). Con 75 nodi accesi 32 non
+/// bastano: ogni nodo ne chiudeva e riapriva centinaia al minuto (590, con 128 sono 34), e ogni
+/// riapertura è una voce in più nel router di casa. Il traffico non cambia; con 256 nemmeno.
+const MAX_CONNECTIONS: u32 = 128;
+
 /// Schede di nodi allegate a una risposta della DHT nella rete privata (Veilid: 20).
 const PRIVATE_MAX_FIND_NODE_COUNT: u32 = 5;
 
@@ -822,6 +827,7 @@ impl VeilidControl {
             // operazione possibile. I salti si chiedono per ogni operazione: vedi `route_hops`.
             config.network.rpc.default_route_hop_count = route_hops().div_ceil(2);
         }
+        config.network.max_connections = MAX_CONNECTIONS;
         apply_veilid_tune(&mut config);
         if !settings.bootstrap.is_empty() {
             config.network.routing_table.bootstrap = settings.bootstrap.clone();
