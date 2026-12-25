@@ -4,7 +4,7 @@ Due prototipi minimi per verificare le librerie scelte prima di scrivere Latens 
 
 | Spike | Cosa verifica | Stato |
 | --- | --- | --- |
-| `relay-transfer` | iroh forzato a passare solo dal relay, con relay nostro, e velocità ottenuta | verificato: in locale ~1 Gbit/s; via VPS IONOS (casa → relay → casa) 256 MiB a 57 Mbit/s, handshake 92 ms, nessun percorso diretto |
+| `relay-transfer` | iroh forzato a passare solo dal relay, con relay nostro, e velocità ottenuta | verificato: in locale ~1 Gbit/s; via VPS (casa → relay → casa) 256 MiB a 57 Mbit/s, handshake 92 ms, nessun percorso diretto |
 | `veilid-msg` | private route pubblicata nel DHT e messaggi anonimi A ↔ B, con tempi | verificato sulla rete pubblica: rete pronta in 6 s, route nel DHT in 0,8 s, lettura 1,4 s, AppCall mediana 126 ms (5/5) |
 
 ## Compilare
@@ -12,7 +12,6 @@ Due prototipi minimi per verificare le librerie scelte prima di scrivere Latens 
 Serve Rust stabile (su Windows con il toolchain MSVC e i Build Tools di Visual Studio).
 
 ```powershell
-cd E:\latens
 cargo build --release -p spike-relay-transfer -p spike-veilid-msg
 ```
 
@@ -28,7 +27,7 @@ Prova veloce, tutto in un processo:
 
 Prova reale, con il relay sul VPS:
 
-1. Sul VPS apri la porta TCP 3340 (firewall IONOS e nftables) e avvia il relay:
+1. Sul VPS apri la porta TCP 3340 (firewall) e avvia il relay:
    ```bash
    ./spike-relay-transfer relay --bind 0.0.0.0:3340 --public-url http://<IP-VPS>:3340
    ```

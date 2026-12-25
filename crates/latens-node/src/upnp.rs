@@ -174,7 +174,7 @@ mod tests {
         assert!(is_non_public_v4("100.64.1.2".parse().unwrap()));
         assert!(is_non_public_v4("100.127.255.255".parse().unwrap()));
         assert!(!is_non_public_v4("100.128.0.1".parse().unwrap()));
-        assert!(is_non_public_v4("192.168.178.9".parse().unwrap()));
-        assert!(!is_non_public_v4("217.160.210.204".parse().unwrap()));
+        assert!(is_non_public_v4("192.168.1.9".parse().unwrap()));
+        assert!(!is_non_public_v4("5.6.7.204".parse().unwrap()));
     }
 }

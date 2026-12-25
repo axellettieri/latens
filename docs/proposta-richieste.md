@@ -118,5 +118,5 @@ Nel banco di prova, a parità di carico (50 nodi, 2 ore, 0,5 download per nodo a
   funzionare;
 - rete mista, con metà dei nodi alla 0.2.3, per controllare il passaggio.
 
-Poi la stessa prova con 100 nodi sul Dell, e la revisione di sicurezza con Fable prima del
+Poi la stessa prova con 100 nodi, e la revisione di sicurezza prima del
 rilascio.

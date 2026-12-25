@@ -1,6 +1,6 @@
 #!/bin/bash
-# Installa Latens come servizio systemd su un server (uso dell'autore sui propri VPS; gli
-# installer per tutti non toccano la rete del sistema) e, se richiesto, una coda tc che
+# Installa Latens come servizio systemd su un server (gli installer normali non
+# toccano la rete del sistema) e, se richiesto, una coda tc che
 # mette il traffico di Latens dietro a tutto il resto e ne limita la banda in uscita.
 #
 #   sudo bash server-setup.sh MODO UTENTE BINARIO [LIMITE_MBIT] [LINK_MBIT] [IP_PUBBLICO]

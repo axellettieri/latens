@@ -52,7 +52,7 @@ pub const MAX_RELAYS: usize = 64;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelayAnnounce {
     pub version: u8,
-    /// URL pubblico del relay, es. `http://94.165.167.39:3340`.
+    /// URL pubblico del relay, es. `http://1.2.3.39:3340`.
     pub url: String,
     /// Banda massima per client in Mbit/s.
     pub limit_mbit: u32,

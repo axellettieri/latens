@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Diagnostica del banco di prova su una macchina Linux (ai-one): compila Latens dal ramo
+# Diagnostica del banco di prova su una macchina Linux: compila Latens dal ramo
 # fase-12, prova un nodo nuovo sulla rete vera e fa una prova breve con i log di Veilid.
 #
 # Uso: bash diag.sh [--solo-sintesi] [--spenti] [--memoria] [--cartella DIR] [--senza-rete-vera] [--minuti N]
@@ -9,8 +9,8 @@ set -u
 if [ "$(id -u)" -ne 0 ]; then
   exec sudo -E env HOME_UTENTE="$HOME" UTENTE="$USER" bash "$0" "$@"
 fi
-H=${HOME_UTENTE:-/home/axel}
-U=${UTENTE:-axel}
+H=${HOME_UTENTE:-$HOME}
+U=${UTENTE:-$(id -un)}
 TB=$H/latens-tb
 SRC=$H/latens-src
 OUT=$TB/diag1

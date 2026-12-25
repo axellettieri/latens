@@ -391,7 +391,7 @@ impl MemControl {
 pub struct VeilidSettings {
     /// Chiave della rete privata di Latens. `None` = rete Veilid pubblica (scelta attuale finché la rete Latens è piccola).
     pub network_key: Option<String>,
-    /// Nodi di bootstrap, es. `udp://217.160.210.204:5150`. Vuoto = quelli di default di Veilid.
+    /// Nodi di bootstrap, es. `udp://203.0.113.7:5150`. Vuoto = quelli di default di Veilid.
     pub bootstrap: Vec<String>,
     /// Porta fissa UDP/TCP del nodo Veilid, da aprire sul router o sul firewall perché il
     /// nodo sia raggiungibile anche in entrata (nodo completo); `None` = scelta automatica.
@@ -427,11 +427,11 @@ pub const PUBLIC_NETWORK: &str = "public";
 /// Record dei nodi di bootstrap della rete privata, inclusi nell'app. Altri si aggiungono
 /// dalla configurazione (`bootstrap_records`) o dalla riga di comando.
 pub const LATENS_BOOTSTRAP_RECORDS: &[&str] = &[
-    // SHM, P-Server, M-Server (IONOS): nodi completi
+    // Nodi completi
     "0|0|VLD0:mk7Jiy9jhM5VqqPSCs92UErtxToLJ7KMvHXL4CS_zQI|194.164.58.46|T5150,U5150",
     "0|0|VLD0:VT7TZ7nmLpHt-cB2hBXvNuaSI9k-dnKs3-5Z91MZ_oQ|217.160.210.204|T5150,U5150",
     "0|0|VLD0:i7Fx40gEWO0Te5nzG_Fke83A1HH7Wwf1LAoAmcjsvC8|74.208.188.119|T5150,U5150",
-    // OOMM, thelampposter (Aruba): solo bootstrap
+    // Solo bootstrap
     "0|0|VLD0:HhesIooHfLMerT5AWvOl-pxUHhLkInBjDzDUIY00YLw|217.61.59.112|T5150,U5150",
     "0|0|VLD0:oC_JXQxeTR1ZfpR5gQyOKlBB01RsmDZRPxE74T-qZ6Q|209.227.229.84|T5150,U5150",
 ];
@@ -1745,18 +1745,18 @@ mod tests {
     fn indirizzi_dai_record_di_bootstrap() {
         let r = |x: &str| x.to_string();
         let got = bootstrap_entries_from_records(&[
-            r("0|0|VLD0:abc|194.164.58.46|T5150,U5150"),
+            r("0|0|VLD0:abc|5.6.7.46|T5150,U5150"),
             r("0|0|VLD0:def|10.0.0.1|U6000"),
             r("0|0|VLD0:ghi|2001:db8::1|T5150"),
-            r("0|0|VLD0:abc|194.164.58.46|T5150,U5150"),
+            r("0|0|VLD0:abc|5.6.7.46|T5150,U5150"),
             r("2|qualcosa"),
             r("0|0|VLD0:x||T5150"),
         ]);
         assert_eq!(
             got,
             [
-                "tcp://194.164.58.46:5150",
-                "udp://194.164.58.46:5150",
+                "tcp://5.6.7.46:5150",
+                "udp://5.6.7.46:5150",
                 "udp://10.0.0.1:6000",
                 "tcp://[2001:db8::1]:5150",
             ]

@@ -1,12 +1,81 @@
 # Latens
 
-From Latin *latere*, "to lie hidden".
+**Privacy-oriented P2P file sharing network.** From Latin *latere*, "to lie hidden".
 
-A P2P file sharing network where linking an IP address to a transfer is costly:
-anonymous multi-hop control messages, fast single-relay data transfers,
-relay chosen at random by neither party.
+Latens makes it costly to find out **what** a person shares or downloads and **with whom**. It does
+not hide the fact that they use Latens, and it is not an anonymity network: please read
+[what it does not protect](#weaknesses) before relying on it.
 
-Work in progress: the network has just been born.
+> **Experimental.** The network has just been born: few nodes, few relays, little content. Versions
+> may still be incompatible with each other. There has been no independent security audit.
+
+## How it works
+
+1. Every node keeps a copy of the public catalogue, so **searches never leave your computer**.
+2. Requests travel through a private message network with multi-hop routes ([Veilid](https://veilid.com)).
+3. The two parties draw a relay at random; neither can choose it.
+4. The file passes through that relay, encrypted end to end ([iroh](https://www.iroh.computer)). Each
+   party sees the relay's address, not the other's.
+
+There are no central servers, no accounts and no owner. Details: [`docs/protocol.md`](docs/protocol.md).
+
+## Strengths
+
+- **No public swarm.** Unlike BitTorrent, asking for a file does not give you the IP addresses of
+  those who share it, nor give them yours.
+- **Private searches.** They run on the local catalogue: nobody sees what you look for.
+- **Encrypted end to end.** The relay forwards data it cannot read and does not know which file it is.
+- **Encrypted links to relays.** TLS 1.3 with the relay's key pinned: whoever observes the line cannot
+  read who is being connected, and cannot put themselves in the middle.
+- **Verified content.** Every piece is checked against the file hash. You can also search by the
+  SHA-256 published on an official site and be sure to get that exact file.
+- **Private shares.** An encrypted file that does not appear in the catalogue, opened with a code whose
+  two halves can travel on different channels.
+- **Fast compared with onion routing.** Data crosses one relay, not three or more, and a download can use
+  several sources at once.
+- **Relays are rewarded.** A node that stays reachable as a relay earns anonymous tokens, which let its
+  downloads go first when a source has a queue. Whoever receives a token cannot tell which node earned it.
+  Tokens are used once the network has at least 20 relays; those who have none still get their turn.
+- **No privileged nodes.** The network belongs to those who take part in it. The protocol gives nobody
+  special powers: the default entry servers are ordinary nodes that help others to join, and the list can be
+  replaced entirely. The code is open source.
+
+## Weaknesses
+
+- **Whoever controls enough relays can uncover a transfer.** A relay sees the IP addresses of both
+  parties. Anyone who managed to control a sufficient number of relays could, by trying repeatedly, make a
+  transfer fall on one of their own, and so learn the file and the IP address of whoever is providing it
+  (or, by offering a file, of whoever asks for it).
+- **As of 25 December 2026 the network is very small.** With few relays, a single operator can easily hold a
+  large share of them, so today the random draw protects little. It gets stronger with every relay run by
+  somebody new.
+- **Your use of Latens is visible.** Your provider can recognise the traffic, and other nodes can list
+  the addresses that take part.
+- **If your node can be reached from the Internet, it is also a relay.** Its IP address is public and it
+  carries other people's encrypted transfers. This cannot be turned off, only limited in bandwidth. In
+  return it earns contribution tokens (see [Strengths](#strengths)).
+- **The catalogue is public, and can be recorded forever.** Names, sizes and hashes are visible to
+  everyone. Anyone can keep a history of them, with their dates, **even after you stop sharing**: assume
+  that somebody does. Going from that history to the person is difficult, because entries carry only a
+  pseudonym and downloads do not appear in it at all, but the pseudonym stays the same over time. Do not
+  put personal data in the name of a public file.
+- **Timing gives information away.** Closing the program is visible at once. Those who switch on and
+  off every day are easier to link to their pseudonym than those who stay on.
+- **A name proves nothing.** A file may not be what its name says. Reports stay on your own computer.
+  Treat every download as untrusted.
+- **Your node spot-checks other people's files.** Every 20 minutes it reads the first and last 64 KB of up
+  to three public releases, in memory only, to find encrypted ones that were not declared. You can turn
+  this off in *Settings*.
+- **It uses your connection even when idle.** A node exchanges about 5–7 GB a day on a very small
+  network; in a test with 150 nodes it was about 20–40 GB a day. It is not suitable for metered lines.
+- **It takes patience.** The first start needs several minutes of computation, and files shared by a
+  node that is also a relay may take up to 4 hours to appear.
+- **Not everything is post-quantum.** File transfers and links to relays use a hybrid key exchange
+  (X25519 + ML-KEM-768); the message network and the signatures do not.
+- **Builds are not signed** with a paid certificate, and the macOS version has not been tested yet.
+
+If your IP address must never appear, hide it before it reaches Latens, for example with a VPN you
+trust. The full threat model is in [`docs/modello-minacce.md`](docs/modello-minacce.md) (in Italian).
 
 ## Download
 
@@ -53,137 +122,28 @@ all, `n` adds a server, `c2` deletes the second. With a name it opens that serve
 settings again. The SSH user must be able to read the data
 folder: with the `.deb`/`.rpm` package that means being in the `latens` group.
 
-## Layout
+## First steps
 
-| Path | What |
-| --- | --- |
-| `src/` | `latens` crate: pure protocol (messages, commit-reveal, relay selection, sealed requests) |
-| `crates/latens-node/` | `latens` binary: control plane on Veilid, data plane on iroh relays, iroh-blobs transfers |
-| `spikes/` | Phase 0 feasibility spikes — see [`spikes/README.md`](spikes/README.md) |
+1. **Start Latens.** The interface opens in your browser and only listens on your own computer. Wait for
+   the green dot; the *Status* tab says what the node is doing.
+2. **Search and download** from the *Search* tab, by name or by SHA-256. Files go to `Downloads/Latens`.
+3. **Share** from the *Shared* tab: choose a folder to share its files one by one, publish a folder as a
+   single item, or share a file privately with a code. Shared files stay where they are.
+4. **Help the network:** if you can, open the two ports shown in *Status* on your router. Latens tries to
+   open the relay port by itself (UPnP). You can limit bandwidth in *Settings*.
 
-## Desktop app (Phase 4)
+You are responsible for what you share and download: share only what you have the right to share.
 
-`latens-app` (Windows: no console, icon next to the clock) starts a full node and opens its web
-interface on localhost: search, downloads queue, shared folders, settings and status. Data lives in
-`%LOCALAPPDATA%\Latens` (`config.json`, blob store, pseudonym, Veilid state). Shared files are
-referenced in place (no copy). On start the node tries UPnP to open the relay port and, if
-reachable, runs the mandatory built-in relay with a per-client bandwidth limit (minimum 2 Mbit/s).
+## Contributing
 
-On servers: `latens app --headless --data DIR`, then reach the interface through an SSH tunnel.
+Bug reports, translations, relays and code are welcome: see [`CONTRIBUTING.md`](CONTRIBUTING.md).
+The interface is available in 12 languages; most translations still need a native speaker
+([`TRANSLATING.md`](TRANSLATING.md)).
 
-The interface only listens on 127.0.0.1, requires the random token passed in the URL fragment,
-and rejects non-local `Host` headers (DNS rebinding).
+## Built on
 
-## Usage (CLI)
-
-```text
-latens demo --size-mb 256 --providers 3         # whole flow in one process, no network needed
-latens demo --providers 3 --kill-provider-ms 800 # a provider disappears mid-transfer
-latens demo --providers 3 --interrupt-ms 1500    # download interrupted and resumed
-latens relay --public-url http://IP:3340          # bare relay
-latens relay --public-url http://IP:3340 --announce [--veilid-port 5150]
-                                                 # relay announced in the network directory; with a
-                                                 # fixed Veilid port it is also a bootstrap node
-latens share FILE [--relays http://IP:3340]      # prints the hash, announces it in the catalog, serves requests
-latens search "words to find"                    # catalog search: hash, size, number of sources, name
-latens get HASH --out FILE [--relays ...] [--max-sources 4]
-latens publish DIR                               # publishes a whole folder as one catalog entry
-latens get HASH --folder --out DIR               # downloads a published folder, subfolders included
-latens share-private FILE                        # encrypts FILE, prints latens:<hash>#<key>, not announced
-latens get-code CODE --out DIR                   # downloads and decrypts a private share
-```
-
-Catalog entries live under each keyword in a shared DHT record whose location and encryption key
-derive from the keyword's hash: storage nodes cannot tell which word they index. Entries are signed
-by the publisher's pseudonym (`pseudonimo.key` in the data folder) and expire after 48 h unless
-re-announced (`share` re-announces every 6 h).
-
-Downloads use up to `--max-sources` providers in parallel, each over its own randomly drawn relay,
-in 4 MiB pieces. Lost providers hand their pieces back; re-running `get` resumes from local pieces.
-
-Without `--network-key` the public Veilid network is used (testing only); with it, a private Latens
-network (`--bootstrap udp://IP:5150,tcp://IP:5150` to give its bootstrap nodes).
-
-## Relay directory and dynamic IPs (Phase 5)
-
-Every reachable node is a relay. It signs an announcement (URL, bandwidth limit, private route
-for reachability checks) with a dedicated relay identity, separate from the catalog pseudonym so
-a relay's IP is not linked to what that node shares, and carrying an identity proof of work. The
-announcement is served by the relay itself, stored in a DHT record only that relay can write, and
-hinted in a shared index. New relays ask others to connect back before they are used.
-
-Each node keeps its own persistent book of the relays it has verified; overwriting the shared
-index removes nothing from it. Relays seen for less than 3 days take at most a third of the
-working list, with limits per network. A node without history starts from the entry servers in
-its settings: the default list can be replaced entirely, and a relay is considered long-standing
-only if most of the entry relays consulted say so. Details in `docs/progetto-rubrica-relay.md`. In the
-negotiation (protocol v3) the provider sends its list, the requester answers with the relays both
-know, and the relay is drawn among those. A party rejects a common list that does not cover at
-least half of its own: neither side can narrow the draw to relays it controls (at most it doubles
-its odds). The hosting node reaches its own relay through localhost, so no NAT loopback is needed.
-
-Catalog pseudonyms carry the same identity proof-of-work, and a pseudonym occupying more than four
-slots of one keyword record is ignored there. Requests are removed from the request table when a
-round ends.
-
-## Saturated relays and relay switching (Phase 5c)
-
-A relay with a total bandwidth cap measures the traffic it is actually relaying (other services on
-the same machine do not count: the cap itself already bounds the relay's share of the line) and
-refuses new connections with `503` while it uses at least 90% of the cap; reachability checks
-(`GET /ping`) are always answered. Load data is never published: a relay can only exclude itself,
-never attract traffic.
-
-The draw yields a full order of the common relays, not just one. The provider walks it: a
-saturated relay, or one where the requester does not show up within 45 s, is skipped and the
-requester is told over Veilid (`Call::Switch`). The requester asks for a switch by closing the
-connection with a dedicated code when a 4 MiB piece is stuck for 45 s. At most three relays are
-tried per pair, always in the drawn order, so neither side can steer the transfer to a relay of
-its choice. Slowness alone is handled by multi-source downloading, not by switching.
-
-Every app node runs a full Veilid node on a fixed port (UDP and TCP; chosen at random on the
-first start since 0.2.0, older installations keep 5150): open it on the router and the node
-accepts inbound connections, contributing to the message network.
-
-## Folders and private shares (Phase 6)
-
-A published folder is an iroh-blobs collection: an index blob (file hashes plus relative names)
-and the files themselves. It gets one catalog entry of kind "folder" (catalog v3 signs the kind).
-The requester fetches the index from the first provider that connects, asks each provider-side
-blob for its verified size, then downloads every piece of every file from all sources through the
-shared queue; interrupted downloads resume per piece. On export, every name is rebuilt as a safe
-relative path (no `..`, no absolute paths or drive letters). When a published folder changes it
-gets a new hash and the old version stops being served and announced.
-
-A private share is an encrypted copy of a file (BLAKE3 keyed stream, fresh random key), never
-announced. The code `latens:<hash>#<key>` carries where to find it and how to open it; the two
-halves can travel on different channels. The encrypted header holds the original file name and
-lets a wrong key be detected. Integrity comes from the content hash itself.
-
-## Contribution tokens and upload queue (Phase 7)
-
-Nodes that contribute get ahead in upload queues without revealing who they are. Every verified
-relay holds a weekly RSA-2048 issuing key (its current and previous public keys are in its
-directory announcement). When a relay verifies that another node is reachable, it blind-signs
-up to ten tokens for it (RFC 9474, SHA-384/PSS randomized), at most once per 50 minutes per /24
-(IPv6: /48): uptime earns tokens, many nodes on one network do not.
-
-A provider has a limited number of upload slots for everything it serves. When they are full,
-its offer says so; the requester answers with a token, which the provider verifies against the
-directory key, checks against a per-issuer hourly cap, and marks as spent in a DHT record derived
-from the token (each token works once network-wide). Requests with a valid token are served
-before the others; requests without one still wait their turn, they are never refused. The
-issuer cannot link a spent token to the node it was issued to.
-
-## Languages
-
-The interface, the program messages and the command line help are available in Italian, English,
-Spanish, French, German, Portuguese, Dutch, Polish, Russian, Ukrainian, Japanese and Simplified
-Chinese. The interface follows the system language unless one is chosen in Settings; the command
-line uses English unless `--language <code>` or `LATENS_LANG` is given.
-
-Native speakers can fix or add translations by editing one JSON file: see
-[`TRANSLATING.md`](TRANSLATING.md).
+[Veilid](https://veilid.com), [iroh](https://www.iroh.computer) and iroh-blobs, BLAKE3, SQLite, and the
+Rust ecosystem.
 
 ## License
 

@@ -15,11 +15,11 @@ STIMA in `model/params.py` sono ipotesi finché le misure non li confermano.
 
 ## 1. Banco di prova
 
-Su una VM Debian (per esempio nel Proxmox del Dell: 100 GB di RAM, 28–30 thread), come root:
+Su una VM Debian (indicativamente 100 GB di RAM e 28–30 thread), come root:
 
 ```sh
 apt-get install -y iproute2 curl python3
-# Binario statico della release (lo stesso dei server):
+# Binario statico della release:
 curl -fsSL -o latens.tgz https://github.com/axellettieri/latens/releases/download/v0.2.0/latens-linux-x86_64.tar.gz
 tar xzf latens.tgz --strip-components=1 latens-0.2.0-linux-x86_64/latens
 # Controllo della macchina: namespace, bridge, netem, collegamenti TCP e UDP.
@@ -64,7 +64,7 @@ python3 report.py                                            # grafici e docs/si
 - Ogni parametro si cambia da riga di comando:
   `--imposta veilid_base_bps=90000 --imposta veilid_base_scaling=pari`.
 - I tempi: 10.000 utenti per 30 giorni in circa 20 secondi; 1 milione per 7 giorni in qualche
-  minuto. Un processo per esecuzione, quindi gli Xeon contano più della GPU.
+  minuto. Un processo per esecuzione, quindi contano i processori, non la GPU.
 
 Come è fatto e cosa approssima: [docs/simulazione/MODELLO.md](../docs/simulazione/MODELLO.md).
 Da dove vengono i parametri: [docs/simulazione/FONTI.md](../docs/simulazione/FONTI.md).

@@ -981,17 +981,17 @@ mod tests {
 
     #[test]
     fn solo_indirizzi_pubblici() {
-        assert!(public_socket("http://94.165.167.39:3340").is_ok());
-        assert!(public_socket("http://94.165.167.39:3340/").is_ok());
+        assert!(public_socket("http://1.2.3.39:3340").is_ok());
+        assert!(public_socket("http://1.2.3.39:3340/").is_ok());
         assert!(public_socket("http://[2a01:4f8::1]:3340").is_ok());
         for bad in [
-            "http://192.168.178.9:3340",
+            "http://192.168.1.9:3340",
             "http://127.0.0.1:3340",
             "http://100.70.1.1:3340",
             "http://relay.example:3340",
-            "https://94.165.167.39:3340",
+            "https://1.2.3.39:3340",
             "http://[fe80::1]:3340",
-            "http://94.165.167.39:0",
+            "http://1.2.3.39:0",
         ] {
             assert!(public_socket(bad).is_err(), "{bad} accettato");
         }
@@ -1013,7 +1013,7 @@ mod tests {
         announce(
             &control,
             &id,
-            "http://94.165.167.39:3340",
+            "http://1.2.3.39:3340",
             50,
             vec![],
             vec![],
@@ -1023,7 +1023,7 @@ mod tests {
         announce(
             &control,
             &id,
-            "http://94.165.167.40:3340/",
+            "http://1.2.3.40:3340/",
             50,
             vec![],
             vec![],
@@ -1052,7 +1052,7 @@ mod tests {
         // Il primo annuncio è stato sostituito dal secondo (IP cambiato), non duplicato.
         assert_eq!(
             urls,
-            vec!["http://203.0.113.7:3340", "http://94.165.167.40:3340"]
+            vec!["http://1.2.3.40:3340", "http://203.0.113.7:3340"]
         );
     }
 
@@ -1170,7 +1170,7 @@ mod ipv6_tests {
         for ok in [
             "http://[2a02:2479:6f:d00::1]:3340",
             "http://[2607:b500:404:1c00::1]:3340/",
-            "http://217.160.210.204:3340",
+            "http://5.6.7.204:3340",
         ] {
             assert!(public_socket(ok).is_ok(), "{ok}");
         }
@@ -1195,10 +1195,10 @@ mod ipv6_tests {
         let mut urls: Vec<String> = (1..=10)
             .map(|i| format!("http://[2a02:2479:6f:d00::{i}]:3340"))
             .collect();
-        urls.push("http://217.160.210.204:3340".into());
-        urls.push("http://217.160.210.9:3340".into());
-        urls.push("http://217.160.210.10:3340".into());
-        urls.push("http://74.208.188.119:3340".into());
+        urls.push("http://5.6.7.204:3340".into());
+        urls.push("http://5.6.7.9:3340".into());
+        urls.push("http://5.6.7.10:3340".into());
+        urls.push("http://9.10.11.119:3340".into());
         let kept = cap_per_network(urls);
         assert_eq!(kept.len(), 2 + 2 + 1);
     }
@@ -1209,7 +1209,7 @@ mod ipv6_tests {
         let dir = tempfile::tempdir().unwrap();
         let id = PowIdentity::load_or_create(dir.path(), "relay").unwrap();
         for url in [
-            "http://217.160.210.204:3340",
+            "http://5.6.7.204:3340",
             "http://[2a02:2479:6f:d00::1]:3340",
             "http://[2a02:2479:6f:d00::2]:3340",
             "http://[2a02:2479:6f:d00::3]:3340",
@@ -1229,7 +1229,7 @@ mod ipv6_tests {
             "un IPv4 e un IPv6: {:?}",
             d.iter().map(|a| &a.url).collect::<Vec<_>>()
         );
-        assert!(d.iter().any(|a| a.url == "http://217.160.210.204:3340"));
+        assert!(d.iter().any(|a| a.url == "http://5.6.7.204:3340"));
         assert!(d.iter().any(|a| latens::directory::is_v6_url(&a.url)));
     }
 }

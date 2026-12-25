@@ -626,7 +626,7 @@ mod tests {
         // Chi viene verificato prepara gettoni accecati; l'emittente firma senza vederli.
         let wallet = Wallet::load(tmp.path());
         let pending = PendingTokens::prepare(&a, &wallet).unwrap();
-        let ip: IpAddr = "94.165.167.39".parse().unwrap();
+        let ip: IpAddr = "1.2.3.39".parse().unwrap();
         let sigs = issuer
             .issue(ip, &[1; 32], pending.period(), &pending.blinded())
             .await;
@@ -646,7 +646,7 @@ mod tests {
         let again = PendingTokens::prepare(&a, &wallet).unwrap();
         assert!(issuer
             .issue(
-                "94.165.167.40".parse().unwrap(),
+                "1.2.3.40".parse().unwrap(),
                 &[2; 32],
                 again.period(),
                 &again.blinded()
@@ -745,8 +745,8 @@ mod tests {
     #[test]
     fn prefissi_di_rete() {
         assert_eq!(
-            network_prefix("94.165.167.39".parse().unwrap()),
-            "94.165.167.0/24"
+            network_prefix("1.2.3.39".parse().unwrap()),
+            "1.2.3.0/24"
         );
         assert_eq!(
             network_prefix("2a01:4f8:1:2::5".parse().unwrap()),

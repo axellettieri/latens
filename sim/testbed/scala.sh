@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Prove a scala crescente nel banco di prova (ai-one): compila il ramo di sviluppo se serve, poi fa girare
+# Prove a scala crescente nel banco di prova: compila il ramo di sviluppo se serve, poi fa girare
 # reti di 20, 50 e 100 nodi app una dopo l'altra e alla fine stampa un confronto.
 #
 # Uso: bash scala.sh [--dimensioni 20,50,100] [--ore 1] [--arene N] [--modi app,idle]
@@ -23,8 +23,8 @@ set -u
 if [ "$(id -u)" -ne 0 ]; then
   exec sudo env HOME_UTENTE="$HOME" UTENTE="$USER" bash "$0" "$@"
 fi
-H=${HOME_UTENTE:-/home/axel}
-U=${UTENTE:-axel}
+H=${HOME_UTENTE:-$HOME}
+U=${UTENTE:-$(id -un)}
 TB=$H/latens-tb
 SRC=$H/latens-src
 OUT=$TB/scala

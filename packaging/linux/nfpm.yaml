@@ -6,7 +6,7 @@ platform: linux
 version: ${LATENS_VERSION}
 section: net
 priority: optional
-maintainer: Axel Lettieri <axellettieri@users.noreply.github.com>
+maintainer: The Latens contributors <axellettieri@users.noreply.github.com>
 description: |
   Latens: P2P file sharing that is inconvenient to monitor.
   Full node (message network, data relay, catalog) running as a system service.
