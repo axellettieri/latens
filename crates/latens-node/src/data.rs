@@ -806,12 +806,20 @@ async fn admission(relay: &RelayUrl, node: Option<Bytes32>) -> Option<bool> {
         .trim_start_matches('[')
         .trim_end_matches(']')
         .to_string();
+    // Il nostro relay: si chiede al proxy, che è quello che vedono gli altri. Il relay interno
+    // non sa niente del tetto di banda e direbbe sempre che c'è posto.
+    let own = (dial_url(relay) != *relay)
+        .then(own_identity_addr)
+        .flatten();
     let fut = async move {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let addr = tokio::net::lookup_host((host.as_str(), port))
-            .await?
-            .next()
-            .ok_or_else(|| anyhow::anyhow!("nessun indirizzo"))?;
+        let addr = match own {
+            Some(a) => a,
+            None => tokio::net::lookup_host((host.as_str(), port))
+                .await?
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("nessun indirizzo"))?,
+        };
         let mut s = crate::relay_tls::connect(addr, &who).await?;
         s.write_all(b"GET /latens-ammissione HTTP/1.1\r\nHost: relay\r\nConnection: close\r\n\r\n")
             .await?;
