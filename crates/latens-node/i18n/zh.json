@@ -111,7 +111,6 @@
  "cli.lists.signed": "列表已签名到 {0}：{1} 个哈希，编号 {2}",
  "cli.lists.unknown_issuer": "来自未配置发布方的列表：请先添加其公钥",
  "cli.lists.updated": "{0} 的列表已更新：编号 {1}，{2} 个哈希",
- "cli.load.contatori_di_rete_non_disponibili": "网络计数器不可用（{0}）：中继将无法检测饱和",
  "cli.main.announce_richiede_public_url": "--announce 需要 --public-url",
  "cli.main.annunciata_nel_catalogo_sotto_parole": "已以 {0} 个关键词在目录中公告",
  "cli.main.annunciato_nel_catalogo_sotto_parole": "已以 {0} 个关键词在目录中公告",

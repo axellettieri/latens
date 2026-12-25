@@ -1,8 +1,9 @@
-//! Traffico di rete reale della macchina, letto dai contatori del sistema operativo.
+//! Banda che il relay integrato sta usando davvero, confrontata con il suo tetto.
 //!
-//! Conta tutto, non solo Latens: se sullo stesso server un altro servizio (Plex, un
-//! backup…) sta usando la linea, il relay se ne accorge e smette di accettare trasferimenti
-//! nuovi prima di saturarla.
+//! Conta solo i byte che passano dal relay. Fino alla 0.3.0 di prova contava tutto il traffico
+//! della scheda di rete: su una macchina che fa anche altro bastavano pochi Mbit/s estranei per
+//! superare il tetto del relay, che risultava sempre pieno pur essendo fermo. Il resto della
+//! linea lo protegge già il tetto stesso.
 
 use std::{
     sync::{
@@ -12,14 +13,19 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Traffico attuale in byte al secondo: il massimo tra entrata e uscita dell'interfaccia
-/// più carica (così non si conta due volte il traffico che passa da bridge o tunnel).
+/// Ogni quanto si aggiorna la misura.
+const SAMPLE: Duration = Duration::from_secs(2);
+
+/// Traffico attuale del relay in byte al secondo: il massimo tra le due direzioni, perché il
+/// tetto vale per ciascuna.
 #[derive(Default)]
-pub struct NetLoad {
+pub struct RelayLoad {
     bps: AtomicU64,
+    up: AtomicU64,
+    down: AtomicU64,
 }
 
-impl NetLoad {
+impl RelayLoad {
     pub fn bytes_per_sec(&self) -> u64 {
         self.bps.load(Ordering::Relaxed)
     }
@@ -28,53 +34,40 @@ impl NetLoad {
         self.bps.store(bps, Ordering::Relaxed);
     }
 
-    /// Avvia la misura: un campione ogni 2 s, media mobile sugli ultimi ~6 s.
+    /// Byte passati dai client al relay.
+    pub fn count_up(&self, n: usize) {
+        self.up.fetch_add(n as u64, Ordering::Relaxed);
+    }
+
+    /// Byte passati dal relay ai client.
+    pub fn count_down(&self, n: usize) {
+        self.down.fetch_add(n as u64, Ordering::Relaxed);
+    }
+
+    /// Avvia la misura: un campione ogni 2 s, media mobile sugli ultimi ~6 s. Finisce da sé
+    /// quando il relay non c'è più.
     pub fn spawn_monitor() -> Arc<Self> {
         let me = Arc::new(Self::default());
-        let out = me.clone();
+        let weak = Arc::downgrade(&me);
         tokio::spawn(async move {
-            let mut nets = match sysinfo::Networks::new_with_refreshed_list() {
-                Ok(n) => n,
-                Err(e) => {
-                    println!(
-                        "{}",
-                        crate::tr!("cli.load.contatori_di_rete_non_disponibili", e)
-                    );
-                    return;
-                }
-            };
             let mut last = Instant::now();
             let mut avg = 0f64;
             loop {
-                tokio::time::sleep(Duration::from_secs(2)).await;
-                nets.refresh(true);
+                tokio::time::sleep(SAMPLE).await;
+                let Some(me) = weak.upgrade() else { return };
                 let secs = last.elapsed().as_secs_f64().max(0.1);
                 last = Instant::now();
-                let peak = nets
-                    .iter()
-                    .filter(|(name, _)| !is_loopback(&name.to_string_lossy()))
-                    .map(|(_, d)| d.received().max(d.transmitted()))
-                    .max()
-                    .unwrap_or(0) as f64
-                    / secs;
-                avg = if avg == 0.0 {
-                    peak
-                } else {
-                    avg * 0.66 + peak * 0.34
-                };
-                out.set(avg as u64);
+                let up = me.up.swap(0, Ordering::Relaxed);
+                let down = me.down.swap(0, Ordering::Relaxed);
+                avg = avg * 0.66 + up.max(down) as f64 / secs * 0.34;
+                me.set(avg as u64);
             }
         });
         me
     }
 }
 
-fn is_loopback(name: &str) -> bool {
-    let n = name.to_ascii_lowercase();
-    n == "lo" || n.starts_with("loopback") || n.contains("pseudo-interface")
-}
-
-/// Un relay con tetto `cap` (byte/s) è pieno quando la linea è oltre il 90%.
+/// Un relay con tetto `cap` (byte/s) è pieno quando ne usa almeno il 90%.
 pub fn saturated(load: u64, cap: u64) -> bool {
     cap > 0 && load as u128 * 10 >= cap as u128 * 9
 }

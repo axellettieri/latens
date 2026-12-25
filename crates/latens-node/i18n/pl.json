@@ -111,7 +111,6 @@
  "cli.lists.signed": "lista podpisana w {0}: {1} skrótów, numer {2}",
  "cli.lists.unknown_issuer": "lista nieskonfigurowanego wystawcy: najpierw dodaj jego klucz publiczny",
  "cli.lists.updated": "lista {0} zaktualizowana: numer {1}, {2} skrótów",
- "cli.load.contatori_di_rete_non_disponibili": "liczniki sieci niedostępne ({0}): przekaźnik nie wykryje nasycenia",
  "cli.main.announce_richiede_public_url": "--announce wymaga --public-url",
  "cli.main.annunciata_nel_catalogo_sotto_parole": "ogłoszona w katalogu pod {0} słowami kluczowymi",
  "cli.main.annunciato_nel_catalogo_sotto_parole": "ogłoszono w katalogu pod {0} słowami kluczowymi",

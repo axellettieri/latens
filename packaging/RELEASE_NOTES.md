@@ -8,6 +8,7 @@ Latens è sperimentale: la rete è appena nata. / Latens is experimental: the ne
 - **Fake requests and offers no longer block transfers:** an upload slot is taken only once the other side has connected, and a party that does not show up cannot make you move to another relay.
 - **Harder to link a pseudonym to an IP address:** a node acting as a relay appears in the catalogue at the start of a two-hour slot together with others, not the moment it starts (your files may take up to 4 hours to be visible after a cold start; the Status tab says when). Closing the program is still visible at once.
 - **Nobody can make you look offline** by putting back an old message of yours.
+- **A relay with a bandwidth cap no longer declares itself full because of other traffic on the same machine:** only what it relays counts. A node also sees its own relay as full when others do, instead of losing about a minute before the download starts.
 - Resumed downloads show the right amount, total and time left. Up to 128 open connections between nodes instead of 32, easier on home routers.
 
 Known limits: an organisation running many relays can still discover IP addresses by repeating requests, and Latens gives no guarantee against a State (`docs/modello-minacce.md`).

@@ -111,7 +111,6 @@
  "cli.lists.signed": "Liste in {0} signiert: {1} Hashes, Nummer {2}",
  "cli.lists.unknown_issuer": "Liste eines nicht eingerichteten Herausgebers: zuerst seinen öffentlichen Schlüssel hinzufügen",
  "cli.lists.updated": "Liste von {0} aktualisiert: Nummer {1}, {2} Hashes",
- "cli.load.contatori_di_rete_non_disponibili": "Netzwerkzähler nicht verfügbar ({0}): das Relay erkennt keine Auslastung",
  "cli.main.announce_richiede_public_url": "--announce erfordert --public-url",
  "cli.main.annunciata_nel_catalogo_sotto_parole": "im Katalog unter {0} Schlüsselwörtern angekündigt",
  "cli.main.annunciato_nel_catalogo_sotto_parole": "im Katalog unter {0} Schlüsselwörtern angekündigt",

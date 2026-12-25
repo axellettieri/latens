@@ -128,10 +128,11 @@ round ends.
 
 ## Saturated relays and relay switching (Phase 5c)
 
-A relay with a total bandwidth cap watches the machine's real network traffic (OS counters, so
-other services on the same server count too) and refuses new connections with `503` once the
-line is above 90% of the cap; reachability checks (`GET /ping`) are always answered. Load data is
-never published: a relay can only exclude itself, never attract traffic.
+A relay with a total bandwidth cap measures the traffic it is actually relaying (other services on
+the same machine do not count: the cap itself already bounds the relay's share of the line) and
+refuses new connections with `503` while it uses at least 90% of the cap; reachability checks
+(`GET /ping`) are always answered. Load data is never published: a relay can only exclude itself,
+never attract traffic.
 
 The draw yields a full order of the common relays, not just one. The provider walks it: a
 saturated relay, or one where the requester does not show up within 45 s, is skipped and the

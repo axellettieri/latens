@@ -111,7 +111,6 @@
  "cli.lists.signed": "liste signée dans {0} : {1} empreintes, numéro {2}",
  "cli.lists.unknown_issuer": "liste d'un émetteur non configuré : ajoutez d'abord sa clé publique",
  "cli.lists.updated": "liste de {0} mise à jour : numéro {1}, {2} empreintes",
- "cli.load.contatori_di_rete_non_disponibili": "compteurs réseau indisponibles ({0}) : le relais ne détectera pas la saturation",
  "cli.main.announce_richiede_public_url": "--announce nécessite --public-url",
  "cli.main.annunciata_nel_catalogo_sotto_parole": "annoncée dans le catalogue sous {0} mots-clés",
  "cli.main.annunciato_nel_catalogo_sotto_parole": "annoncé dans le catalogue sous {0} mots-clés",

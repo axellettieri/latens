@@ -111,7 +111,6 @@
  "cli.lists.signed": "lijst ondertekend in {0}: {1} hashes, nummer {2}",
  "cli.lists.unknown_issuer": "lijst van een niet-ingestelde uitgever: voeg eerst zijn publieke sleutel toe",
  "cli.lists.updated": "lijst van {0} bijgewerkt: nummer {1}, {2} hashes",
- "cli.load.contatori_di_rete_non_disponibili": "netwerktellers niet beschikbaar ({0}): de relay merkt geen verzadiging op",
  "cli.main.announce_richiede_public_url": "--announce vereist --public-url",
  "cli.main.annunciata_nel_catalogo_sotto_parole": "aangekondigd in de catalogus onder {0} trefwoorden",
  "cli.main.annunciato_nel_catalogo_sotto_parole": "aangekondigd in de catalogus onder {0} trefwoorden",

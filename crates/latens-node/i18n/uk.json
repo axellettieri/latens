@@ -111,7 +111,6 @@
  "cli.lists.signed": "список підписано в {0}: хешів {1}, номер {2}",
  "cli.lists.unknown_issuer": "список неналаштованого видавця: спершу додайте його відкритий ключ",
  "cli.lists.updated": "список {0} оновлено: номер {1}, хешів: {2}",
- "cli.load.contatori_di_rete_non_disponibili": "мережеві лічильники недоступні ({0}): ретранслятор не виявить перевантаження",
  "cli.main.announce_richiede_public_url": "--announce потребує --public-url",
  "cli.main.annunciata_nel_catalogo_sotto_parole": "оголошено в каталозі за {0} ключовими словами",
  "cli.main.annunciato_nel_catalogo_sotto_parole": "оголошено в каталозі за {0} ключовими словами",

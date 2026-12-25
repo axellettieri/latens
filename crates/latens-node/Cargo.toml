@@ -52,7 +52,7 @@ axum = "0.8"
 igd-next = { version = "0.18", features = ["aio_tokio"] }
 open = "5"
 blind-rsa-signatures = "0.19"
-sysinfo = { version = "0.40", default-features = false, features = ["network", "disk"] }
+sysinfo = { version = "0.40", default-features = false, features = ["disk"] }
 socket2 = { version = "0.6", features = ["all"] }
 sys-locale = "0.3"
 sha2 = "0.10"

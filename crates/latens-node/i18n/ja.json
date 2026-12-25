@@ -111,7 +111,6 @@
  "cli.lists.signed": "{0} にリストを署名しました: ハッシュ {1} 件、番号 {2}",
  "cli.lists.unknown_issuer": "設定されていない発行者のリストです: 先に公開鍵を追加してください",
  "cli.lists.updated": "{0} のリストを更新: 番号 {1}、ハッシュ {2} 件",
- "cli.load.contatori_di_rete_non_disponibili": "ネットワークカウンターを利用できません ({0}): リレーは飽和を検出しません",
  "cli.main.announce_richiede_public_url": "--announce には --public-url が必要です",
  "cli.main.annunciata_nel_catalogo_sotto_parole": "{0} 個のキーワードでカタログに告知しました",
  "cli.main.annunciato_nel_catalogo_sotto_parole": "{0} 個のキーワードでカタログに告知しました",

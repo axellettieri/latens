@@ -111,7 +111,6 @@
  "cli.lists.signed": "lista firmada en {0}: {1} hashes, número {2}",
  "cli.lists.unknown_issuer": "lista de un emisor no configurado: añade primero su clave pública",
  "cli.lists.updated": "lista de {0} actualizada: número {1}, {2} hashes",
- "cli.load.contatori_di_rete_non_disponibili": "contadores de red no disponibles ({0}): el relay no detectará la saturación",
  "cli.main.announce_richiede_public_url": "--announce requiere --public-url",
  "cli.main.annunciata_nel_catalogo_sotto_parole": "anunciada en el catálogo con {0} palabras clave",
  "cli.main.annunciato_nel_catalogo_sotto_parole": "anunciado en el catálogo con {0} palabras clave",

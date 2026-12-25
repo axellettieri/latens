@@ -1349,7 +1349,7 @@ async fn demo(
     for i in 0..n_relays {
         let limits = if i < saturated_relays {
             // Relay saturo: tetto di 10 Mbit/s e una linea che risulta sempre piena.
-            let load = Arc::new(latens_node::load::NetLoad::default());
+            let load = Arc::new(latens_node::load::RelayLoad::default());
             load.set(u64::MAX / 4);
             data::RelayLimits {
                 per_client: None,
@@ -1529,7 +1529,7 @@ async fn demo_content(
     let mut relays = Vec::new();
     for i in 0..3 {
         let limits = if i < saturated {
-            let load = Arc::new(latens_node::load::NetLoad::default());
+            let load = Arc::new(latens_node::load::RelayLoad::default());
             load.set(u64::MAX / 4);
             data::RelayLimits {
                 per_client: None,

@@ -34,11 +34,11 @@ pub struct RelayLimits {
     /// Byte al secondo accettati da ciascun client (None = illimitato).
     pub per_client: Option<u32>,
     /// Byte al secondo in totale, per direzione, tra tutti i client (None = illimitato).
-    /// Oltre il 90% del tetto (misurato sulla linea, traffico estraneo compreso) il relay
-    /// rifiuta le connessioni nuove: i due nodi passano al relay successivo.
+    /// Quando il relay ne usa almeno il 90% rifiuta le connessioni nuove: i due nodi passano
+    /// al relay successivo.
     pub total: Option<u64>,
-    /// Misura del traffico da usare (None = contatori di sistema). Serve ai test.
-    pub load: Option<Arc<crate::load::NetLoad>>,
+    /// Misura del traffico da usare (None = quello del relay). Serve ai test.
+    pub load: Option<Arc<crate::load::RelayLoad>>,
     /// Firma con l'identità del relay: con questa il relay risponde a `GET /latens-id?n=…`
     /// e chi lo verifica sa che all'indirizzo risponde proprio il relay annunciato.
     pub signer: Option<RelaySigner>,
@@ -153,7 +153,7 @@ pub async fn spawn_relay(
             limits
                 .load
                 .clone()
-                .unwrap_or_else(crate::load::NetLoad::spawn_monitor)
+                .unwrap_or_else(crate::load::RelayLoad::spawn_monitor)
         });
         *PROXY_LOCAL.lock().unwrap() = Some(SocketAddr::new(
             [127, 0, 0, 1].into(),
@@ -391,7 +391,7 @@ async fn throttled_proxy(
     outer: tokio::net::TcpListener,
     inner: SocketAddr,
     bps: u64,
-    load: Option<Arc<crate::load::NetLoad>>,
+    load: Option<Arc<crate::load::RelayLoad>>,
     signer: Option<RelaySigner>,
     pages: Option<Arc<RelayPages>>,
     tls: Option<Arc<rustls::ServerConfig>>,
@@ -499,8 +499,12 @@ async fn throttled_proxy(
                 }
             };
             tokio::select! {
-                _ = pump(cr, sw, up, activity.clone()) => {}
-                _ = pump(sr, cw, down, activity.clone()) => {}
+                _ = pump(cr, sw, up, activity.clone(), |n| {
+                    if let Some(l) = &load { l.count_up(n) }
+                }) => {}
+                _ = pump(sr, cw, down, activity.clone(), |n| {
+                    if let Some(l) = &load { l.count_down(n) }
+                }) => {}
                 _ = idle => {}
             }
         });
@@ -667,6 +671,7 @@ async fn pump(
     mut to: impl tokio::io::AsyncWrite + Unpin,
     bucket: Option<Arc<Bucket>>,
     activity: Arc<std::sync::atomic::AtomicU64>,
+    count: impl Fn(usize),
 ) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut buf = vec![0u8; 16 * 1024];
@@ -679,6 +684,7 @@ async fn pump(
         if let Some(b) = &bucket {
             b.take(n).await;
         }
+        count(n);
         // Con TLS il flush serve: senza, l'ultimo record può restare in memoria.
         if to.write_all(&buf[..n]).await.is_err() || to.flush().await.is_err() {
             return;
