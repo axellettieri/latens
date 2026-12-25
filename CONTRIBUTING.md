@@ -10,7 +10,7 @@ independent operators there are, the better the network protects everyone. Befor
 
 ## Report a problem
 
-Open an [issue](https://github.com/axellettieri/latens/issues) and include:
+Open an [issue](https://github.com/axellettieri/latens/issues/new/choose); the form asks for:
 
 - the version (*Status* tab, or `latens --version`) and the operating system;
 - what you did, what you expected and what happened instead;

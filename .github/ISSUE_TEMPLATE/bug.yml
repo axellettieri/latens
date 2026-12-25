@@ -1,0 +1,45 @@
+name: Report a problem
+description: Something does not work as expected
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **This page is public.** Remove IP addresses, pseudonyms, file names and private share codes from text, logs and screenshots.
+        Never post the interface address stored in `interfaccia.txt`: it contains the access token.
+        For a security vulnerability, do not use this form: [report it privately](https://github.com/axellettieri/latens/security/advisories/new).
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Shown in the Status tab, or by `latens --version`
+      placeholder: 0.3.0
+    validations:
+      required: true
+  - type: dropdown
+    id: system
+    attributes:
+      label: Operating system
+      options: [Windows, Linux (desktop), Linux (server), macOS]
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Messages or log
+      description: Only the relevant lines, without personal data
+      render: text
+  - type: checkboxes
+    id: clean
+    attributes:
+      label: Before posting
+      options:
+        - label: I removed IP addresses, pseudonyms, file names, codes and tokens
+          required: true

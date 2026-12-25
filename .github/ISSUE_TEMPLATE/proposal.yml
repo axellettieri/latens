@@ -1,0 +1,22 @@
+name: Propose a change
+description: A new feature, or a change to how Latens works
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem
+      description: What is missing or does not work well today, and for whom
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: The proposal
+    validations:
+      required: true
+  - type: textarea
+    id: effects
+    attributes:
+      label: Effects on privacy and on the network
+      description: Who would learn something they do not know today? Does it give anyone control over the network? Does it add traffic? "I don't know" is a fine answer.

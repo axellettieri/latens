@@ -19,6 +19,30 @@ not hide the fact that they use Latens, and it is not an anonymity network: plea
 
 There are no central servers, no accounts and no owner. Details: [`docs/protocol.md`](docs/protocol.md).
 
+## What it looks like
+
+The interface opens in your browser. Files, addresses and figures in these pictures are invented.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/search-dark.png">
+  <img src="docs/images/search-light.png" alt="Search tab: results with size, sources, confidence and SHA-256" width="800">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/downloads-dark.png">
+  <img src="docs/images/downloads-light.png" alt="Downloads tab: progress, speed and number of sources" width="800">
+</picture>
+
+<details>
+<summary>Status tab</summary>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/status-dark.png">
+  <img src="docs/images/status-light.png" alt="Status tab: network, relay, traffic and catalogue" width="800">
+</picture>
+
+</details>
+
 ## Strengths
 
 - **No public swarm.** Unlike BitTorrent, asking for a file does not give you the IP addresses of

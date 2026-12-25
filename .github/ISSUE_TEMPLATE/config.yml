@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Question or idea
+    url: https://github.com/axellettieri/latens/discussions
+    about: Ask how something works, or talk about an idea that is not a proposal yet
+  - name: Security vulnerability
+    url: https://github.com/axellettieri/latens/security/advisories/new
+    about: Report it privately, never in a public issue
