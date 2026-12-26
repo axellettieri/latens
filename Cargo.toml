@@ -1,6 +1,6 @@
 [package]
 name = "latens"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2021"
 description = "Privacy-oriented P2P file sharing network (work in progress)"
 license = "MIT OR Apache-2.0"

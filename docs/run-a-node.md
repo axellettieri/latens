@@ -7,8 +7,7 @@ home server with Linux; it takes about ten minutes.
 ## Before you start
 
 - **The IP address of the server becomes public**: every node can list the relays.
-- **It forwards other people's encrypted traffic**, which you cannot read. The provider sees traffic to and
-  from many addresses, and you may be asked about it: check that your contract allows P2P or relay services.
+- **It forwards other people's encrypted traffic**, which you cannot read.
 - **Traffic.** The message network alone takes about 5–7 GB a day today, and will grow with the network.
   Transfers carried as a relay come on top: [set a limit](#limit-the-bandwidth) if your plan has a monthly
   allowance.

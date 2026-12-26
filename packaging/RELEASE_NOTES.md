@@ -1,5 +1,12 @@
 Latens è sperimentale: la rete è appena nata. / Latens is experimental: the network has just been born.
 
+**0.3.1 — compatible with 0.3.0: update when you like.** Nothing changes in how Latens works.
+
+- The project has moved to [latens-network/latens](https://github.com/latens-network/latens): links in the program and in the packages point there. The old address redirects.
+- New guide: [run a node on a server](https://github.com/latens-network/latens/blob/master/docs/run-a-node.md). The network is very small, and every new relay makes it stronger.
+
+If you come from 0.2.3 or earlier, read the notes of 0.3.0:
+
 **0.3.0 — not compatible with earlier versions: update every node.** Includes everything prepared as 0.2.4, which was never published. Your pseudonym, shares and settings are kept.
 
 - **First start takes a few minutes longer.** Creating identities in bulk used to be almost free; each identity now needs a memory-hard proof of work (Argon2id), computed once in the background. Searching and downloading work meanwhile.
