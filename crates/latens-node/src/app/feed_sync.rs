@@ -429,7 +429,19 @@ impl App {
             } else {
                 self.wait_to_appear().await;
             }
-            self.catalog_status.lock().unwrap().hidden_until = None;
+            // Dopo un riavvio breve la testa scritta prima vale ancora, e si riscrive con calma
+            // nello slot: le condivisioni sono già nel catalogo, e la scheda Stato deve dirlo.
+            let kept = {
+                let f = self.feed.lock().unwrap();
+                f.last_head.map(|h| h.0).filter(|_| !f.closed)
+            };
+            {
+                let mut st = self.catalog_status.lock().unwrap();
+                st.hidden_until = None;
+                if st.head_published.is_none() {
+                    st.head_published = kept.filter(|t| *t >= presence::alive_since(now_secs()));
+                }
+            }
             self.visible.send_replace(true);
             // Un computer sospeso per ore si riaccende con il relay: è come un avvio.
             loop {
