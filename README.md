@@ -124,8 +124,8 @@ The Windows and macOS builds are **not signed** with a paid certificate:
 The Linux `.deb` and `.rpm` install Latens as a system service (`latens`), enabled and started;
 open the interface with `latens open` (log out and back in once after installing). For a full
 node open on the firewall the message-network port (TCP/UDP) and the data-relay port (TCP)
-shown in the Status tab: new installations pick them at random, servers set up with
-`server-setup.sh` use 5150 and 3340.
+of your installation, picked at random the first time. Step by step, with bandwidth limits and
+updates: [**Run a node on a server**](docs/run-a-node.md).
 
 ### Interface of a node on a server (VPS, headless machine)
 

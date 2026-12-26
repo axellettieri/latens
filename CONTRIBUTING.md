@@ -6,7 +6,8 @@ reporting a problem, correcting a translation, reviewing the design, writing cod
 ## Run a node
 
 The most useful contribution today is a node that stays on, with its ports open: the more
-independent operators there are, the better the network protects everyone. Before you do, read the [weaknesses](README.md#weaknesses): the IP address of a relay is public.
+independent operators there are, the better the network protects everyone. The guide is
+[Run a Latens node on a server](docs/run-a-node.md). Before you start, read the [weaknesses](README.md#weaknesses): the IP address of a relay is public.
 
 ## Report a problem
 
