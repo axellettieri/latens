@@ -8,7 +8,7 @@
 #   d'ambiente per i nodi (niente spazi né virgolette; "base" senza variabili).
 # --misto F: rete mista, la frazione F dei nodi app gira la release --vecchia (predefinita
 #   v0.2.3, scaricata da GitHub); nei riassunti hanno il ruolo "<ruolo>-vecchio".
-# --ramo R: ramo da compilare (predefinito fase-13).
+# --ramo R: ramo da compilare (predefinito master).
 # --churn: i nodi si spengono e si riaccendono come nel modello.
 # --solo-analisi: rifà solo i riassunti (passi 4-7) sui risultati dell'ultima prova;
 #   --passi 6,7 ne stampa solo alcuni; --commit dice quale testbed.py usare.
@@ -39,7 +39,7 @@ SOLO_ANALISI=
 RIVEDI=
 PASSI=
 COMMIT=
-RAMO=fase-13
+RAMO=master
 while [ $# -gt 0 ]; do
   case "$1" in
     --dimensioni) DIM=$2; shift ;;
