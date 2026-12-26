@@ -7,7 +7,7 @@ body:
       value: |
         **This page is public.** Remove IP addresses, pseudonyms, file names and private share codes from text, logs and screenshots.
         Never post the interface address stored in `interfaccia.txt`: it contains the access token.
-        For a security vulnerability, do not use this form: [report it privately](https://github.com/axellettieri/latens/security/advisories/new).
+        For a security vulnerability, do not use this form: [report it privately](https://github.com/latens-network/latens/security/advisories/new).
   - type: input
     id: version
     attributes:

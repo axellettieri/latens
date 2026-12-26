@@ -105,14 +105,14 @@ trust. The full threat model is in [`docs/modello-minacce.md`](docs/modello-mina
 
 | System | Download |
 | --- | --- |
-| Windows 10/11 | [Installer](https://github.com/axellettieri/latens/releases/latest/download/Latens-windows-x64-setup.exe) (no administrator rights needed) · [portable zip](https://github.com/axellettieri/latens/releases/latest/download/latens-windows-x64.zip) |
-| macOS 11+, Apple Silicon and Intel (**not tested yet**) | [Latens.app](https://github.com/axellettieri/latens/releases/latest/download/Latens-macos-universal.zip) · [command line](https://github.com/axellettieri/latens/releases/latest/download/latens-macos-universal.tar.gz) |
-| Linux desktop | [AppImage](https://github.com/axellettieri/latens/releases/latest/download/Latens-x86_64.AppImage) |
-| Linux, Debian / Ubuntu and derivatives | [.deb x86_64](https://github.com/axellettieri/latens/releases/latest/download/latens_amd64.deb) · [.deb ARM64](https://github.com/axellettieri/latens/releases/latest/download/latens_arm64.deb) |
-| Linux, Fedora / RHEL / openSUSE | [.rpm x86_64](https://github.com/axellettieri/latens/releases/latest/download/latens.x86_64.rpm) · [.rpm ARM64](https://github.com/axellettieri/latens/releases/latest/download/latens.aarch64.rpm) |
-| Any Linux, static binary | [x86_64](https://github.com/axellettieri/latens/releases/latest/download/latens-linux-x86_64.tar.gz) · [ARM64](https://github.com/axellettieri/latens/releases/latest/download/latens-linux-aarch64.tar.gz) |
+| Windows 10/11 | [Installer](https://github.com/latens-network/latens/releases/latest/download/Latens-windows-x64-setup.exe) (no administrator rights needed) · [portable zip](https://github.com/latens-network/latens/releases/latest/download/latens-windows-x64.zip) |
+| macOS 11+, Apple Silicon and Intel (**not tested yet**) | [Latens.app](https://github.com/latens-network/latens/releases/latest/download/Latens-macos-universal.zip) · [command line](https://github.com/latens-network/latens/releases/latest/download/latens-macos-universal.tar.gz) |
+| Linux desktop | [AppImage](https://github.com/latens-network/latens/releases/latest/download/Latens-x86_64.AppImage) |
+| Linux, Debian / Ubuntu and derivatives | [.deb x86_64](https://github.com/latens-network/latens/releases/latest/download/latens_amd64.deb) · [.deb ARM64](https://github.com/latens-network/latens/releases/latest/download/latens_arm64.deb) |
+| Linux, Fedora / RHEL / openSUSE | [.rpm x86_64](https://github.com/latens-network/latens/releases/latest/download/latens.x86_64.rpm) · [.rpm ARM64](https://github.com/latens-network/latens/releases/latest/download/latens.aarch64.rpm) |
+| Any Linux, static binary | [x86_64](https://github.com/latens-network/latens/releases/latest/download/latens-linux-x86_64.tar.gz) · [ARM64](https://github.com/latens-network/latens/releases/latest/download/latens-linux-aarch64.tar.gz) |
 
-Checksums: [SHA256SUMS.txt](https://github.com/axellettieri/latens/releases/latest/download/SHA256SUMS.txt) · all versions: [Releases](https://github.com/axellettieri/latens/releases).
+Checksums: [SHA256SUMS.txt](https://github.com/latens-network/latens/releases/latest/download/SHA256SUMS.txt) · all versions: [Releases](https://github.com/latens-network/latens/releases).
 
 The Windows and macOS builds are **not signed** with a paid certificate:
 
@@ -134,10 +134,10 @@ computer through an SSH tunnel. These scripts do it in one step: the first time 
 the server address, SSH user and port and save them, then they read the interface address on
 the server, open the tunnel and the browser.
 
-- **Windows:** [latens-remote.ps1](https://github.com/axellettieri/latens/releases/latest/download/latens-remote.ps1),
+- **Windows:** [latens-remote.ps1](https://github.com/latens-network/latens/releases/latest/download/latens-remote.ps1),
   run with `powershell -ExecutionPolicy Bypass -File latens-remote.ps1`. Close the tunnel
   window to end it.
-- **Linux / macOS:** [latens-remote.sh](https://github.com/axellettieri/latens/releases/latest/download/latens-remote.sh),
+- **Linux / macOS:** [latens-remote.sh](https://github.com/latens-network/latens/releases/latest/download/latens-remote.sh),
   run with `bash latens-remote.sh`. Ctrl+C ends the tunnel.
 
 Without arguments the script shows the saved servers: pick one by number, `t` opens them

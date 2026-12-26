@@ -20,7 +20,7 @@ Su una VM Debian (indicativamente 100 GB di RAM e 28–30 thread), come root:
 ```sh
 apt-get install -y iproute2 curl python3
 # Binario statico della release:
-curl -fsSL -o latens.tgz https://github.com/axellettieri/latens/releases/download/v0.2.0/latens-linux-x86_64.tar.gz
+curl -fsSL -o latens.tgz https://github.com/latens-network/latens/releases/download/v0.2.0/latens-linux-x86_64.tar.gz
 tar xzf latens.tgz --strip-components=1 latens-0.2.0-linux-x86_64/latens
 # Controllo della macchina: namespace, bridge, netem, collegamenti TCP e UDP.
 python3 sim/testbed/testbed.py check

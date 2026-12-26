@@ -4,7 +4,7 @@ version = "0.3.0"
 edition = "2021"
 description = "Latens node: control plane (Veilid) and data plane (iroh relay)"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/axellettieri/latens"
+repository = "https://github.com/latens-network/latens"
 publish = false
 
 [lib]

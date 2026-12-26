@@ -6,13 +6,13 @@ platform: linux
 version: ${LATENS_VERSION}
 section: net
 priority: optional
-maintainer: The Latens contributors <axellettieri@users.noreply.github.com>
+maintainer: The Latens contributors <latens-network@users.noreply.github.com>
 description: |
   Latens: P2P file sharing that is inconvenient to monitor.
   Full node (message network, data relay, catalog) running as a system service.
   Open the interface with: latens open
 vendor: Latens
-homepage: https://github.com/axellettieri/latens
+homepage: https://github.com/latens-network/latens
 license: MIT OR Apache-2.0
 contents:
   - src: ${LATENS_BIN}

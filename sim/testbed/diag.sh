@@ -105,7 +105,7 @@ if ! command -v cc >/dev/null || ! command -v cmake >/dev/null || ! command -v p
   apt-get update -q && apt-get install -y -q build-essential cmake pkg-config git curl
 fi
 come_utente '[ -x ~/.cargo/bin/cargo ] || curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal'
-come_utente "if [ -d $SRC/.git ]; then git -C $SRC fetch -q origin fase-12 && git -C $SRC checkout -q -B fase-12 origin/fase-12; else git clone -q -b fase-12 https://github.com/axellettieri/latens.git $SRC; fi"
+come_utente "if [ -d $SRC/.git ]; then git -C $SRC fetch -q origin fase-12 && git -C $SRC checkout -q -B fase-12 origin/fase-12; else git clone -q -b fase-12 https://github.com/latens-network/latens.git $SRC; fi"
 come_utente ". ~/.cargo/env; cd $SRC && cargo build --release -q -p latens-node --bin latens --features diagnostica 2>&1 | grep -E '^(error|warning: unused)' ; test -x target/release/latens" \
   || { echo "COMPILAZIONE FALLITA"; exit 1; }
 BIN=$SRC/target/release/latens

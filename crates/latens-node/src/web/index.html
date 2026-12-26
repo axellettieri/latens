@@ -483,8 +483,8 @@ async function refresh() {
     $("#dot span").textContent = st.network_ready ? T("gui.online") : st.network;
     const up = st.catalog && st.catalog.update;
     $("#warnings").innerHTML = st.warnings.map((w) => `<div class="warn">${esc(w)}</div>`).join("")
-      + (up ? `<div class="warn">${esc(T("gui.update_available", up[0], up[1], up[2], st.catalog.version))} <a href="https://github.com/axellettieri/latens/releases" target="_blank" rel="noopener">${esc(T("gui.update_download"))}</a></div>` : "")
-      + (st.catalog && st.catalog.foreign_heads && !up ? `<div class="warn">${esc(T("gui.foreign_heads", st.catalog.foreign_heads))} <a href="https://github.com/axellettieri/latens/releases" target="_blank" rel="noopener">${esc(T("gui.update_download"))}</a></div>` : "")
+      + (up ? `<div class="warn">${esc(T("gui.update_available", up[0], up[1], up[2], st.catalog.version))} <a href="https://github.com/latens-network/latens/releases" target="_blank" rel="noopener">${esc(T("gui.update_download"))}</a></div>` : "")
+      + (st.catalog && st.catalog.foreign_heads && !up ? `<div class="warn">${esc(T("gui.foreign_heads", st.catalog.foreign_heads))} <a href="https://github.com/latens-network/latens/releases" target="_blank" rel="noopener">${esc(T("gui.update_download"))}</a></div>` : "")
       + (st.catalog && st.catalog.low_disk ? `<div class="warn">${esc(T("gui.low_disk"))}</div>` : "")
       + (st.catalog && st.catalog.catalog_cap && st.catalog.catalog_bytes >= st.catalog.catalog_cap * 0.9 ? `<div class="warn">${esc(T("gui.catalog_full", byteStr(st.catalog.catalog_bytes), byteStr(st.catalog.catalog_cap)))}</div>` : "");
 

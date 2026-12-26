@@ -1,6 +1,6 @@
 [Unit]
 Description=Latens P2P node
-Documentation=https://github.com/axellettieri/latens
+Documentation=https://github.com/latens-network/latens
 After=network-online.target
 Wants=network-online.target
 

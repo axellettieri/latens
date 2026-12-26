@@ -150,7 +150,7 @@ done
 
 if [ -n "$SOLO_ANALISI" ]; then
   # Riassunti ricalcolati con il testbed.py indicato (correzioni del conto dei MB/giorno).
-  curl -fsSL "https://raw.githubusercontent.com/axellettieri/latens/$COMMIT/sim/testbed/testbed.py" -o testbed.py \
+  curl -fsSL "https://raw.githubusercontent.com/latens-network/latens/$COMMIT/sim/testbed/testbed.py" -o testbed.py \
     && for d in $(find "$OUT" -name traffico.csv -printf '%h\n'); do python3 testbed.py summary "$d" >/dev/null 2>&1; done
 fi
 if [ -z "$SOLO_ANALISI" ]; then
@@ -167,7 +167,7 @@ git -C "$SRC" log -1 --format='commit %h %s'
 cp "$SRC/sim/testbed/testbed.py" testbed.py
 if [ -n "$MISTO" ]; then
   mkdir -p "$TB/vecchia"
-  curl -fsSL "https://github.com/axellettieri/latens/releases/download/$VECCHIA/latens-linux-x86_64.tar.gz" | tar xz -C "$TB/vecchia" \
+  curl -fsSL "https://github.com/latens-network/latens/releases/download/$VECCHIA/latens-linux-x86_64.tar.gz" | tar xz -C "$TB/vecchia" \
     || { echo "SCARICAMENTO DI $VECCHIA FALLITO"; exit 1; }
   OLDBIN=$(find "$TB/vecchia" -path "*${VECCHIA#v}*" -name latens -type f | head -1)
   [ -x "$OLDBIN" ] || { echo "BINARIO $VECCHIA NON TROVATO"; exit 1; }

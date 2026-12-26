@@ -10,7 +10,7 @@ independent operators there are, the better the network protects everyone. Befor
 
 ## Report a problem
 
-Open an [issue](https://github.com/axellettieri/latens/issues/new/choose); the form asks for:
+Open an [issue](https://github.com/latens-network/latens/issues/new/choose); the form asks for:
 
 - the version (*Status* tab, or `latens --version`) and the operating system;
 - what you did, what you expected and what happened instead;
@@ -22,7 +22,7 @@ interface address stored in `interfaccia.txt`: it contains the access token.
 ## Report a vulnerability
 
 Please do not open a public issue. Use
-[private reporting](https://github.com/axellettieri/latens/security/advisories/new) on GitHub, describing
+[private reporting](https://github.com/latens-network/latens/security/advisories/new) on GitHub, describing
 the attack, what it reveals or breaks, and the version. Known limits are listed in the
 [threat model](docs/modello-minacce.md) (in Italian): a cheaper way to exploit one of them, or a way to
 remove it, is still worth reporting.
