@@ -486,6 +486,8 @@ const MAX_QUEUE: usize = 64;
 struct SlotState {
     free: usize,
     total: usize,
+    /// Posti da togliere quando si liberano: il totale è stato abbassato con upload in corso.
+    debt: usize,
     priority: VecDeque<oneshot::Sender<()>>,
     normal: VecDeque<oneshot::Sender<()>>,
 }
@@ -508,11 +510,31 @@ impl UploadSlots {
             state: Mutex::new(SlotState {
                 free: total,
                 total,
+                debt: 0,
                 priority: VecDeque::new(),
                 normal: VecDeque::new(),
             }),
             talks: Arc::new(tokio::sync::Semaphore::new(MAX_TALKS)),
         })
+    }
+
+    /// Cambia il numero di posti. Se aumentano, chi è in coda entra subito; se diminuiscono, gli
+    /// upload in corso finiscono e i posti in più spariscono man mano che si liberano.
+    pub fn set_total(&self, total: usize) {
+        let total = total.max(1);
+        let mut st = self.state.lock().unwrap();
+        let busy = st.total + st.debt - st.free;
+        st.total = total;
+        st.free = total.saturating_sub(busy);
+        st.debt = busy.saturating_sub(total);
+        while st.free > 0 {
+            let Some(tx) = st.priority.pop_front().or_else(|| st.normal.pop_front()) else {
+                return;
+            };
+            if tx.send(()).is_ok() {
+                st.free -= 1;
+            }
+        }
     }
 
     /// Permesso di aprire una trattativa; `None` = ce ne sono già troppe.
@@ -569,6 +591,10 @@ impl UploadSlots {
 
     fn release(&self) {
         let mut st = self.state.lock().unwrap();
+        if st.debt > 0 {
+            st.debt -= 1;
+            return;
+        }
         loop {
             let next = st.priority.pop_front().or_else(|| st.normal.pop_front());
             match next {
@@ -590,7 +616,7 @@ impl UploadSlots {
     pub fn status(&self) -> (usize, usize, usize, usize) {
         let st = self.state.lock().unwrap();
         (
-            st.total - st.free,
+            st.total + st.debt - st.free,
             st.total,
             st.priority.len(),
             st.normal.len(),
@@ -616,6 +642,31 @@ mod tests {
             id_pow: 0,
             signature: vec![],
         }
+    }
+
+    #[tokio::test]
+    async fn i_posti_cambiano_al_volo() {
+        let s = UploadSlots::new(2);
+        let (a, b) = (s.try_acquire().unwrap(), s.try_acquire().unwrap());
+        assert!(s.full());
+        // Meno posti di quelli occupati: nessuno viene interrotto, ma non se ne danno altri.
+        s.set_total(1);
+        assert_eq!((s.status().0, s.status().1), (2, 1));
+        drop(a);
+        assert!(s.try_acquire().is_none());
+        // Più posti: chi aspetta entra subito.
+        let wait = tokio::spawn({
+            let s = s.clone();
+            async move { s.acquire(false).await }
+        });
+        while s.status().3 == 0 {
+            tokio::task::yield_now().await;
+        }
+        s.set_total(3);
+        let c = wait.await.unwrap();
+        assert_eq!((s.status().0, s.status().1), (2, 3));
+        drop((b, c));
+        assert_eq!((s.status().0, s.status().1), (0, 3));
     }
 
     #[tokio::test]

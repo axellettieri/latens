@@ -451,6 +451,16 @@ async function loadConfig() {
   $("#servers-reset").onclick = () => { f.servers.value = lines(sv.defaults); };
   $("#servers-mine").hidden = !sv.mine.length; $("#servers-mine pre").textContent = sv.mine.join("\n");
 }
+// Il programma riparte allo stesso indirizzo: è quello nuovo quando è acceso da meno tempo di
+// quanto aspettiamo.
+async function waitRestart() {
+  const from = performance.now();
+  while (performance.now() - from < 120000) {
+    await new Promise((r) => setTimeout(r, 500));
+    const waited = performance.now() - from;
+    try { if ((await api("/status")).uptime_ms < waited) return; } catch (_) { /* sta ripartendo */ }
+  }
+}
 $("#cfg").onsubmit = async (e) => {
   e.preventDefault(); const f = e.target;
   const cfg = {
@@ -460,7 +470,11 @@ $("#cfg").onsubmit = async (e) => {
     relay_public_url: f.relay_public_url.value.trim() || null, gui_port: +(f.dataset.gui || 0), max_sources: +f.max_sources.value, max_uploads: +f.max_uploads.value, hide_sizes: f.hide_sizes.checked, filter_protected: f.filter_protected.checked, sample_network: f.sample_network.checked,
     language: f.language.value || null,
   };
-  try { await api("/config", { method: "POST", body: JSON.stringify(cfg) }); await loadI18n(); $("#cfg-info").textContent = T("gui.cfg.saved"); loadConfig(); }
+  try {
+    const r = await api("/config", { method: "POST", body: JSON.stringify(cfg) });
+    if (r.restarting) { $("#cfg-info").textContent = T("gui.cfg.restarting"); await waitRestart(); }
+    await loadI18n(); $("#cfg-info").textContent = T("gui.cfg.saved"); loadConfig();
+  }
   catch (err) { $("#cfg-info").textContent = T("gui.error", err.message); }
 };
 

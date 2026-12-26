@@ -88,9 +88,16 @@ pub fn ann_tag(card: &[u8]) -> String {
 pub struct RelayHandle {
     server: Server,
     proxy: Option<tokio::task::JoinHandle<()>>,
+    caps: Arc<RelayCaps>,
 }
 
 impl RelayHandle {
+    /// Cambia i tetti di banda senza interrompere i trasferimenti in corso (`None` =
+    /// illimitato). Vale per i relay con il proxy davanti, cioè tutti quelli dell'app.
+    pub fn set_limits(&self, per_client: Option<u32>, total: Option<u64>) {
+        self.caps.set(per_client, total);
+    }
+
     /// Connessioni HTTP accettate dall'avvio: dice se una prova di raggiungibilità è arrivata
     /// davvero a questo relay e non a un altro nodo dietro lo stesso indirizzo.
     pub fn http_connections(&self) -> u64 {
@@ -135,43 +142,43 @@ pub async fn spawn_relay(
     };
     // Il proxy davanti al relay serve per il tetto totale, per la prova d'identità e per le
     // pagine del relay.
-    let bps = limits.total.unwrap_or(0);
+    let caps = Arc::new(RelayCaps::default());
+    caps.set(limits.per_client, limits.total);
     let tls = limits
         .signer
         .clone()
         .map(crate::relay_tls::server_config)
         .transpose()?;
-    let (listener, proxy) = if bps == 0 && limits.signer.is_none() && limits.pages.is_none() {
-        (outer, None)
-    } else {
-        let inner = std::net::TcpListener::bind(("127.0.0.1", 0))
-            .with_context(|| crate::tr!("cli.data.bind_interno_del_relay"))?;
-        let inner_addr = inner.local_addr()?;
-        outer.set_nonblocking(true)?;
-        let outer = tokio::net::TcpListener::from_std(outer)?;
-        let load = (bps > 0).then(|| {
-            limits
+    let (listener, proxy) =
+        if limits.total.is_none() && limits.signer.is_none() && limits.pages.is_none() {
+            (outer, None)
+        } else {
+            let inner = std::net::TcpListener::bind(("127.0.0.1", 0))
+                .with_context(|| crate::tr!("cli.data.bind_interno_del_relay"))?;
+            let inner_addr = inner.local_addr()?;
+            outer.set_nonblocking(true)?;
+            let outer = tokio::net::TcpListener::from_std(outer)?;
+            let load = limits
                 .load
                 .clone()
-                .unwrap_or_else(crate::load::RelayLoad::spawn_monitor)
-        });
-        *PROXY_LOCAL.lock().unwrap() = Some(SocketAddr::new(
-            [127, 0, 0, 1].into(),
-            outer.local_addr()?.port(),
-        ));
-        (
-            inner,
-            Some(tokio::spawn(throttled_proxy(
-                outer,
-                inner_addr,
-                bps,
-                load,
-                limits.signer.clone(),
-                limits.pages.clone(),
-                tls,
-            ))),
-        )
-    };
+                .unwrap_or_else(crate::load::RelayLoad::spawn_monitor);
+            *PROXY_LOCAL.lock().unwrap() = Some(SocketAddr::new(
+                [127, 0, 0, 1].into(),
+                outer.local_addr()?.port(),
+            ));
+            (
+                inner,
+                Some(tokio::spawn(throttled_proxy(
+                    outer,
+                    inner_addr,
+                    caps.clone(),
+                    load,
+                    limits.signer.clone(),
+                    limits.pages.clone(),
+                    tls,
+                ))),
+            )
+        };
     let local_port = listener.local_addr()?.port();
     let mut relay = RelayConfig::from_http_listener(listener)?;
     // Il relay accetta sia l'URL pubblico sia quello locale: il nodo che lo ospita ci si
@@ -189,7 +196,9 @@ pub async fn spawn_relay(
             [Some(url.clone()), tls_url(&url)].into_iter().flatten(),
         )?);
     }
-    if let Some(bps) = limits.per_client.and_then(std::num::NonZeroU32::new) {
+    // Con il proxy il limite per client lo applica lui, che lo può cambiare al volo.
+    let fixed = limits.per_client.filter(|_| proxy.is_none());
+    if let Some(bps) = fixed.and_then(std::num::NonZeroU32::new) {
         let mut rate = iroh_relay::server::ClientRateLimit::new(bps);
         rate.max_burst_bytes = std::num::NonZeroU32::new(bps.get().saturating_mul(2));
         relay.limits.client_rx = Some(rate);
@@ -197,7 +206,14 @@ pub async fn spawn_relay(
     let mut config = ServerConfig::default();
     config.relay = Some(relay);
     let server = Server::spawn(config).await?;
-    Ok((RelayHandle { server, proxy }, url))
+    Ok((
+        RelayHandle {
+            server,
+            proxy,
+            caps,
+        },
+        url,
+    ))
 }
 
 /// Limite di banda regolabile mentre l'app gira (0 = nessun limite): secchiello di gettoni
@@ -254,30 +270,53 @@ pub fn apply_transfer_limits(upload_mbit: u32, download_mbit: u32) {
     DOWNLOAD_LIMIT.set(download_mbit as u64 * 1_000_000 / 8);
 }
 
-/// Secchiello di gettoni condiviso: al massimo `bps` byte al secondo, raffica di un secondo.
-pub struct Bucket {
-    bps: f64,
-    state: tokio::sync::Mutex<(f64, std::time::Instant)>,
+/// Tetti di banda del relay in byte al secondo (0 = nessuno): si cambiano mentre lavora, e
+/// valgono subito anche per le connessioni già aperte.
+#[derive(Default)]
+struct RelayCaps {
+    per_client: Arc<std::sync::atomic::AtomicU64>,
+    total: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl RelayCaps {
+    fn set(&self, per_client: Option<u32>, total: Option<u64>) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.per_client
+            .store(per_client.unwrap_or(0) as u64, Relaxed);
+        self.total.store(total.unwrap_or(0), Relaxed);
+    }
+}
+
+/// Secchiello di gettoni condiviso: al massimo `bps` byte al secondo (0 = senza limite),
+/// raffica di un secondo. Il ritmo è condiviso con chi lo può cambiare.
+struct Bucket {
+    bps: Arc<std::sync::atomic::AtomicU64>,
+    state: Mutex<Option<(f64, std::time::Instant)>>,
 }
 
 impl Bucket {
-    pub fn new(bps: u64) -> Self {
-        Self {
-            bps: bps as f64,
-            state: tokio::sync::Mutex::new((bps as f64, std::time::Instant::now())),
-        }
+    fn new(bps: &Arc<std::sync::atomic::AtomicU64>) -> Arc<Self> {
+        Arc::new(Self {
+            bps: bps.clone(),
+            state: Mutex::new(None),
+        })
     }
 
     /// Consuma `n` byte, aspettando se la quota è esaurita.
-    pub async fn take(&self, n: usize) {
+    async fn take(&self, n: usize) {
+        let bps = self.bps.load(std::sync::atomic::Ordering::Relaxed) as f64;
         let wait = {
-            let mut st = self.state.lock().await;
+            let mut st = self.state.lock().unwrap();
+            if bps == 0.0 {
+                *st = None;
+                return;
+            }
             let now = std::time::Instant::now();
-            st.0 = (st.0 + now.duration_since(st.1).as_secs_f64() * self.bps).min(self.bps);
-            st.1 = now;
-            st.0 -= n as f64;
-            if st.0 < 0.0 {
-                Duration::from_secs_f64(-st.0 / self.bps)
+            let (left, last) = st.unwrap_or((bps, now));
+            let left = (left + now.duration_since(last).as_secs_f64() * bps).min(bps) - n as f64;
+            *st = Some((left, now));
+            if left < 0.0 {
+                Duration::from_secs_f64(-left / bps)
             } else {
                 Duration::ZERO
             }
@@ -390,21 +429,14 @@ impl Drop for PerIp {
 async fn throttled_proxy(
     outer: tokio::net::TcpListener,
     inner: SocketAddr,
-    bps: u64,
-    load: Option<Arc<crate::load::RelayLoad>>,
+    caps: Arc<RelayCaps>,
+    load: Arc<crate::load::RelayLoad>,
     signer: Option<RelaySigner>,
     pages: Option<Arc<RelayPages>>,
     tls: Option<Arc<rustls::ServerConfig>>,
 ) {
     let tls = tls.map(tokio_rustls::TlsAcceptor::from);
-    let (up, down) = if bps > 0 {
-        (
-            Some(Arc::new(Bucket::new(bps))),
-            Some(Arc::new(Bucket::new(bps))),
-        )
-    } else {
-        (None, None)
-    };
+    let (up, down) = (Bucket::new(&caps.total), Bucket::new(&caps.total));
     // Connessioni contemporanee al massimo: oltre, le nuove si chiudono subito.
     let slots = Arc::new(tokio::sync::Semaphore::new(MAX_PROXY_CONNECTIONS));
     let per_ip: Arc<Mutex<HashMap<std::net::IpAddr, usize>>> = Default::default();
@@ -432,7 +464,7 @@ async fn throttled_proxy(
             }
         };
         let (up, down, load, signer) = (up.clone(), down.clone(), load.clone(), signer.clone());
-        let (pages, tls) = (pages.clone(), tls.clone());
+        let (pages, tls, caps) = (pages.clone(), tls.clone(), caps.clone());
         let local_rate = local_rate.clone();
         tokio::spawn(async move {
             let _permit = permit;
@@ -459,10 +491,8 @@ async fn throttled_proxy(
             }
             // Linea satura: niente connessioni nuove (le verifiche /ping passano sempre,
             // altrimenti un relay pieno verrebbe scambiato per irraggiungibile).
-            if load
-                .as_ref()
-                .is_some_and(|l| crate::load::saturated(l.bytes_per_sec(), bps))
-                && !head.starts_with(b"GET /ping")
+            let cap = caps.total.load(std::sync::atomic::Ordering::Relaxed);
+            if crate::load::saturated(load.bytes_per_sec(), cap) && !head.starts_with(b"GET /ping")
             {
                 use tokio::io::AsyncWriteExt;
                 let _ = client
@@ -481,6 +511,8 @@ async fn throttled_proxy(
                     return;
                 }
             }
+            // Quota di questo client su quello che manda; poi quella comune a tutti.
+            let own_up = Bucket::new(&caps.per_client);
             let (cr, cw) = tokio::io::split(client);
             let (sr, sw) = server.into_split();
             let activity = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -499,12 +531,8 @@ async fn throttled_proxy(
                 }
             };
             tokio::select! {
-                _ = pump(cr, sw, up, activity.clone(), |n| {
-                    if let Some(l) = &load { l.count_up(n) }
-                }) => {}
-                _ = pump(sr, cw, down, activity.clone(), |n| {
-                    if let Some(l) = &load { l.count_down(n) }
-                }) => {}
+                _ = pump(cr, sw, vec![own_up, up], activity.clone(), |n| load.count_up(n)) => {}
+                _ = pump(sr, cw, vec![down], activity.clone(), |n| load.count_down(n)) => {}
                 _ = idle => {}
             }
         });
@@ -669,7 +697,7 @@ fn unhex32(s: &str) -> Option<[u8; 32]> {
 async fn pump(
     mut from: impl tokio::io::AsyncRead + Unpin,
     mut to: impl tokio::io::AsyncWrite + Unpin,
-    bucket: Option<Arc<Bucket>>,
+    buckets: Vec<Arc<Bucket>>,
     activity: Arc<std::sync::atomic::AtomicU64>,
     count: impl Fn(usize),
 ) {
@@ -681,7 +709,7 @@ async fn pump(
             Ok(n) => n,
         };
         activity.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if let Some(b) = &bucket {
+        for b in &buckets {
             b.take(n).await;
         }
         count(n);
@@ -1427,5 +1455,38 @@ mod gate_tests {
             );
         }
         relay.shutdown().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Il ritmo di un secchiello cambia mentre qualcuno lo sta usando.
+    #[tokio::test]
+    async fn il_ritmo_cambia_al_volo() {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        let bps = Arc::new(AtomicU64::new(100_000));
+        let b = Bucket::new(&bps);
+        b.take(100_000).await; // la raffica iniziale
+        let t = std::time::Instant::now();
+        b.take(50_000).await;
+        assert!(
+            t.elapsed() >= Duration::from_millis(400),
+            "{:?}",
+            t.elapsed()
+        );
+        bps.store(10_000_000, Relaxed);
+        let t = std::time::Instant::now();
+        b.take(500_000).await;
+        assert!(
+            t.elapsed() < Duration::from_millis(300),
+            "{:?}",
+            t.elapsed()
+        );
+        bps.store(0, Relaxed);
+        let t = std::time::Instant::now();
+        b.take(1_000_000_000).await;
+        assert!(t.elapsed() < Duration::from_millis(100));
     }
 }

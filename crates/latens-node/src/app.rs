@@ -391,7 +391,11 @@ pub struct App {
     pub downloads: Mutex<Vec<Download>>,
     pub reach: Mutex<Option<Reachability>>,
     pub relay: Mutex<RelayState>,
-    relay_server: Mutex<Option<(data::RelayHandle, String)>>,
+    relay_server: Mutex<Option<(data::RelayHandle, String, u16)>>,
+    /// Sveglia il giro di raggiungibilità: sono cambiate le impostazioni del relay.
+    relay_wake: tokio::sync::Notify,
+    /// Alla chiusura il programma riparte (vedi [`App::apply_config`]).
+    restart: std::sync::atomic::AtomicBool,
     /// Pagine servite dal relay integrato: annuncio firmato ed elenco dei pari.
     relay_pages: Arc<data::RelayPages>,
     /// Identità del relay integrato (esadecimale), quando è stata caricata.
@@ -518,6 +522,8 @@ impl App {
                 ..Default::default()
             }),
             relay_server: Mutex::new(None),
+            relay_wake: tokio::sync::Notify::new(),
+            restart: Default::default(),
             relay_pages: Arc::default(),
             relay_id: OnceCell::new(),
             relays,
@@ -715,7 +721,7 @@ impl App {
                 self.stop_relay().await;
                 self.relay_public.send_replace(Some(false));
                 self.set_relay(false, None, crate::tr!("cli.app.no_public_address").into());
-                tokio::time::sleep(REACH_EVERY).await;
+                self.relay_pause(REACH_EVERY).await;
                 continue;
             };
 
@@ -728,13 +734,13 @@ impl App {
                     None,
                     crate::tr!("cli.app.relay_non_avviato", format!("{e:#}")),
                 );
-                tokio::time::sleep(REACH_EVERY).await;
+                self.relay_pause(REACH_EVERY).await;
                 continue;
             }
 
             let Some(control) = self.control.get().cloned() else {
                 self.set_relay(true, Some(url), crate::tr!("cli.app.relay_waiting_network"));
-                tokio::time::sleep(Duration::from_secs(10)).await;
+                self.relay_pause(Duration::from_secs(10)).await;
                 continue;
             };
 
@@ -762,7 +768,7 @@ impl App {
                 // Servono altri relay a cui chiederlo: la rubrica deve aver fatto un giro.
                 if self.relays.last_refresh().is_none() {
                     self.set_relay(true, Some(url), crate::tr!("cli.app.relay_waiting_network"));
-                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    self.relay_pause(Duration::from_secs(10)).await;
                     continue;
                 }
                 let dir = self.relays.announces();
@@ -787,7 +793,7 @@ impl App {
                         Some(url),
                         crate::tr!("cli.app.relay_port_taken", port),
                     );
-                    tokio::time::sleep(REACH_EVERY).await;
+                    self.relay_pause(REACH_EVERY).await;
                     continue;
                 }
                 match res {
@@ -820,12 +826,20 @@ impl App {
                 verified = None;
                 self.set_relay(true, Some(url), crate::tr!("cli.app.relay_not_reachable"));
             }
-            tokio::time::sleep(if reachable {
+            self.relay_pause(if reachable {
                 REACH_EVERY
             } else {
                 Duration::from_secs(60)
             })
             .await;
+        }
+    }
+
+    /// Aspetta il prossimo giro, o che cambino le impostazioni del relay.
+    async fn relay_pause(&self, d: Duration) {
+        tokio::select! {
+            _ = tokio::time::sleep(d) => {}
+            _ = self.relay_wake.notified() => {}
         }
     }
 
@@ -839,13 +853,51 @@ impl App {
             .lock()
             .unwrap()
             .as_ref()
-            .map(|(h, _)| h.http_connections())
+            .map(|(h, ..)| h.http_connections())
             .unwrap_or(0)
+    }
+
+    /// Mette in vigore una configurazione appena salvata, senza aspettare il prossimo avvio.
+    /// Restituisce `true` se per farlo il programma deve ripartire: la rete dei messaggi non
+    /// cambia porta o chiave mentre è in funzione.
+    pub fn apply_config(&self, old: &Config, new: &Config) -> bool {
+        self.relays.set_configured(&new.relays);
+        self.relays.set_seeds(config_seeds(new));
+        data::apply_transfer_limits(new.upload_limit_mbit, new.download_limit_mbit);
+        self.slots.set_total(new.max_uploads);
+        crate::i18n::set_language(new.language.as_deref());
+        // I tetti subito; porta e indirizzo con il giro di raggiungibilità, che riparte ora.
+        let (per_client, total) = relay_caps(new.relay_limit_mbit, new.relay_total_mbit);
+        if let Some((server, ..)) = self.relay_server.lock().unwrap().as_ref() {
+            server.set_limits(per_client, total);
+        }
+        let relay = |c: &Config| {
+            (
+                c.relay_port,
+                c.relay_limit_mbit,
+                c.relay_total_mbit,
+                c.relay_public_url.clone(),
+            )
+        };
+        if relay(old) != relay(new) {
+            self.relay_wake.notify_one();
+        }
+        needs_restart(old, new, self.control.get().is_some())
+    }
+
+    /// Chiude il programma in ordine e lo fa ripartire.
+    pub fn request_restart(&self) {
+        self.restart.store(true, Ordering::SeqCst);
+        self.quit.notify_one();
+    }
+
+    pub fn restart_requested(&self) -> bool {
+        self.restart.load(Ordering::SeqCst)
     }
 
     async fn stop_relay(&self) {
         let old = self.relay_server.lock().unwrap().take();
-        if let Some((server, _)) = old {
+        if let Some((server, ..)) = old {
             server.shutdown().await;
         }
     }
@@ -859,26 +911,24 @@ impl App {
         url: &str,
         signer: data::RelaySigner,
     ) -> Result<()> {
-        let same = self
-            .relay_server
-            .lock()
-            .unwrap()
-            .as_ref()
-            .is_some_and(|(_, u)| u == url);
-        if same {
-            return Ok(());
+        let (per_client, total) = relay_caps(limit_mbit, total_mbit);
+        if let Some((server, u, p)) = self.relay_server.lock().unwrap().as_ref() {
+            if u == url && *p == port {
+                server.set_limits(per_client, total);
+                return Ok(());
+            }
         }
         self.stop_relay().await;
         let limits = data::RelayLimits {
-            per_client: (limit_mbit > 0).then(|| limit_mbit.saturating_mul(1_000_000 / 8)),
-            total: total_mbit.map(|m| m as u64 * 1_000_000 / 8),
+            per_client,
+            total,
             load: None,
             signer: Some(signer),
             pages: Some(self.relay_pages.clone()),
         };
         let (server, _) =
             data::spawn_relay(([0, 0, 0, 0], port).into(), vec![url.to_string()], limits).await?;
-        *self.relay_server.lock().unwrap() = Some((server, url.to_string()));
+        *self.relay_server.lock().unwrap() = Some((server, url.to_string(), port));
         Ok(())
     }
 
@@ -2480,14 +2530,70 @@ pub fn unique_path(folder: &Path, name: &str) -> PathBuf {
         .expect("sequenza infinita")
 }
 
+/// Limiti del relay dalle impostazioni (Mbit/s, 0 o vuoto = nessuno) in byte al secondo.
+fn relay_caps(limit_mbit: u32, total_mbit: Option<u32>) -> (Option<u32>, Option<u64>) {
+    (
+        (limit_mbit > 0).then(|| limit_mbit.saturating_mul(1_000_000 / 8)),
+        total_mbit.map(|m| m as u64 * 1_000_000 / 8),
+    )
+}
+
+/// Le impostazioni che la rete dei messaggi legge solo quando parte. L'elenco dei server di
+/// ingresso serve per entrare: a chi è già in rete non cambia niente.
+fn needs_restart(old: &Config, new: &Config, connected: bool) -> bool {
+    old.veilid_port != new.veilid_port
+        || old.network_key != new.network_key
+        || old.bootstrap != new.bootstrap
+        || (old.servers != new.servers && !connected)
+        || (new.bootstrap_server && old.relay_public_url != new.relay_public_url)
+}
+
+/// Variabile d'ambiente di un programma che riparte da sé: riusa indirizzo e token
+/// dell'interfaccia, così la pagina aperta nel browser continua a funzionare.
+pub const RESTARTED_ENV: &str = "LATENS_RESTARTED";
+
+/// Il comando per ripartire uguale a ora.
+pub fn restart_command() -> Result<std::process::Command> {
+    let exe = std::env::current_exe()?;
+    // Su Linux, se il file è stato sostituito mentre girava.
+    let exe = match exe.to_str().and_then(|s| s.strip_suffix(" (deleted)")) {
+        Some(s) => PathBuf::from(s),
+        None => exe,
+    };
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(std::env::args_os().skip(1))
+        .env(RESTARTED_ENV, "1");
+    Ok(cmd)
+}
+
+/// Fa ripartire il programma, dopo la chiusura ordinata. Dove si può prende il posto di
+/// questo processo (per systemd è sempre lo stesso); su Windows ne parte un altro.
+pub fn restart_process() -> Result<()> {
+    let mut cmd = restart_command()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        Err(cmd.exec().into())
+    }
+    #[cfg(not(unix))]
+    {
+        cmd.spawn()?;
+        Ok(())
+    }
+}
+
 /// Avvia app e interfaccia web, apre il browser (se non headless) e resta in esecuzione.
 pub async fn run_blocking_web(data_dir: PathBuf, headless: bool) -> Result<()> {
+    let restarted = std::env::var_os(RESTARTED_ENV).is_some();
+    if restarted {
+        wait_previous(&data_dir).await;
+    }
     let app = App::start(data_dir).await?;
     let url = crate::web::serve(app.clone()).await?;
     // Nel log solo l'indirizzo: il token sta nel file privato `interfaccia.txt`.
     let shown = url.split('#').next().unwrap_or(&url).to_string();
     println!("{}", crate::tr!("cli.app.interfaccia", shown));
-    if !headless {
+    if !headless && !restarted {
         let url = url.clone();
         // Bloccante (piccola richiesta HTTP al nostro server): fuori dal runtime.
         let _ = tokio::task::spawn_blocking(move || open::that(crate::web::launch_url(&url))).await;
@@ -2498,7 +2604,23 @@ pub async fn run_blocking_web(data_dir: PathBuf, headless: bool) -> Result<()> {
     }
     println!("{}", crate::tr!("cli.app.withdrawing"));
     app.shutdown().await;
+    if app.restart_requested() {
+        restart_process()?;
+    }
     Ok(())
+}
+
+/// Dopo un riavvio: aspetta che il programma di prima abbia finito (al massimo mezzo minuto).
+pub async fn wait_previous(data_dir: &Path) {
+    for _ in 0..60 {
+        let Some((addr, _)) = crate::web::saved_address(data_dir) else {
+            return;
+        };
+        if tokio::net::TcpStream::connect(addr).await.is_err() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
 }
 
 /// Ctrl+C, oppure (su Linux) SIGTERM da systemd o kill.

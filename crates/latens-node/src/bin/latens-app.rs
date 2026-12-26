@@ -46,7 +46,16 @@ fn already_running(dir: &std::path::Path) -> Option<String> {
 
 fn main() {
     let dir = data_dir();
-    if let Some(url) = already_running(&dir) {
+    let restarted = std::env::var_os(latens_node::app::RESTARTED_ENV).is_some();
+    if restarted {
+        // Riavvio chiesto dalle impostazioni: il programma di prima sta finendo di chiudersi.
+        for _ in 0..60 {
+            if already_running(&dir).is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+    } else if let Some(url) = already_running(&dir) {
         let _ = open::that(web::launch_url(&url));
         return;
     }
@@ -68,7 +77,9 @@ fn main() {
     // Il runtime continua a lavorare in un thread suo; il thread principale gestisce l'icona.
     let handle = rt.handle().clone();
     std::thread::spawn(move || rt.block_on(std::future::pending::<()>()));
-    let _ = open::that(web::launch_url(&url));
+    if !restarted {
+        let _ = open::that(web::launch_url(&url));
+    }
 
     // "Chiudi Latens" dall'interfaccia: un segnale da un thread a parte.
     let (quit_tx, quit_rx) = std::sync::mpsc::channel::<()>();
@@ -80,8 +91,16 @@ fn main() {
         });
     }
 
+    let dir_err = dir.clone();
     // All'uscita le nostre voci spariscono dal catalogo: da spenti non possiamo servirle.
-    let on_quit = move || handle.block_on(app.shutdown());
+    let on_quit = move || {
+        handle.block_on(app.shutdown());
+        if app.restart_requested() {
+            if let Err(e) = latens_node::app::restart_process() {
+                let _ = std::fs::write(dir_err.join("errore.txt"), format!("riavvio: {e:#}"));
+            }
+        }
+    };
 
     #[cfg(windows)]
     tray::run(dir.join(web::GUI_URL_FILE), url, quit_rx, on_quit);

@@ -88,3 +88,46 @@ async fn il_carico_e_quello_del_relay() {
     assert!(!full(), "fermo: {}", load.bytes_per_sec());
     relay.shutdown().await;
 }
+
+/// I tetti si cambiano a relay acceso e valgono anche per le connessioni già aperte.
+#[tokio::test(flavor = "multi_thread")]
+async fn i_tetti_cambiano_a_relay_acceso() {
+    let _one = ONE.lock().await;
+    use tokio::io::AsyncWriteExt;
+    let load = Arc::new(RelayLoad::default());
+    let limits = RelayLimits {
+        total: Some(100_000),
+        load: Some(load.clone()),
+        ..Default::default()
+    };
+    let (relay, url) = spawn_relay("127.0.0.1:0".parse().unwrap(), vec![], limits)
+        .await
+        .unwrap();
+    let at = (url.host_str().unwrap().to_string(), url.port().unwrap());
+    // Pieno con il tetto basso, libero appena lo si alza, senza riavviare niente.
+    load.set(100_000);
+    let get = |path: &'static str| {
+        let at = at.clone();
+        async move {
+            use tokio::io::AsyncReadExt;
+            let mut s = tokio::net::TcpStream::connect(at).await.unwrap();
+            s.write_all(
+                format!("GET {path} HTTP/1.1\r\nHost: relay\r\nConnection: close\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .unwrap();
+            let mut b = Vec::new();
+            s.read_to_end(&mut b).await.unwrap();
+            String::from_utf8_lossy(&b).starts_with("HTTP/1.1 503")
+        }
+    };
+    assert!(get("/relay").await, "saturo con il tetto di prima");
+    relay.set_limits(None, Some(10_000_000));
+    assert!(!get("/relay").await, "libero con il tetto nuovo");
+    relay.set_limits(None, Some(100_000));
+    assert!(get("/relay").await, "di nuovo saturo");
+    relay.set_limits(None, None);
+    assert!(!get("/relay").await, "senza tetto");
+    relay.shutdown().await;
+}

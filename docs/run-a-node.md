@@ -89,7 +89,7 @@ verified relay. **The node becomes visible to the others at the start of a two-h
 take a few hours to be used: this is intended.
 
 If the server has a private address behind the provider's NAT (common on large cloud platforms), write its
-public address in *Settings*, for example `http://203.0.113.7:37877`, and restart.
+public address in *Settings*, for example `http://203.0.113.7:37877`, and save.
 
 ## Limit the bandwidth
 
@@ -100,7 +100,7 @@ By default there is no limit. In *Settings*:
   full, transfers move to another one.
 - **Maximum relay bandwidth per client** keeps a single transfer from taking everything. The minimum is 2.
 
-They apply at the next start (`sudo systemctl restart latens`). They do not cover the message network.
+They apply as soon as you save, also to transfers already under way. They do not cover the message network.
 
 ## Update, stop, remove
 

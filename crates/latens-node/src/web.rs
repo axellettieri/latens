@@ -66,12 +66,32 @@ fn write_private(path: &std::path::Path, data: &[u8]) {
 /// File nella cartella dati con l'indirizzo dell'interfaccia e il token.
 pub const GUI_URL_FILE: &str = "interfaccia.txt";
 
+/// Indirizzo e token scritti dall'ultimo avvio.
+pub fn saved_address(data_dir: &std::path::Path) -> Option<(std::net::SocketAddr, String)> {
+    let url = std::fs::read_to_string(data_dir.join(GUI_URL_FILE)).ok()?;
+    let (addr, token) = url.trim().strip_prefix("http://")?.split_once("/#t=")?;
+    let addr: std::net::SocketAddr = addr.parse().ok()?;
+    (addr.ip().is_loopback() && !token.is_empty()).then(|| (addr, token.to_string()))
+}
+
 /// Avvia il server e restituisce l'URL da aprire (con il token).
 pub async fn serve(app: Arc<App>) -> Result<String> {
     let port = app.config.lock().unwrap().gui_port;
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
+    // Dopo un riavvio chiesto dall'interfaccia: stesso indirizzo e stesso token, se si può.
+    let before =
+        std::env::var_os(crate::app::RESTARTED_ENV).and_then(|_| saved_address(&app.data_dir));
+    let same = match &before {
+        Some((addr, _)) => tokio::net::TcpListener::bind(addr).await.ok(),
+        None => None,
+    };
+    let (listener, token) = match (same, before) {
+        (Some(l), Some((_, token))) => (l, token),
+        _ => (
+            tokio::net::TcpListener::bind(("127.0.0.1", port)).await?,
+            hex(&crate::data::random32()),
+        ),
+    };
     let addr = listener.local_addr()?;
-    let token = hex(&crate::data::random32());
     // L'indirizzo con il token anche su file (leggibile solo da chi usa la cartella dati):
     // serve a `latens diag` e a raggiungere l'interfaccia dei server senza leggere il log.
     write_private(
@@ -289,6 +309,8 @@ fn err(e: impl std::fmt::Display) -> (StatusCode, String) {
 
 #[derive(Serialize)]
 struct StatusView {
+    /// Da quanto è acceso: dopo un riavvio la pagina capisce così che è quello nuovo.
+    uptime_ms: u64,
     version: &'static str,
     network: String,
     network_ready: bool,
@@ -429,6 +451,7 @@ async fn status(State(ctx): State<Ctx>) -> Json<StatusView> {
         })
         .count();
     Json(StatusView {
+        uptime_ms: app.started_at.elapsed().as_millis() as u64,
         version: env!("CARGO_PKG_VERSION"),
         network: app.net_status.lock().unwrap().clone(),
         network_ready: app.control.get().is_some(),
@@ -823,10 +846,19 @@ async fn get_config(State(ctx): State<Ctx>) -> Json<Config> {
     Json(ctx.app.config.lock().unwrap().clone())
 }
 
+/// La configurazione salvata; `restarting` = per applicarla il programma sta ripartendo.
+#[derive(Serialize)]
+struct SavedConfig {
+    #[serde(flatten)]
+    config: Config,
+    restarting: bool,
+}
+
+/// Salva le impostazioni e le mette in vigore subito.
 async fn set_config(
     State(ctx): State<Ctx>,
     Json(mut cfg): Json<Config>,
-) -> Result<Json<Config>, (StatusCode, String)> {
+) -> Result<Json<SavedConfig>, (StatusCode, String)> {
     // Cartelle condivise e pubblicate si gestiscono dalla scheda Condivisi, non da qui.
     {
         let cur = ctx.app.config.lock().unwrap();
@@ -844,14 +876,21 @@ async fn set_config(
         .map_err(|line| err(crate::tr!("cli.web.bad_server", line)))?;
     cfg.sanitize();
     cfg.save(&ctx.app.data_dir).map_err(err)?;
-    ctx.app.relays.set_configured(&cfg.relays);
-    // I relay di avvio valgono da subito; i nodi di bootstrap dal prossimo avvio.
-    ctx.app.relays.set_seeds(crate::app::config_seeds(&cfg));
-    crate::data::apply_transfer_limits(cfg.upload_limit_mbit, cfg.download_limit_mbit);
-    crate::i18n::set_language(cfg.language.as_deref());
-    *ctx.app.config.lock().unwrap() = cfg.clone();
+    let old = std::mem::replace(&mut *ctx.app.config.lock().unwrap(), cfg.clone());
+    let restarting = ctx.app.apply_config(&old, &cfg);
     ctx.app.apply_lists();
-    Ok(Json(cfg))
+    if restarting {
+        // Dopo aver risposto al browser.
+        let app = ctx.app.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            app.request_restart();
+        });
+    }
+    Ok(Json(SavedConfig {
+        config: cfg,
+        restarting,
+    }))
 }
 
 /// Elenco predefinito dei server di ingresso, e le righe di questo nodo se ne fa parte.
